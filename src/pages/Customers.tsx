@@ -1,164 +1,288 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
-import { Customer } from '@/types/database';
-import { formatCurrency, formatDate, getOverdueDays } from '@/lib/formatters';
-import { 
-  Users, 
-  Search, 
-  Plus, 
-  Phone, 
-  Mail, 
-  MapPin, 
-  FileText, 
-  CreditCard, 
-  MessageSquare, 
-  Edit, 
-  Trash2, 
-  ArrowUpDown,
-  Building,
-  CheckCircle,
-  Clock,
-  ChevronRight,
-  ShieldAlert,
-  ArrowDownLeft,
-  ArrowUpRight
-} from 'lucide-react';
+import { useAuth } from '@/contexts/AuthContext';
+import { Customer, Invoice, Payment, FollowUp } from '@/types/database';
+import { formatCurrency, formatDate, formatDateTime } from '@/lib/formatters';
+import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
+import { CsvImportModal } from '@/components/modals/CsvImportModal';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Badge } from '@/components/ui/badge';
+import { Card, CardContent } from '@/components/ui/card';
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogFooter,
+  DialogDescription,
 } from '@/components/ui/dialog';
 import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { toast } from 'sonner';
-import { WhatsAppReminderModal, ReminderCustomerInfo } from '@/components/followups/WhatsAppReminderModal';
+import {
+  Plus,
+  Search,
+  MoreVertical,
+  Phone,
+  Mail,
+  Building,
+  CreditCard,
+  MessageSquare,
+  FileText,
+  Trash2,
+  Edit,
+  ArrowDownLeft,
+  ArrowUpRight,
+  UserCheck,
+  Upload,
+  Download,
+} from 'lucide-react';
 
-export const Customers: React.FC = () => {
+export const CustomersPage: React.FC = () => {
   const { currentBusiness } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [customers, setCustomers] = useState<Customer[]>([]);
-  const [invoices, setInvoices] = useState<any[]>([]);
-  const [payments, setPayments] = useState<any[]>([]);
+  const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [payments, setPayments] = useState<Payment[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'outstanding' | 'settled'>('all');
+  const [filterType, setFilterType] = useState<'all' | 'outstanding' | 'overdue'>('all');
 
-  // Add / Edit Modal state
-  const [modalOpen, setModalOpen] = useState(false);
+  // Customer Add/Edit Dialog state
+  const [isFormOpen, setIsFormOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
-  const [formName, setFormName] = useState('');
-  const [formCompany, setFormCompany] = useState('');
-  const [formPhone, setFormPhone] = useState('');
-  const [formEmail, setFormEmail] = useState('');
-  const [formAddress, setFormAddress] = useState('');
-  const [formGstin, setFormGstin] = useState('');
-  const [formCreditLimit, setFormCreditLimit] = useState('100000');
-  const [formPaymentTerms, setFormPaymentTerms] = useState('30');
-  const [formNotes, setFormNotes] = useState('');
-  const [saving, setSaving] = useState(false);
+  const [formData, setFormData] = useState({
+    name: '',
+    company_name: '',
+    phone: '',
+    email: '',
+    billing_address: '',
+    gstin: '',
+    credit_limit: 100000,
+    payment_terms_days: 30,
+    notes: '',
+  });
 
-  // Customer Detail Drawer state
-  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
+  // Customer Ledger Detail View Modal
+  const [viewCustomer, setViewCustomer] = useState<Customer | null>(null);
+  const [customerFollowUps, setCustomerFollowUps] = useState<FollowUp[]>([]);
 
-  // WhatsApp Follow-up state
-  const [reminderData, setReminderData] = useState<ReminderCustomerInfo | null>(null);
-  const [reminderModalOpen, setReminderModalOpen] = useState(false);
+  // CSV Import Modal state
+  const [isImportOpen, setIsImportOpen] = useState(false);
 
-  // Check URL query param for ?action=new
+  // WhatsApp reminder modal
+  const [reminderTarget, setReminderTarget] = useState<Customer | null>(null);
+
+  const fetchCustomerData = useCallback(async () => {
+    if (!currentBusiness) return;
+    setLoading(true);
+
+    try {
+      const { data: custData, error: custErr } = await supabase
+        .from('customers')
+        .select('*')
+        .eq('business_id', currentBusiness.id)
+        .order('name');
+      if (custErr) throw custErr;
+
+      const { data: invData, error: invErr } = await supabase
+        .from('invoices')
+        .select('*')
+        .eq('business_id', currentBusiness.id);
+      if (invErr) throw invErr;
+
+      const { data: payData, error: payErr } = await supabase
+        .from('payments')
+        .select('*')
+        .eq('business_id', currentBusiness.id);
+      if (payErr) throw payErr;
+
+      setInvoices((invData || []) as Invoice[]);
+      setPayments((payData || []) as Payment[]);
+
+      // Compute live balances per customer from ledger
+      const todayStr = new Date().toISOString().split('T')[0];
+      const computedList = ((custData || []) as Customer[]).map((c) => {
+        let totalInv = 0;
+        let totalPaid = 0;
+        let overdueAmt = 0;
+
+        (invData || []).forEach((inv) => {
+          if (inv.customer_id === c.id && inv.status !== 'cancelled') {
+            totalInv += Number(inv.total_amount);
+            totalPaid += Number(inv.paid_amount);
+            const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
+            if (remaining > 0 && inv.due_date < todayStr) {
+              overdueAmt += remaining;
+            }
+          }
+        });
+
+        return {
+          ...c,
+          total_invoiced: totalInv,
+          total_paid: totalPaid,
+          outstanding_balance: Math.max(0, totalInv - totalPaid),
+          overdue_amount: overdueAmt,
+        };
+      });
+
+      setCustomers(computedList);
+    } catch (err) {
+      console.error('Error fetching customers:', err);
+      toast.error('Failed to load customer list');
+    } finally {
+      setLoading(false);
+    }
+  }, [currentBusiness]);
+
+  useEffect(() => {
+    fetchCustomerData();
+  }, [fetchCustomerData]);
+
+  // Open modal if URL query param ?action=new exists
   useEffect(() => {
     if (searchParams.get('action') === 'new') {
       handleOpenCreate();
       setSearchParams({});
     }
-  }, [searchParams]);
+  }, [searchParams, setSearchParams]);
 
-  const fetchData = async () => {
+  const handleOpenCreate = () => {
+    setEditingCustomer(null);
+    setFormData({
+      name: '',
+      company_name: '',
+      phone: '',
+      email: '',
+      billing_address: '',
+      gstin: '',
+      credit_limit: 100000,
+      payment_terms_days: 30,
+      notes: '',
+    });
+    setIsFormOpen(true);
+  };
+
+  const handleOpenEdit = (customer: Customer) => {
+    setEditingCustomer(customer);
+    setFormData({
+      name: customer.name,
+      company_name: customer.company_name || '',
+      phone: customer.phone,
+      email: customer.email || '',
+      billing_address: customer.billing_address || '',
+      gstin: customer.gstin || '',
+      credit_limit: customer.credit_limit || 0,
+      payment_terms_days: customer.payment_terms_days || 30,
+      notes: customer.notes || '',
+    });
+    setIsFormOpen(true);
+  };
+
+  const handleSaveCustomer = async (e: React.FormEvent) => {
+    e.preventDefault();
     if (!currentBusiness) return;
-    setLoading(true);
+
+    if (!formData.name.trim() || !formData.phone.trim()) {
+      toast.error('Customer name and phone number are required');
+      return;
+    }
+
     try {
-      const [custRes, invRes, payRes] = await Promise.all([
-        supabase
+      if (editingCustomer) {
+        const { error } = await supabase
           .from('customers')
-          .select('*')
-          .eq('business_id', currentBusiness.id)
-          .order('name', { ascending: true }),
-        supabase
-          .from('invoices')
-          .select('*')
-          .eq('business_id', currentBusiness.id),
-        supabase
-          .from('payments')
-          .select('*')
-          .eq('business_id', currentBusiness.id),
-      ]);
+          .update({
+            name: formData.name.trim(),
+            company_name: formData.company_name.trim() || null,
+            phone: formData.phone.trim(),
+            email: formData.email.trim() || null,
+            billing_address: formData.billing_address.trim() || null,
+            gstin: formData.gstin.trim().toUpperCase() || null,
+            credit_limit: Number(formData.credit_limit) || 0,
+            payment_terms_days: Number(formData.payment_terms_days) || 30,
+            notes: formData.notes.trim() || null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', editingCustomer.id);
 
-      if (custRes.error) throw custRes.error;
-      if (invRes.error) throw invRes.error;
-      if (payRes.error) throw payRes.error;
+        if (error) throw error;
+        toast.success('Customer details updated');
+      } else {
+        const { error } = await supabase.from('customers').insert({
+          business_id: currentBusiness.id,
+          name: formData.name.trim(),
+          company_name: formData.company_name.trim() || null,
+          phone: formData.phone.trim(),
+          email: formData.email.trim() || null,
+          billing_address: formData.billing_address.trim() || null,
+          gstin: formData.gstin.trim().toUpperCase() || null,
+          credit_limit: Number(formData.credit_limit) || 0,
+          payment_terms_days: Number(formData.payment_terms_days) || 30,
+          notes: formData.notes.trim() || null,
+        });
 
-      setCustomers((custRes.data || []) as Customer[]);
-      setInvoices(invRes.data || []);
-      setPayments(payRes.data || []);
-    } catch (err) {
-      console.error('Error fetching customers:', err);
-      toast.error('Failed to load customers');
-    } finally {
-      setLoading(false);
+        if (error) throw error;
+        toast.success('New customer account created');
+      }
+
+      setIsFormOpen(false);
+      fetchCustomerData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to save customer';
+      toast.error(msg);
     }
   };
 
-  useEffect(() => {
-    fetchData();
-  }, [currentBusiness]);
+  const handleDeleteCustomer = async (customer: Customer) => {
+    const hasInvoices = invoices.some((i) => i.customer_id === customer.id);
+    if (hasInvoices) {
+      toast.error('Cannot delete customer with existing invoices. Cancel or delete their invoices first to protect ledger integrity.');
+      return;
+    }
 
-  // Aggregate financial metrics per customer dynamically from real records
-  const customersWithMetrics = useMemo(() => {
-    const today = new Date().toISOString().split('T')[0];
+    if (!window.confirm(`Are you sure you want to remove ${customer.name}? This cannot be undone.`)) {
+      return;
+    }
 
-    return customers.map((c) => {
-      const customerInvoices = invoices.filter((i) => i.customer_id === c.id && i.status !== 'cancelled');
-      const customerPayments = payments.filter((p) => p.customer_id === c.id);
+    try {
+      const { error } = await supabase.from('customers').delete().eq('id', customer.id);
+      if (error) throw error;
+      toast.success('Customer removed');
+      fetchCustomerData();
+      if (viewCustomer?.id === customer.id) {
+        setViewCustomer(null);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete customer';
+      toast.error(msg);
+    }
+  };
 
-      const totalInvoiced = customerInvoices.reduce((sum, i) => sum + Number(i.total_amount || 0), 0);
-      const totalPaid = customerPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
-      const outstandingBalance = Math.max(0, totalInvoiced - totalPaid);
+  const handleOpenLedger = async (customer: Customer) => {
+    setViewCustomer(customer);
+    // Fetch follow-up history
+    const { data: followUps } = await supabase
+      .from('follow_ups')
+      .select('*')
+      .eq('customer_id', customer.id)
+      .order('reminder_date', { ascending: false });
 
-      let overdueAmount = 0;
-      customerInvoices.forEach((inv) => {
-        const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-        if (remaining > 0 && inv.due_date < today) {
-          overdueAmount += remaining;
-        }
-      });
+    setCustomerFollowUps((followUps || []) as FollowUp[]);
+  };
 
-      return {
-        ...c,
-        total_invoiced: totalInvoiced,
-        total_paid: totalPaid,
-        outstanding_balance: outstandingBalance,
-        overdue_amount: overdueAmount,
-      };
-    });
-  }, [customers, invoices, payments]);
-
-  // Filter & Search
+  // Filtered customer list
   const filteredCustomers = useMemo(() => {
-    return customersWithMetrics.filter((c) => {
+    return customers.filter((c) => {
       const matchesSearch =
         c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
         (c.company_name && c.company_name.toLowerCase().includes(searchQuery.toLowerCase())) ||
@@ -167,659 +291,736 @@ export const Customers: React.FC = () => {
 
       if (!matchesSearch) return false;
 
-      if (statusFilter === 'outstanding') {
+      if (filterType === 'outstanding') {
         return (c.outstanding_balance || 0) > 0;
       }
-      if (statusFilter === 'settled') {
-        return (c.outstanding_balance || 0) === 0;
+      if (filterType === 'overdue') {
+        return (c.overdue_amount || 0) > 0;
       }
+
       return true;
     });
-  }, [customersWithMetrics, searchQuery, statusFilter]);
+  }, [customers, searchQuery, filterType]);
 
-  const handleOpenCreate = () => {
-    setEditingCustomer(null);
-    setFormName('');
-    setFormCompany('');
-    setFormPhone('');
-    setFormEmail('');
-    setFormAddress('');
-    setFormGstin('');
-    setFormCreditLimit('100000');
-    setFormPaymentTerms('30');
-    setFormNotes('');
-    setModalOpen(true);
-  };
+  // Chronological Ledger calculation for viewCustomer
+  const customerLedger = useMemo(() => {
+    if (!viewCustomer) return [];
 
-  const handleOpenEdit = (c: Customer, e?: React.MouseEvent) => {
-    e?.stopPropagation();
-    setEditingCustomer(c);
-    setFormName(c.name);
-    setFormCompany(c.company_name || '');
-    setFormPhone(c.phone);
-    setFormEmail(c.email || '');
-    setFormAddress(c.billing_address || '');
-    setFormGstin(c.gstin || '');
-    setFormCreditLimit(c.credit_limit?.toString() || '0');
-    setFormPaymentTerms(c.payment_terms_days?.toString() || '30');
-    setFormNotes(c.notes || '');
-    setModalOpen(true);
-  };
+    type LedgerEntry = {
+      id: string;
+      date: string;
+      type: 'INVOICE' | 'PAYMENT';
+      reference: string;
+      description: string;
+      debit: number;
+      credit: number;
+      balance: number;
+    };
 
-  const handleSaveCustomer = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!currentBusiness) return;
-    if (!formName.trim() || !formPhone.trim()) {
-      toast.error('Customer name and phone number are required');
-      return;
-    }
+    const entries: LedgerEntry[] = [];
 
-    setSaving(true);
-    try {
-      const payload = {
-        business_id: currentBusiness.id,
-        name: formName.trim(),
-        company_name: formCompany.trim() || null,
-        phone: formPhone.trim(),
-        email: formEmail.trim() || null,
-        billing_address: formAddress.trim() || null,
-        gstin: formGstin.trim().toUpperCase() || null,
-        credit_limit: parseFloat(formCreditLimit) || 0,
-        payment_terms_days: parseInt(formPaymentTerms, 10) || 30,
-        notes: formNotes.trim() || null,
-      };
-
-      if (editingCustomer) {
-        const { error } = await supabase
-          .from('customers')
-          .update(payload)
-          .eq('id', editingCustomer.id);
-        if (error) throw error;
-        toast.success('Customer updated successfully');
-      } else {
-        const { error } = await supabase.from('customers').insert(payload);
-        if (error) throw error;
-        toast.success('Customer added to directory');
-      }
-
-      setModalOpen(false);
-      fetchData();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to save customer';
-      toast.error(msg);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleDeleteCustomer = async (c: Customer, e?: React.MouseEvent) => {
-    e?.stopPropagation();
-    const hasInvoices = invoices.some((i) => i.customer_id === c.id);
-    if (hasInvoices) {
-      toast.error('Cannot delete customer with recorded invoices. Archive or cancel invoices first.');
-      return;
-    }
-
-    if (!confirm(`Are you sure you want to delete ${c.name}?`)) return;
-
-    try {
-      const { error } = await supabase.from('customers').delete().eq('id', c.id);
-      if (error) throw error;
-      toast.success('Customer deleted');
-      if (selectedCustomerId === c.id) setSelectedCustomerId(null);
-      fetchData();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to delete customer';
-      toast.error(msg);
-    }
-  };
-
-  const handleWhatsAppCustomer = (c: Customer, e?: React.MouseEvent) => {
-    e?.stopPropagation();
-    setReminderData({
-      customerId: c.id,
-      customerName: c.name,
-      phone: c.phone,
-      amount: c.outstanding_balance || 0,
-    });
-    setReminderModalOpen(true);
-  };
-
-  // Selected customer for Ledger drawer
-  const activeDetailCustomer = useMemo(() => {
-    if (!selectedCustomerId) return null;
-    return customersWithMetrics.find((c) => c.id === selectedCustomerId) || null;
-  }, [selectedCustomerId, customersWithMetrics]);
-
-  // Combined chronological ledger (debits for invoices, credits for payments)
-  const customerLedgerEntries = useMemo(() => {
-    if (!selectedCustomerId) return [];
-
-    const custInvoices = invoices.filter((i) => i.customer_id === selectedCustomerId && i.status !== 'cancelled');
-    const custPayments = payments.filter((p) => p.customer_id === selectedCustomerId);
-
-    const entries: any[] = [];
-
-    custInvoices.forEach((inv) => {
-      entries.push({
-        id: inv.id,
-        date: inv.invoice_date,
-        type: 'INVOICE',
-        reference: inv.invoice_number,
-        description: inv.description || 'Sales invoice debit',
-        debit: Number(inv.total_amount),
-        credit: 0,
-        status: inv.status,
+    invoices
+      .filter((i) => i.customer_id === viewCustomer.id && i.status !== 'cancelled')
+      .forEach((inv) => {
+        entries.push({
+          id: inv.id,
+          date: inv.invoice_date,
+          type: 'INVOICE',
+          reference: inv.invoice_number,
+          description: inv.description || 'Sales Invoice',
+          debit: Number(inv.total_amount),
+          credit: 0,
+          balance: 0,
+        });
       });
-    });
 
-    custPayments.forEach((pay) => {
-      entries.push({
-        id: pay.id,
-        date: pay.payment_date,
-        type: 'PAYMENT',
-        reference: pay.transaction_reference || pay.payment_method,
-        description: `Payment received (${pay.payment_method})`,
-        debit: 0,
-        credit: Number(pay.amount),
-        status: 'cleared',
+    payments
+      .filter((p) => p.customer_id === viewCustomer.id)
+      .forEach((pay) => {
+        entries.push({
+          id: pay.id,
+          date: pay.payment_date,
+          type: 'PAYMENT',
+          reference: pay.transaction_reference || 'Payment',
+          description: `Settlement via ${pay.payment_method}`,
+          debit: 0,
+          credit: Number(pay.amount),
+          balance: 0,
+        });
       });
-    });
 
-    // Sort chronologically ascending
-    entries.sort((a, b) => (a.date > b.date ? 1 : -1));
+    // Sort chronologically
+    entries.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
     // Calculate running balance
     let running = 0;
-    return entries.map((e) => {
-      running += e.debit - e.credit;
-      return {
-        ...e,
-        balance: running,
-      };
+    entries.forEach((item) => {
+      running += item.debit - item.credit;
+      item.balance = running;
     });
-  }, [selectedCustomerId, invoices, payments]);
+
+    return entries.reverse(); // Newest first for visual display
+  }, [viewCustomer, invoices, payments]);
 
   return (
     <div className="space-y-6">
-      {/* Top Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+      {/* Header & Actions */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight text-slate-900">Customers Directory</h2>
-          <p className="text-sm text-slate-500 mt-1">
-            Track customer balances, payment terms, and direct WhatsApp reminders.
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+            Customer Directory & Ledgers
+          </h1>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Manage wholesale clients, monitor outstanding balances, and inspect debit/credit ledger accounts
           </p>
         </div>
 
-        <Button
-          onClick={handleOpenCreate}
-          className="rounded-lg h-9 text-xs bg-blue-600 hover:bg-blue-700 text-white shadow-sm shadow-blue-500/20 gap-1.5 self-start sm:self-auto"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Add Customer</span>
-        </Button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              if (customers.length === 0) {
+                toast.info('No customers to export');
+                return;
+              }
+              const headers = ['Customer Name', 'Firm Name', 'Phone', 'Email', 'GSTIN', 'Credit Limit', 'Total Invoiced', 'Total Paid', 'Outstanding', 'Overdue'];
+              const rows = customers.map((c) => [
+                `"${c.name}"`,
+                `"${c.company_name || ''}"`,
+                `"${c.phone}"`,
+                `"${c.email || ''}"`,
+                `"${c.gstin || ''}"`,
+                c.credit_limit,
+                c.total_invoiced || 0,
+                c.total_paid || 0,
+                c.outstanding_balance || 0,
+                c.overdue_amount || 0,
+              ]);
+              const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+              const encodedUri = encodeURI(csvContent);
+              const link = document.createElement('a');
+              link.setAttribute('href', encodedUri);
+              link.setAttribute('download', `RecoverFlow_Customers_${new Date().toISOString().split('T')[0]}.csv`);
+              document.body.appendChild(link);
+              link.click();
+              document.body.removeChild(link);
+              toast.success('Customers exported to CSV');
+            }}
+            className="text-xs h-9 rounded-lg border-slate-200"
+          >
+            <Download className="w-3.5 h-3.5 mr-1.5" />
+            Export CSV
+          </Button>
+
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setIsImportOpen(true)}
+            className="text-xs h-9 rounded-lg border-slate-200"
+          >
+            <Upload className="w-3.5 h-3.5 mr-1.5 text-blue-600" />
+            Import CSV
+          </Button>
+
+          <Button
+            onClick={handleOpenCreate}
+            className="bg-blue-600 hover:bg-blue-700 text-white text-xs h-9 rounded-lg shadow-sm gap-1.5"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add Customer
+          </Button>
+        </div>
       </div>
 
-      {/* Filter and Search Bar */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-white p-3.5 rounded-xl border border-slate-200/80 shadow-sm">
-        <div className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+      {/* Search and Filters Bar */}
+      <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white p-3 rounded-2xl border border-slate-200/80 shadow-xs">
+        <div className="relative w-full sm:w-80">
+          <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
           <Input
             placeholder="Search by name, company, phone, GSTIN..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="pl-9 h-9 text-xs rounded-lg"
+            className="pl-9 text-xs h-9 rounded-xl border-slate-200"
           />
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="flex items-center bg-slate-100 p-0.5 rounded-lg text-xs">
-            <button
-              onClick={() => setStatusFilter('all')}
-              className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
-                statusFilter === 'all' ? 'bg-white shadow text-slate-900' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              All ({customersWithMetrics.length})
-            </button>
-            <button
-              onClick={() => setStatusFilter('outstanding')}
-              className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
-                statusFilter === 'outstanding' ? 'bg-white shadow text-slate-900' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Outstanding Dues
-            </button>
-            <button
-              onClick={() => setStatusFilter('settled')}
-              className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
-                statusFilter === 'settled' ? 'bg-white shadow text-slate-900' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Zero Balance
-            </button>
-          </div>
+        <div className="flex items-center gap-1.5 w-full sm:w-auto">
+          <button
+            onClick={() => setFilterType('all')}
+            className={`text-xs px-3 py-1.5 rounded-lg font-medium transition-all ${
+              filterType === 'all' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            All ({customers.length})
+          </button>
+          <button
+            onClick={() => setFilterType('outstanding')}
+            className={`text-xs px-3 py-1.5 rounded-lg font-medium transition-all ${
+              filterType === 'outstanding' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            With Balance ({customers.filter((c) => (c.outstanding_balance || 0) > 0).length})
+          </button>
+          <button
+            onClick={() => setFilterType('overdue')}
+            className={`text-xs px-3 py-1.5 rounded-lg font-medium transition-all ${
+              filterType === 'overdue' ? 'bg-rose-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            Overdue ({customers.filter((c) => (c.overdue_amount || 0) > 0).length})
+          </button>
         </div>
       </div>
 
-      {/* Customers Table */}
-      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold uppercase tracking-wider">
-              <tr>
-                <th className="py-3.5 px-4">Customer / Firm</th>
-                <th className="py-3.5 px-4">Contact</th>
-                <th className="py-3.5 px-4 text-right">Total Invoiced</th>
-                <th className="py-3.5 px-4 text-right">Total Paid</th>
-                <th className="py-3.5 px-4 text-right">Outstanding</th>
-                <th className="py-3.5 px-4 text-right">Overdue</th>
-                <th className="py-3.5 px-4 text-center">Status</th>
-                <th className="py-3.5 px-4 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {filteredCustomers.length === 0 ? (
+      {/* Customer Table */}
+      <Card className="bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
+        <CardContent className="p-0">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-500">
-                    <Users className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-                    <p className="font-semibold text-slate-700">No customers found</p>
-                    <p className="text-[11px] text-slate-400 mt-0.5">
-                      {searchQuery ? 'Try adjusting your search criteria' : 'Click Add Customer to begin'}
-                    </p>
-                  </td>
+                  <th className="py-3 px-4">Customer / Firm</th>
+                  <th className="py-3 px-4">Contact</th>
+                  <th className="py-3 px-4 text-right">Total Invoiced</th>
+                  <th className="py-3 px-4 text-right">Collected</th>
+                  <th className="py-3 px-4 text-right">Outstanding</th>
+                  <th className="py-3 px-4 text-right">Overdue</th>
+                  <th className="py-3 px-4 text-center">Status</th>
+                  <th className="py-3 px-4 text-right">Actions</th>
                 </tr>
-              ) : (
-                filteredCustomers.map((c) => {
-                  const hasOverdue = (c.overdue_amount || 0) > 0;
-                  const hasOutstanding = (c.outstanding_balance || 0) > 0;
-
-                  return (
-                    <tr
-                      key={c.id}
-                      onClick={() => setSelectedCustomerId(c.id)}
-                      className="hover:bg-slate-50/80 cursor-pointer transition-colors"
-                    >
-                      <td className="py-3.5 px-4">
-                        <div className="font-bold text-slate-900">{c.name}</div>
-                        {c.company_name && (
-                          <div className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5">
-                            <Building className="w-3 h-3 text-slate-400" />
-                            <span>{c.company_name}</span>
-                          </div>
-                        )}
-                      </td>
-
-                      <td className="py-3.5 px-4">
-                        <div className="text-slate-800 font-medium">{c.phone}</div>
-                        {c.email && <div className="text-[11px] text-slate-400">{c.email}</div>}
-                      </td>
-
-                      <td className="py-3.5 px-4 text-right font-medium text-slate-700">
-                        {formatCurrency(c.total_invoiced)}
-                      </td>
-
-                      <td className="py-3.5 px-4 text-right font-medium text-emerald-600">
-                        {formatCurrency(c.total_paid)}
-                      </td>
-
-                      <td className="py-3.5 px-4 text-right font-bold text-slate-900">
-                        {formatCurrency(c.outstanding_balance)}
-                      </td>
-
-                      <td className="py-3.5 px-4 text-right font-bold text-rose-600">
-                        {hasOverdue ? formatCurrency(c.overdue_amount) : '-'}
-                      </td>
-
-                      <td className="py-3.5 px-4 text-center">
-                        <Badge
-                          variant="outline"
-                          className={`text-[10px] font-semibold uppercase px-2 py-0.5 ${
-                            hasOverdue
-                              ? 'bg-rose-50 text-rose-700 border-rose-200'
-                              : hasOutstanding
-                              ? 'bg-amber-50 text-amber-700 border-amber-200'
-                              : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                          }`}
-                        >
-                          {hasOverdue ? 'Overdue' : hasOutstanding ? 'Pending' : 'Settled'}
-                        </Badge>
-                      </td>
-
-                      <td className="py-3.5 px-4 text-right" onClick={(e) => e.stopPropagation()}>
-                        <div className="flex items-center justify-end gap-1.5">
-                          {hasOutstanding && (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={(e) => handleWhatsAppCustomer(c, e)}
-                              className="text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50 h-8 w-8 p-0"
-                              title="Send WhatsApp Reminder"
-                            >
-                              <MessageSquare className="w-4 h-4" />
-                            </Button>
-                          )}
-
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={(e) => handleOpenEdit(c, e)}
-                            className="text-slate-500 hover:text-slate-900 hover:bg-slate-100 h-8 w-8 p-0"
-                            title="Edit"
-                          >
-                            <Edit className="w-3.5 h-3.5" />
-                          </Button>
-
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={(e) => handleDeleteCustomer(c, e)}
-                            className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 h-8 w-8 p-0"
-                            title="Delete"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Customer Detail & Chronological Ledger Drawer */}
-      <Sheet open={Boolean(selectedCustomerId)} onOpenChange={(open) => !open && setSelectedCustomerId(null)}>
-        <SheetContent className="sm:max-w-2xl w-full overflow-y-auto">
-          {activeDetailCustomer && (
-            <div className="space-y-6">
-              <SheetHeader>
-                <div className="flex items-start justify-between">
-                  <div>
-                    <SheetTitle className="text-xl font-bold text-slate-900">
-                      {activeDetailCustomer.name}
-                    </SheetTitle>
-                    <SheetDescription className="text-xs text-slate-500">
-                      {activeDetailCustomer.company_name || 'Individual Customer'}
-                    </SheetDescription>
-                  </div>
-                  <Button
-                    size="sm"
-                    onClick={(e) => handleWhatsAppCustomer(activeDetailCustomer, e)}
-                    className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs gap-1.5 h-8 rounded-lg"
-                  >
-                    <MessageSquare className="w-3.5 h-3.5" />
-                    <span>WhatsApp</span>
-                  </Button>
-                </div>
-              </SheetHeader>
-
-              {/* Contact & Business Info */}
-              <div className="grid grid-cols-2 gap-3 bg-slate-50 p-4 rounded-xl text-xs border border-slate-200">
-                <div>
-                  <span className="text-slate-500">Phone:</span>
-                  <p className="font-semibold text-slate-900">{activeDetailCustomer.phone}</p>
-                </div>
-                <div>
-                  <span className="text-slate-500">Email:</span>
-                  <p className="font-semibold text-slate-900">{activeDetailCustomer.email || '-'}</p>
-                </div>
-                <div>
-                  <span className="text-slate-500">GSTIN:</span>
-                  <p className="font-mono font-semibold text-slate-900">
-                    {activeDetailCustomer.gstin || 'Unregistered'}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-slate-500">Credit Limit:</span>
-                  <p className="font-semibold text-slate-900">
-                    {formatCurrency(activeDetailCustomer.credit_limit)}
-                  </p>
-                </div>
-                {activeDetailCustomer.billing_address && (
-                  <div className="col-span-2 pt-1 border-t border-slate-200/60">
-                    <span className="text-slate-500">Billing Address:</span>
-                    <p className="font-medium text-slate-800">{activeDetailCustomer.billing_address}</p>
-                  </div>
-                )}
-              </div>
-
-              {/* Financial Snapshot */}
-              <div className="grid grid-cols-3 gap-3">
-                <div className="p-3 bg-blue-50 rounded-xl border border-blue-100">
-                  <span className="text-[11px] text-blue-700 font-medium">Total Invoiced</span>
-                  <p className="text-base font-bold text-blue-900 mt-1">
-                    {formatCurrency(activeDetailCustomer.total_invoiced)}
-                  </p>
-                </div>
-                <div className="p-3 bg-emerald-50 rounded-xl border border-emerald-100">
-                  <span className="text-[11px] text-emerald-700 font-medium">Total Paid</span>
-                  <p className="text-base font-bold text-emerald-900 mt-1">
-                    {formatCurrency(activeDetailCustomer.total_paid)}
-                  </p>
-                </div>
-                <div className="p-3 bg-rose-50 rounded-xl border border-rose-100">
-                  <span className="text-[11px] text-rose-700 font-medium">Outstanding</span>
-                  <p className="text-base font-bold text-rose-900 mt-1">
-                    {formatCurrency(activeDetailCustomer.outstanding_balance)}
-                  </p>
-                </div>
-              </div>
-
-              {/* Chronological Customer Ledger View */}
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <h4 className="text-sm font-bold text-slate-900">Customer Statement / Ledger</h4>
-                  <span className="text-xs text-slate-500">All Debits & Credits</span>
-                </div>
-
-                {customerLedgerEntries.length === 0 ? (
-                  <div className="text-center py-8 bg-slate-50 rounded-xl border border-dashed border-slate-200 text-xs text-slate-500">
-                    No transactions recorded for this customer yet.
-                  </div>
+              </thead>
+              <tbody className="divide-y divide-slate-100 font-sans">
+                {filteredCustomers.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="text-center py-12 text-slate-400">
+                      No customers found matching your criteria.
+                    </td>
+                  </tr>
                 ) : (
-                  <div className="border border-slate-200 rounded-xl overflow-hidden text-xs">
-                    <table className="w-full text-left">
-                      <thead className="bg-slate-50 border-b border-slate-200 font-semibold text-slate-600">
-                        <tr>
-                          <th className="py-2.5 px-3">Date</th>
-                          <th className="py-2.5 px-3">Type</th>
-                          <th className="py-2.5 px-3">Ref</th>
-                          <th className="py-2.5 px-3 text-right">Debit (+)</th>
-                          <th className="py-2.5 px-3 text-right">Credit (-)</th>
-                          <th className="py-2.5 px-3 text-right">Balance</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {customerLedgerEntries.map((entry, idx) => (
-                          <tr key={`${entry.id}-${idx}`} className="hover:bg-slate-50/50">
-                            <td className="py-2.5 px-3 font-medium text-slate-600">{formatDate(entry.date)}</td>
-                            <td className="py-2.5 px-3">
-                              <Badge
-                                variant="outline"
-                                className={`text-[9px] px-1.5 py-0 ${
-                                  entry.type === 'INVOICE'
-                                    ? 'bg-blue-50 text-blue-700 border-blue-200'
-                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                }`}
-                              >
-                                {entry.type}
-                              </Badge>
-                            </td>
-                            <td className="py-2.5 px-3 font-mono font-medium text-slate-800">
-                              {entry.reference}
-                            </td>
-                            <td className="py-2.5 px-3 text-right text-slate-900">
-                              {entry.debit > 0 ? formatCurrency(entry.debit) : '-'}
-                            </td>
-                            <td className="py-2.5 px-3 text-right text-emerald-600 font-medium">
-                              {entry.credit > 0 ? formatCurrency(entry.credit) : '-'}
-                            </td>
-                            <td className="py-2.5 px-3 text-right font-bold text-slate-900">
-                              {formatCurrency(entry.balance)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-        </SheetContent>
-      </Sheet>
+                  filteredCustomers.map((cust) => {
+                    const outstanding = cust.outstanding_balance || 0;
+                    const overdue = cust.overdue_amount || 0;
 
-      {/* Add / Edit Customer Modal */}
-      <Dialog open={modalOpen} onOpenChange={setModalOpen}>
-        <DialogContent className="sm:max-w-lg max-h-[90vh] overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle className="text-lg font-bold text-slate-900">
-              {editingCustomer ? 'Edit Customer' : 'Add New Customer'}
+                    return (
+                      <tr
+                        key={cust.id}
+                        onClick={() => handleOpenLedger(cust)}
+                        className="hover:bg-slate-50/80 transition-colors cursor-pointer group"
+                      >
+                        <td className="py-3 px-4">
+                          <div className="font-semibold text-slate-900 group-hover:text-blue-600 transition-colors flex items-center gap-1.5">
+                            <span>{cust.name}</span>
+                          </div>
+                          {cust.company_name && (
+                            <div className="text-[11px] text-slate-500 truncate max-w-xs">
+                              {cust.company_name}
+                            </div>
+                          )}
+                          {cust.gstin && (
+                            <div className="text-[10px] text-slate-400 font-mono">
+                              GST: {cust.gstin}
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-4">
+                          <div className="font-mono text-slate-800">{cust.phone}</div>
+                          {cust.email && (
+                            <div className="text-[10px] text-slate-400 truncate max-w-[140px]">
+                              {cust.email}
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-4 text-right text-slate-700">
+                          {formatCurrency(cust.total_invoiced)}
+                        </td>
+
+                        <td className="py-3 px-4 text-right font-medium text-emerald-600">
+                          {formatCurrency(cust.total_paid)}
+                        </td>
+
+                        <td className="py-3 px-4 text-right font-bold text-slate-900">
+                          {formatCurrency(outstanding)}
+                        </td>
+
+                        <td className="py-3 px-4 text-right font-bold text-rose-600">
+                          {overdue > 0 ? formatCurrency(overdue) : '-'}
+                        </td>
+
+                        <td className="py-3 px-4 text-center">
+                          {overdue > 0 ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700">
+                              Overdue
+                            </span>
+                          ) : outstanding > 0 ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                              Pending
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                              Cleared
+                            </span>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-4 text-right" onClick={(e) => e.stopPropagation()}>
+                          <div className="flex items-center justify-end gap-1">
+                            {outstanding > 0 && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setReminderTarget(cust)}
+                                className="h-7 w-7 p-0 text-[#25D366] hover:bg-emerald-50 rounded-lg"
+                                title="Send WhatsApp Reminder"
+                              >
+                                <MessageSquare className="w-3.5 h-3.5 fill-current" />
+                              </Button>
+                            )}
+
+                            <DropdownMenu>
+                              <DropdownMenuTrigger asChild>
+                                <Button variant="ghost" className="h-7 w-7 p-0 rounded-lg">
+                                  <MoreVertical className="w-3.5 h-3.5 text-slate-500" />
+                                </Button>
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent align="end" className="text-xs">
+                                <DropdownMenuItem onClick={() => handleOpenLedger(cust)}>
+                                  <FileText className="w-3.5 h-3.5 mr-2" />
+                                  View Statement / Ledger
+                                </DropdownMenuItem>
+                                <DropdownMenuItem onClick={() => handleOpenEdit(cust)}>
+                                  <Edit className="w-3.5 h-3.5 mr-2" />
+                                  Edit Customer Details
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  onClick={() => handleDeleteCustomer(cust)}
+                                  className="text-rose-600"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5 mr-2" />
+                                  Delete Account
+                                </DropdownMenuItem>
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Customer Add / Edit Modal */}
+      <Dialog open={isFormOpen} onOpenChange={setIsFormOpen}>
+        <DialogContent className="max-w-xl bg-white rounded-2xl p-6 border-slate-200">
+          <DialogHeader className="border-b border-slate-100 pb-3">
+            <DialogTitle className="text-base font-bold text-slate-900">
+              {editingCustomer ? 'Edit Customer Information' : 'Add New Customer Account'}
             </DialogTitle>
             <DialogDescription className="text-xs text-slate-500">
-              Enter customer contact information and credit terms.
+              Enter customer trade details and credit limits for your receivables ledger
             </DialogDescription>
           </DialogHeader>
 
-          <form onSubmit={handleSaveCustomer} className="space-y-4 py-2">
-            <div>
-              <Label className="text-xs font-semibold text-slate-800">
-                Customer / Proprietor Name <span className="text-rose-500">*</span>
-              </Label>
-              <Input
-                placeholder="e.g. Rajesh Sharma"
-                value={formName}
-                onChange={(e) => setFormName(e.target.value)}
-                required
-                className="mt-1 h-10 text-xs"
-              />
-            </div>
-
-            <div>
-              <Label className="text-xs font-semibold text-slate-800">Company / Shop Name</Label>
-              <Input
-                placeholder="e.g. Sharma Electricals & Hardware"
-                value={formCompany}
-                onChange={(e) => setFormCompany(e.target.value)}
-                className="mt-1 h-10 text-xs"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <Label className="text-xs font-semibold text-slate-800">
-                  Phone (WhatsApp) <span className="text-rose-500">*</span>
+          <form onSubmit={handleSaveCustomer} className="space-y-4 pt-2">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label htmlFor="custName" className="text-xs font-semibold text-slate-700">
+                  Contact / Person Name *
                 </Label>
                 <Input
-                  placeholder="9820123456"
-                  value={formPhone}
-                  onChange={(e) => setFormPhone(e.target.value)}
+                  id="custName"
                   required
-                  className="mt-1 h-10 text-xs"
+                  placeholder="e.g. Rajesh Sharma"
+                  value={formData.name}
+                  onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                  className="text-xs h-9 rounded-lg"
                 />
               </div>
 
-              <div>
-                <Label className="text-xs font-semibold text-slate-800">Email Address</Label>
+              <div className="space-y-1">
+                <Label htmlFor="companyName" className="text-xs font-semibold text-slate-700">
+                  Firm / Company Name
+                </Label>
                 <Input
+                  id="companyName"
+                  placeholder="e.g. Sharma Electricals"
+                  value={formData.company_name}
+                  onChange={(e) => setFormData({ ...formData, company_name: e.target.value })}
+                  className="text-xs h-9 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label htmlFor="custPhone" className="text-xs font-semibold text-slate-700">
+                  Phone / WhatsApp Number *
+                </Label>
+                <Input
+                  id="custPhone"
+                  required
+                  placeholder="9820XXXXXX"
+                  value={formData.phone}
+                  onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
+                  className="text-xs h-9 rounded-lg font-mono"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <Label htmlFor="custEmail" className="text-xs font-semibold text-slate-700">
+                  Email Address
+                </Label>
+                <Input
+                  id="custEmail"
                   type="email"
-                  placeholder="rajesh@company.in"
-                  value={formEmail}
-                  onChange={(e) => setFormEmail(e.target.value)}
-                  className="mt-1 h-10 text-xs"
+                  placeholder="client@domain.com"
+                  value={formData.email}
+                  onChange={(e) => setFormData({ ...formData, email: e.target.value })}
+                  className="text-xs h-9 rounded-lg"
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <Label className="text-xs font-semibold text-slate-800">GSTIN</Label>
+            <div className="grid grid-cols-3 gap-3">
+              <div className="space-y-1">
+                <Label htmlFor="custGstin" className="text-xs font-semibold text-slate-700">
+                  GSTIN
+                </Label>
                 <Input
-                  placeholder="27AABCS1429B1Z8"
-                  value={formGstin}
-                  onChange={(e) => setFormGstin(e.target.value)}
-                  maxLength={15}
-                  className="mt-1 h-10 text-xs font-mono uppercase"
+                  id="custGstin"
+                  placeholder="27AABC..."
+                  value={formData.gstin}
+                  onChange={(e) => setFormData({ ...formData, gstin: e.target.value })}
+                  className="text-xs h-9 rounded-lg uppercase font-mono"
                 />
               </div>
 
-              <div>
-                <Label className="text-xs font-semibold text-slate-800">Credit Limit (₹)</Label>
+              <div className="space-y-1">
+                <Label htmlFor="creditLimit" className="text-xs font-semibold text-slate-700">
+                  Credit Limit (₹)
+                </Label>
                 <Input
+                  id="creditLimit"
                   type="number"
-                  placeholder="100000"
-                  value={formCreditLimit}
-                  onChange={(e) => setFormCreditLimit(e.target.value)}
-                  className="mt-1 h-10 text-xs"
+                  placeholder="200000"
+                  value={formData.credit_limit}
+                  onChange={(e) => setFormData({ ...formData, credit_limit: Number(e.target.value) })}
+                  className="text-xs h-9 rounded-lg font-mono"
                 />
               </div>
-            </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <Label className="text-xs font-semibold text-slate-800">Payment Terms (Days)</Label>
+              <div className="space-y-1">
+                <Label htmlFor="paymentTerms" className="text-xs font-semibold text-slate-700">
+                  Terms (Days)
+                </Label>
                 <Input
+                  id="paymentTerms"
                   type="number"
                   placeholder="30"
-                  value={formPaymentTerms}
-                  onChange={(e) => setFormPaymentTerms(e.target.value)}
-                  className="mt-1 h-10 text-xs"
-                />
-              </div>
-
-              <div>
-                <Label className="text-xs font-semibold text-slate-800">Billing Address</Label>
-                <Input
-                  placeholder="City, State"
-                  value={formAddress}
-                  onChange={(e) => setFormAddress(e.target.value)}
-                  className="mt-1 h-10 text-xs"
+                  value={formData.payment_terms_days}
+                  onChange={(e) => setFormData({ ...formData, payment_terms_days: Number(e.target.value) })}
+                  className="text-xs h-9 rounded-lg font-mono"
                 />
               </div>
             </div>
 
-            <div>
-              <Label className="text-xs font-semibold text-slate-800">Notes</Label>
+            <div className="space-y-1">
+              <Label htmlFor="billingAddress" className="text-xs font-semibold text-slate-700">
+                Billing Address
+              </Label>
               <Input
-                placeholder="Credit rating, special notes..."
-                value={formNotes}
-                onChange={(e) => setFormNotes(e.target.value)}
-                className="mt-1 h-10 text-xs"
+                id="billingAddress"
+                placeholder="Shop No., Street, City, State, PIN"
+                value={formData.billing_address}
+                onChange={(e) => setFormData({ ...formData, billing_address: e.target.value })}
+                className="text-xs h-9 rounded-lg"
               />
             </div>
 
-            <DialogFooter className="pt-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setModalOpen(false)}
-                className="text-xs"
-              >
+            <div className="space-y-1">
+              <Label htmlFor="notes" className="text-xs font-semibold text-slate-700">
+                Internal Trade Notes
+              </Label>
+              <Input
+                id="notes"
+                placeholder="e.g. Prefers RTGS settlement on Mondays"
+                value={formData.notes}
+                onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
+                className="text-xs h-9 rounded-lg"
+              />
+            </div>
+
+            <DialogFooter className="pt-3 border-t border-slate-100">
+              <Button type="button" variant="outline" size="sm" onClick={() => setIsFormOpen(false)} className="text-xs">
                 Cancel
               </Button>
-              <Button
-                type="submit"
-                size="sm"
-                disabled={saving}
-                className="bg-blue-600 hover:bg-blue-700 text-white text-xs"
-              >
-                {saving ? 'Saving...' : editingCustomer ? 'Update Customer' : 'Create Customer'}
+              <Button type="submit" size="sm" className="bg-blue-600 hover:bg-blue-700 text-white text-xs">
+                {editingCustomer ? 'Update Customer' : 'Create Customer'}
               </Button>
             </DialogFooter>
           </form>
         </DialogContent>
       </Dialog>
 
-      {/* WhatsApp Follow-up Modal */}
+      {/* Customer Detail & Chronological Ledger Modal */}
+      <Dialog open={!!viewCustomer} onOpenChange={() => setViewCustomer(null)}>
+        <DialogContent className="max-w-3xl bg-white rounded-2xl p-6 border-slate-200 max-h-[90vh] overflow-y-auto">
+          {viewCustomer && (
+            <div className="space-y-5">
+              <DialogHeader className="border-b border-slate-100 pb-3 flex flex-row items-center justify-between">
+                <div>
+                  <DialogTitle className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                    <span>{viewCustomer.name}</span>
+                    {viewCustomer.company_name && (
+                      <span className="text-xs font-normal text-slate-500">
+                        • {viewCustomer.company_name}
+                      </span>
+                    )}
+                  </DialogTitle>
+                  <DialogDescription className="text-xs text-slate-500 flex items-center gap-3 mt-1">
+                    <span className="flex items-center gap-1 font-mono">
+                      <Phone className="w-3 h-3" /> {viewCustomer.phone}
+                    </span>
+                    {viewCustomer.email && (
+                      <span className="flex items-center gap-1">
+                        <Mail className="w-3 h-3" /> {viewCustomer.email}
+                      </span>
+                    )}
+                    {viewCustomer.gstin && (
+                      <span className="font-mono text-slate-600">
+                        GST: {viewCustomer.gstin}
+                      </span>
+                    )}
+                  </DialogDescription>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setReminderTarget(viewCustomer);
+                    }}
+                    className="bg-[#25D366] hover:bg-[#20bd5a] text-white text-xs h-8 rounded-lg flex items-center gap-1.5 shadow-xs"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5 fill-white" />
+                    Send Reminder
+                  </Button>
+                </div>
+              </DialogHeader>
+
+              {/* Financial Snapshot */}
+              <div className="grid grid-cols-4 gap-3 text-center">
+                <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl">
+                  <span className="text-[10px] text-slate-500 uppercase tracking-wider block">Total Billed</span>
+                  <span className="text-sm font-bold text-slate-900 block mt-0.5">
+                    {formatCurrency(viewCustomer.total_invoiced)}
+                  </span>
+                </div>
+                <div className="p-3 bg-emerald-50/60 border border-emerald-100 rounded-xl">
+                  <span className="text-[10px] text-emerald-800 uppercase tracking-wider block">Total Received</span>
+                  <span className="text-sm font-bold text-emerald-700 block mt-0.5">
+                    {formatCurrency(viewCustomer.total_paid)}
+                  </span>
+                </div>
+                <div className="p-3 bg-amber-50/60 border border-amber-100 rounded-xl">
+                  <span className="text-[10px] text-amber-800 uppercase tracking-wider block">Outstanding Balance</span>
+                  <span className="text-sm font-bold text-amber-900 block mt-0.5">
+                    {formatCurrency(viewCustomer.outstanding_balance)}
+                  </span>
+                </div>
+                <div className="p-3 bg-rose-50/60 border border-rose-100 rounded-xl">
+                  <span className="text-[10px] text-rose-800 uppercase tracking-wider block">Overdue Amount</span>
+                  <span className="text-sm font-bold text-rose-700 block mt-0.5">
+                    {formatCurrency(viewCustomer.overdue_amount)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Tabs for Ledger, Invoices, and Follow-up Log */}
+              <Tabs defaultValue="ledger" className="w-full">
+                <TabsList className="grid grid-cols-3 bg-slate-100 p-1 rounded-xl">
+                  <TabsTrigger value="ledger" className="text-xs">
+                    Running Ledger ({customerLedger.length})
+                  </TabsTrigger>
+                  <TabsTrigger value="invoices" className="text-xs">
+                    Invoices ({invoices.filter((i) => i.customer_id === viewCustomer.id).length})
+                  </TabsTrigger>
+                  <TabsTrigger value="followups" className="text-xs">
+                    Follow-up History ({customerFollowUps.length})
+                  </TabsTrigger>
+                </TabsList>
+
+                {/* Tab 1: Running Account Ledger */}
+                <TabsContent value="ledger" className="pt-3">
+                  <div className="border border-slate-200 rounded-xl overflow-hidden text-xs">
+                    <table className="w-full text-left">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase font-semibold text-slate-500">
+                        <tr>
+                          <th className="py-2.5 px-3">Date</th>
+                          <th className="py-2.5 px-3">Type</th>
+                          <th className="py-2.5 px-3">Reference / Description</th>
+                          <th className="py-2.5 px-3 text-right">Debit (+)</th>
+                          <th className="py-2.5 px-3 text-right">Credit (-)</th>
+                          <th className="py-2.5 px-3 text-right">Balance</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono">
+                        {customerLedger.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="text-center py-8 text-slate-400 font-sans">
+                              No debit/credit entries for this account yet.
+                            </td>
+                          </tr>
+                        ) : (
+                          customerLedger.map((row) => (
+                            <tr key={`${row.type}-${row.id}`} className="hover:bg-slate-50/70">
+                              <td className="py-2.5 px-3 text-slate-600 font-sans">
+                                {formatDate(row.date)}
+                              </td>
+                              <td className="py-2.5 px-3">
+                                {row.type === 'INVOICE' ? (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-100 text-blue-700">
+                                    INV
+                                  </span>
+                                ) : (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                    RCPT
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 font-sans">
+                                <span className="font-medium text-slate-900">{row.reference}</span>
+                                <span className="text-slate-400 block text-[11px] truncate">
+                                  {row.description}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-rose-600">
+                                {row.debit > 0 ? formatCurrency(row.debit) : '-'}
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-emerald-600">
+                                {row.credit > 0 ? formatCurrency(row.credit) : '-'}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-bold text-slate-900">
+                                {formatCurrency(row.balance)}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </TabsContent>
+
+                {/* Tab 2: Invoices */}
+                <TabsContent value="invoices" className="pt-3">
+                  <div className="border border-slate-200 rounded-xl overflow-hidden text-xs">
+                    <table className="w-full text-left">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase font-semibold text-slate-500">
+                        <tr>
+                          <th className="py-2.5 px-3">Invoice #</th>
+                          <th className="py-2.5 px-3">Date</th>
+                          <th className="py-2.5 px-3">Due Date</th>
+                          <th className="py-2.5 px-3 text-right">Total</th>
+                          <th className="py-2.5 px-3 text-right">Paid</th>
+                          <th className="py-2.5 px-3 text-right">Remaining</th>
+                          <th className="py-2.5 px-3 text-center">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {invoices
+                          .filter((i) => i.customer_id === viewCustomer.id)
+                          .map((inv) => (
+                            <tr key={inv.id}>
+                              <td className="py-2.5 px-3 font-bold text-blue-600">
+                                {inv.invoice_number}
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-600">{formatDate(inv.invoice_date)}</td>
+                              <td className="py-2.5 px-3 text-slate-600">{formatDate(inv.due_date)}</td>
+                              <td className="py-2.5 px-3 text-right font-medium">
+                                {formatCurrency(inv.total_amount)}
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-emerald-600">
+                                {formatCurrency(inv.paid_amount)}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-bold text-rose-600">
+                                {formatCurrency(Number(inv.total_amount) - Number(inv.paid_amount))}
+                              </td>
+                              <td className="py-2.5 px-3 text-center">
+                                <span className="px-2 py-0.5 rounded-full text-[10px] uppercase font-bold bg-slate-100 text-slate-700">
+                                  {inv.status}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </TabsContent>
+
+                {/* Tab 3: Follow-up Log */}
+                <TabsContent value="followups" className="pt-3">
+                  <div className="space-y-2">
+                    {customerFollowUps.length === 0 ? (
+                      <div className="p-8 text-center text-slate-400 text-xs">
+                        No previous follow-up records logged for this customer.
+                      </div>
+                    ) : (
+                      customerFollowUps.map((f) => (
+                        <div
+                          key={f.id}
+                          className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl text-xs space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-slate-800 flex items-center gap-1.5 capitalize">
+                              <MessageSquare className="w-3.5 h-3.5 text-blue-600" />
+                              {f.reminder_type} Reminder
+                            </span>
+                            <span className="text-[10px] text-slate-500">
+                              {formatDateTime(f.reminder_date)}
+                            </span>
+                          </div>
+                          {f.response_notes && (
+                            <p className="text-slate-700 font-medium bg-white p-2 rounded-lg border border-slate-200/60">
+                              Note: {f.response_notes}
+                            </p>
+                          )}
+                          <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
+                            <span className="capitalize">Status: <strong className="text-slate-800">{f.status.replace('_', ' ')}</strong></span>
+                            {f.next_follow_up_date && (
+                              <span>Next follow-up: {formatDate(f.next_follow_up_date)}</span>
+                            )}
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </TabsContent>
+              </Tabs>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* WhatsApp Modal */}
       <WhatsAppReminderModal
-        open={reminderModalOpen}
-        onOpenChange={setReminderModalOpen}
-        data={reminderData}
-        onSuccess={() => fetchData()}
+        isOpen={!!reminderTarget}
+        onClose={() => setReminderTarget(null)}
+        customer={reminderTarget}
+        onSuccess={fetchCustomerData}
+      />
+
+      {/* CSV Bulk Import Modal */}
+      <CsvImportModal
+        isOpen={isImportOpen}
+        onClose={() => setIsImportOpen(false)}
+        type="customers"
+        onSuccess={fetchCustomerData}
       />
     </div>
   );

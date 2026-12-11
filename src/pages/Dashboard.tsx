@@ -1,464 +1,425 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
+import { useAuth } from '@/contexts/AuthContext';
+import { Customer, Invoice, Payment } from '@/types/database';
 import { formatCurrency, formatDate, getOverdueDays } from '@/lib/formatters';
-import { 
-  DollarSign, 
-  AlertTriangle, 
-  CheckCircle2, 
-  Clock, 
-  Users, 
-  ArrowUpRight, 
-  Plus, 
-  CreditCard, 
-  MessageSquare, 
-  FileSpreadsheet, 
-  Calendar,
-  Sparkles,
-  TrendingUp,
-  Receipt
-} from 'lucide-react';
+import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
+import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import {
+  TrendingUp,
+  AlertTriangle,
+  Clock,
+  Users,
+  FileText,
+  PlusCircle,
+  CreditCard,
+  MessageSquare,
+  Sparkles,
+  ArrowUpRight,
+  ChevronRight,
+  ShieldAlert,
+} from 'lucide-react';
+import {
   ResponsiveContainer,
-  AreaChart,
-  Area,
+  BarChart,
+  Bar,
   XAxis,
   YAxis,
   Tooltip,
-  BarChart,
-  Bar,
   Cell,
+  AreaChart,
+  Area,
 } from 'recharts';
-import { WhatsAppReminderModal, ReminderCustomerInfo } from '@/components/followups/WhatsAppReminderModal';
-import { format, subDays, startOfMonth, parseISO, isAfter } from 'date-fns';
 
-export const Dashboard: React.FC = () => {
+export const DashboardPage: React.FC = () => {
   const { currentBusiness, loadDemoData } = useAuth();
   const navigate = useNavigate();
 
   const [loading, setLoading] = useState(true);
-  const [invoices, setInvoices] = useState<any[]>([]);
-  const [payments, setPayments] = useState<any[]>([]);
-  const [customers, setCustomers] = useState<any[]>([]);
-  const [analyticsTimeframe, setAnalyticsTimeframe] = useState<'30d' | '7d' | '90d'>('30d');
+  const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [payments, setPayments] = useState<Payment[]>([]);
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [timeframe, setTimeframe] = useState<'30days' | '3months' | 'all'>('30days');
 
-  // WhatsApp modal state
-  const [reminderData, setReminderData] = useState<ReminderCustomerInfo | null>(null);
-  const [reminderModalOpen, setReminderModalOpen] = useState(false);
+  // WhatsApp Follow-up modal state
+  const [activeReminderCustomer, setActiveReminderCustomer] = useState<Customer | null>(null);
+  const [activeReminderInvoice, setActiveReminderInvoice] = useState<Invoice | null>(null);
+  const [isReminderOpen, setIsReminderOpen] = useState(false);
 
-  const fetchDashboardData = async () => {
+  const fetchData = useCallback(async () => {
     if (!currentBusiness) return;
     setLoading(true);
+
     try {
       // 1. Fetch Invoices
-      const { data: invData, error: invErr } = await supabase
+      const { data: invData } = await supabase
         .from('invoices')
         .select('*, customer:customers(*)')
         .eq('business_id', currentBusiness.id)
-        .order('invoice_date', { ascending: false });
-
-      if (invErr) throw invErr;
+        .order('created_at', { ascending: false });
 
       // 2. Fetch Payments
-      const { data: payData, error: payErr } = await supabase
+      const { data: payData } = await supabase
         .from('payments')
         .select('*, customer:customers(*), invoice:invoices(*)')
         .eq('business_id', currentBusiness.id)
         .order('payment_date', { ascending: false });
 
-      if (payErr) throw payErr;
-
       // 3. Fetch Customers
-      const { data: custData, error: custErr } = await supabase
+      const { data: custData } = await supabase
         .from('customers')
         .select('*')
-        .eq('business_id', currentBusiness.id);
+        .eq('business_id', currentBusiness.id)
+        .order('name');
 
-      if (custErr) throw custErr;
-
-      setInvoices(invData || []);
-      setPayments(payData || []);
-      setCustomers(custData || []);
+      setInvoices((invData || []) as Invoice[]);
+      setPayments((payData || []) as Payment[]);
+      setCustomers((custData || []) as Customer[]);
     } catch (err) {
-      console.error('Error fetching dashboard data:', err);
+      console.error('Failed to load dashboard data:', err);
     } finally {
       setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    fetchDashboardData();
   }, [currentBusiness]);
 
-  // Financial Calculations
+  useEffect(() => {
+    fetchData();
+  }, [fetchData]);
+
+  // Aggregate Key Metrics
   const metrics = useMemo(() => {
-    const today = new Date().toISOString().split('T')[0];
-    const monthStart = format(startOfMonth(new Date()), 'yyyy-MM-dd');
-
     let totalOutstanding = 0;
-    let overdueAmount = 0;
-    let pendingInvoicesCount = 0;
+    let totalOverdue = 0;
+    let pendingInvoiceCount = 0;
 
+    const todayStr = new Date().toISOString().split('T')[0];
+    const currentMonthPrefix = todayStr.substring(0, 7); // YYYY-MM
+
+    // Invoices calculation
     invoices.forEach((inv) => {
-      if (inv.status !== 'cancelled' && inv.status !== 'paid') {
-        const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-        if (remaining > 0) {
-          totalOutstanding += remaining;
-          pendingInvoicesCount += 1;
-          if (inv.due_date < today) {
-            overdueAmount += remaining;
-          }
+      if (inv.status === 'cancelled') return;
+      const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
+      if (unpaid > 0) {
+        totalOutstanding += unpaid;
+        pendingInvoiceCount++;
+        // Check if overdue
+        if (inv.due_date < todayStr) {
+          totalOverdue += unpaid;
         }
       }
     });
 
-    // Collected this month
+    // Payments collected this month
     let collectedThisMonth = 0;
     payments.forEach((pay) => {
-      if (pay.payment_date >= monthStart) {
+      if (pay.payment_date && pay.payment_date.startsWith(currentMonthPrefix)) {
         collectedThisMonth += Number(pay.amount);
       }
     });
 
     return {
       totalOutstanding,
-      overdueAmount,
+      totalOverdue,
       collectedThisMonth,
-      pendingInvoicesCount,
-      activeCustomersCount: customers.length,
+      pendingInvoiceCount,
+      activeCustomerCount: customers.length,
     };
   }, [invoices, payments, customers]);
 
-  // Aging breakdown for 0-30, 31-60, 61-90, 90+ days
+  // Aging Breakdown calculation
   const agingData = useMemo(() => {
-    let b0_30 = 0;
-    let b31_60 = 0;
-    let b61_90 = 0;
-    let b90_plus = 0;
+    let b0to30 = 0;
+    let b31to60 = 0;
+    let b61to90 = 0;
+    let b90plus = 0;
 
     invoices.forEach((inv) => {
-      if (inv.status !== 'cancelled' && inv.status !== 'paid') {
-        const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-        if (remaining > 0) {
-          const daysOverdue = getOverdueDays(inv.due_date);
-          if (daysOverdue <= 30) {
-            b0_30 += remaining;
-          } else if (daysOverdue <= 60) {
-            b31_60 += remaining;
-          } else if (daysOverdue <= 90) {
-            b61_90 += remaining;
-          } else {
-            b90_plus += remaining;
-          }
-        }
+      if (inv.status === 'cancelled') return;
+      const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
+      if (unpaid <= 0) return;
+
+      const days = getOverdueDays(inv.due_date);
+      if (days <= 30) {
+        b0to30 += unpaid;
+      } else if (days <= 60) {
+        b31to60 += unpaid;
+      } else if (days <= 90) {
+        b61to90 += unpaid;
+      } else {
+        b90plus += unpaid;
       }
     });
 
     return [
-      { name: '0–30 Days', amount: b0_30, color: '#3B82F6' },
-      { name: '31–60 Days', amount: b31_60, color: '#F59E0B' },
-      { name: '61–90 Days', amount: b61_90, color: '#F97316' },
-      { name: '90+ Days', amount: b90_plus, color: '#EF4444' },
+      { name: '0-30 Days', amount: b0to30, color: '#3B82F6' },
+      { name: '31-60 Days', amount: b31to60, color: '#F59E0B' },
+      { name: '61-90 Days', amount: b61to90, color: '#F97316' },
+      { name: '90+ Days', amount: b90plus, color: '#EF4444' },
     ];
   }, [invoices]);
 
-  // Collections over time for chart
+  // Collection History Chart (group payments by date)
   const collectionTrendData = useMemo(() => {
-    const daysCount = analyticsTimeframe === '7d' ? 7 : analyticsTimeframe === '30d' ? 30 : 90;
-    const dateMap = new Map<string, number>();
+    const map = new Map<string, number>();
 
-    // Initialise all dates in window with 0
-    for (let i = daysCount - 1; i >= 0; i--) {
-      const d = format(subDays(new Date(), i), 'yyyy-MM-dd');
-      dateMap.set(d, 0);
+    // Generate recent dates
+    const daysToShow = timeframe === '30days' ? 30 : timeframe === '3months' ? 90 : 180;
+    const now = new Date();
+    for (let i = daysToShow - 1; i >= 0; i--) {
+      const d = new Date();
+      d.setDate(now.getDate() - i);
+      const key = d.toISOString().split('T')[0];
+      map.set(key, 0);
     }
 
-    payments.forEach((pay) => {
-      if (dateMap.has(pay.payment_date)) {
-        dateMap.set(pay.payment_date, (dateMap.get(pay.payment_date) || 0) + Number(pay.amount));
+    payments.forEach((p) => {
+      if (p.payment_date && map.has(p.payment_date)) {
+        map.set(p.payment_date, (map.get(p.payment_date) || 0) + Number(p.amount));
       }
     });
 
-    return Array.from(dateMap.entries()).map(([dateStr, amount]) => ({
-      date: format(parseISO(dateStr), daysCount <= 14 ? 'dd MMM' : 'dd/MM'),
-      fullDate: dateStr,
-      collected: amount,
+    return Array.from(map.entries()).map(([dateStr, amount]) => ({
+      date: formatDate(dateStr),
+      amount,
     }));
-  }, [payments, analyticsTimeframe]);
+  }, [payments, timeframe]);
 
-  // Today's Follow-up list: Invoices due today or overdue with remaining balance > 0
-  const todaysFollowups = useMemo(() => {
-    const today = new Date().toISOString().split('T')[0];
+  // Follow-up Queue: Overdue or due today invoices
+  const followUpQueue = useMemo(() => {
     return invoices
       .filter((inv) => {
-        const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-        return remaining > 0 && inv.status !== 'cancelled' && inv.due_date <= today;
+        if (inv.status === 'cancelled' || inv.status === 'paid') return false;
+        const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
+        return unpaid > 0;
       })
-      .sort((a, b) => (a.due_date > b.due_date ? 1 : -1))
+      .map((inv) => ({
+        ...inv,
+        overdueDays: getOverdueDays(inv.due_date),
+        unpaid: Number(inv.total_amount) - Number(inv.paid_amount),
+      }))
+      .sort((a, b) => b.overdueDays - a.overdueDays)
       .slice(0, 5);
   }, [invoices]);
 
-  const handleOpenReminder = (inv: any) => {
-    const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-    setReminderData({
-      customerId: inv.customer?.id,
-      customerName: inv.customer?.name || 'Customer',
-      phone: inv.customer?.phone || '',
-      invoiceId: inv.id,
-      invoiceNumber: inv.invoice_number,
-      invoiceDate: inv.invoice_date,
-      dueDate: inv.due_date,
-      amount: remaining,
-    });
-    setReminderModalOpen(true);
+  const handleOpenReminder = (inv: Invoice) => {
+    if (inv.customer) {
+      setActiveReminderCustomer(inv.customer);
+      setActiveReminderInvoice(inv);
+      setIsReminderOpen(true);
+    }
   };
 
-  const hasData = invoices.length > 0 || payments.length > 0 || customers.length > 0;
-
   return (
-    <div className="space-y-8">
-      {/* Page Header & Quick Actions */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+    <div className="space-y-6">
+      {/* Top Banner & Quick Actions */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight text-slate-900">
-            Receivables Overview
-          </h2>
-          <p className="text-sm text-slate-500 mt-1">
-            Real-time accounts receivable, aging breakdown & cash collection status.
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+            Receivables Dashboard
+          </h1>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Real-time cashflow status, overdue aging distribution, and debtor recovery actions
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             size="sm"
             variant="outline"
             onClick={() => navigate('/customers?action=new')}
-            className="rounded-lg h-9 text-xs border-slate-200"
+            className="text-xs h-9 rounded-lg border-slate-200"
           >
-            <Plus className="w-3.5 h-3.5 mr-1.5" />
-            Add Customer
+            <Users className="w-3.5 h-3.5 mr-1.5 text-slate-500" />
+            + Customer
           </Button>
-
           <Button
             size="sm"
             variant="outline"
-            onClick={() => navigate('/invoices?action=new')}
-            className="rounded-lg h-9 text-xs border-slate-200"
+            onClick={() => navigate('/payments?action=new')}
+            className="text-xs h-9 rounded-lg border-slate-200"
           >
-            <Receipt className="w-3.5 h-3.5 mr-1.5" />
-            Create Invoice
+            <CreditCard className="w-3.5 h-3.5 mr-1.5 text-emerald-600" />
+            Record Payment
           </Button>
-
           <Button
             size="sm"
-            onClick={() => navigate('/payments?action=record')}
-            className="rounded-lg h-9 text-xs bg-blue-600 hover:bg-blue-700 text-white shadow-sm shadow-blue-500/20"
+            onClick={() => navigate('/invoices?action=new')}
+            className="bg-blue-600 hover:bg-blue-700 text-white text-xs h-9 rounded-lg shadow-sm"
           >
-            <CreditCard className="w-3.5 h-3.5 mr-1.5" />
-            Record Payment
+            <PlusCircle className="w-3.5 h-3.5 mr-1.5" />
+            Create Invoice
           </Button>
         </div>
       </div>
 
-      {/* Empty State Banner if no records exist */}
-      {!loading && !hasData && (
-        <div className="bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-200 rounded-2xl p-6 sm:p-8 flex flex-col md:flex-row items-center justify-between gap-6">
-          <div className="max-w-xl">
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-100 text-blue-800 mb-3">
-              <Sparkles className="w-3.5 h-3.5" />
-              Welcome to your new workspace
-            </span>
-            <h3 className="text-lg font-bold text-slate-900">
-              Ready to recover overdue payments faster?
-            </h3>
-            <p className="text-sm text-slate-600 mt-1">
-              You can start fresh by adding your first customer and invoice, or click below to load realistic sample Indian business records to explore all features right away.
-            </p>
-          </div>
-          <div className="flex flex-col sm:flex-row gap-3 shrink-0">
-            <Button
-              onClick={() => loadDemoData().then(() => fetchDashboardData())}
-              className="bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold shadow-md gap-2"
-            >
-              <Sparkles className="w-4 h-4" />
-              Load Sample Indian Data
-            </Button>
-            <Button
-              variant="outline"
-              onClick={() => navigate('/customers?action=new')}
-              className="rounded-xl text-xs font-semibold border-slate-300"
-            >
-              Add First Customer
-            </Button>
-          </div>
-        </div>
+      {/* Empty State Prompt if zero records */}
+      {!loading && invoices.length === 0 && (
+        <Card className="border-blue-200 bg-gradient-to-r from-blue-50/60 to-indigo-50/40 border">
+          <CardContent className="p-6 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-md">
+                <Sparkles className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="font-semibold text-slate-900 text-sm">
+                  Welcome to {currentBusiness?.name || 'your workspace'}!
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Your receivables ledger is currently empty. You can create your first customer or load Indian SMB sample data in 1 click to test features.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Button
+                size="sm"
+                onClick={loadDemoData}
+                className="bg-blue-600 hover:bg-blue-700 text-white text-xs rounded-lg"
+              >
+                <Sparkles className="w-3.5 h-3.5 mr-1.5" />
+                Load Sample Demo Data
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => navigate('/customers?action=new')}
+                className="text-xs rounded-lg bg-white"
+              >
+                Create Customer
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
       )}
 
-      {/* A. Summary Cards */}
+      {/* A. 5 Key Financial Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         {/* Total Outstanding */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm hover:shadow transition-shadow">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-500">Total Outstanding</span>
+        <Card className="bg-white border-slate-200 shadow-sm rounded-2xl hover:shadow-md transition-shadow">
+          <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between space-y-0">
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Total Outstanding</span>
             <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
-              <DollarSign className="w-4 h-4" />
+              <Clock className="w-4 h-4" />
             </div>
-          </div>
-          <p className="text-2xl font-extrabold text-slate-900 mt-3 tracking-tight">
-            {formatCurrency(metrics.totalOutstanding)}
-          </p>
-          <div className="flex items-center gap-1.5 text-[11px] text-slate-500 mt-1">
-            <span>Across all pending accounts</span>
-          </div>
-        </div>
+          </CardHeader>
+          <CardContent className="p-4 pt-0">
+            <div className="text-2xl font-bold tracking-tight text-slate-900">
+              {formatCurrency(metrics.totalOutstanding)}
+            </div>
+            <p className="text-[11px] text-slate-500 mt-1 flex items-center gap-1">
+              <span>{metrics.pendingInvoiceCount} invoices pending</span>
+            </p>
+          </CardContent>
+        </Card>
 
         {/* Overdue Amount */}
-        <div className="bg-white p-5 rounded-2xl border border-rose-200/80 shadow-sm hover:shadow transition-shadow">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-rose-600 font-semibold">Overdue Dues</span>
+        <Card className="bg-white border-rose-100 shadow-sm rounded-2xl hover:shadow-md transition-shadow">
+          <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between space-y-0">
+            <span className="text-xs font-semibold text-rose-600 uppercase tracking-wider">Overdue Amount</span>
             <div className="w-8 h-8 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center">
               <AlertTriangle className="w-4 h-4" />
             </div>
-          </div>
-          <p className="text-2xl font-extrabold text-rose-600 mt-3 tracking-tight">
-            {formatCurrency(metrics.overdueAmount)}
-          </p>
-          <div className="flex items-center gap-1 text-[11px] text-rose-500 mt-1">
-            <span>Needs immediate follow-up</span>
-          </div>
-        </div>
+          </CardHeader>
+          <CardContent className="p-4 pt-0">
+            <div className="text-2xl font-bold tracking-tight text-rose-600">
+              {formatCurrency(metrics.totalOverdue)}
+            </div>
+            <p className="text-[11px] text-slate-500 mt-1 flex items-center gap-1 font-medium">
+              <ShieldAlert className="w-3.5 h-3.5 text-rose-500" />
+              <span>Needs follow-up action</span>
+            </p>
+          </CardContent>
+        </Card>
 
         {/* Collected This Month */}
-        <div className="bg-white p-5 rounded-2xl border border-emerald-200/80 shadow-sm hover:shadow transition-shadow">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-emerald-700 font-semibold">Collected (Month)</span>
+        <Card className="bg-white border-slate-200 shadow-sm rounded-2xl hover:shadow-md transition-shadow">
+          <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between space-y-0">
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Collected This Month</span>
             <div className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
-              <CheckCircle2 className="w-4 h-4" />
+              <TrendingUp className="w-4 h-4" />
             </div>
-          </div>
-          <p className="text-2xl font-extrabold text-emerald-600 mt-3 tracking-tight">
-            {formatCurrency(metrics.collectedThisMonth)}
-          </p>
-          <div className="flex items-center gap-1 text-[11px] text-emerald-600 mt-1">
-            <TrendingUp className="w-3 h-3" />
-            <span>Cleared into bank</span>
-          </div>
-        </div>
+          </CardHeader>
+          <CardContent className="p-4 pt-0">
+            <div className="text-2xl font-bold tracking-tight text-emerald-600">
+              {formatCurrency(metrics.collectedThisMonth)}
+            </div>
+            <p className="text-[11px] text-emerald-700 mt-1 flex items-center gap-1 font-medium">
+              <ArrowUpRight className="w-3.5 h-3.5" />
+              <span>Cash inflow this calendar month</span>
+            </p>
+          </CardContent>
+        </Card>
 
-        {/* Total Pending Invoices */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm hover:shadow transition-shadow">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-500">Unsettled Bills</span>
+        {/* Pending Invoices */}
+        <Card className="bg-white border-slate-200 shadow-sm rounded-2xl hover:shadow-md transition-shadow">
+          <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between space-y-0">
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Unsettled Bills</span>
             <div className="w-8 h-8 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center">
-              <Clock className="w-4 h-4" />
+              <FileText className="w-4 h-4" />
             </div>
-          </div>
-          <p className="text-2xl font-extrabold text-slate-900 mt-3 tracking-tight">
-            {metrics.pendingInvoicesCount}
-          </p>
-          <div className="text-[11px] text-slate-500 mt-1">
-            <span>Invoices unpaid or partial</span>
-          </div>
-        </div>
+          </CardHeader>
+          <CardContent className="p-4 pt-0">
+            <div className="text-2xl font-bold tracking-tight text-slate-900">
+              {metrics.pendingInvoiceCount}
+            </div>
+            <p className="text-[11px] text-slate-500 mt-1">
+              Partially paid & unpaid
+            </p>
+          </CardContent>
+        </Card>
 
         {/* Active Customers */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm hover:shadow transition-shadow">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-500">Active Customers</span>
-            <div className="w-8 h-8 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center">
+        <Card className="bg-white border-slate-200 shadow-sm rounded-2xl hover:shadow-md transition-shadow">
+          <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between space-y-0">
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Credit Customers</span>
+            <div className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
               <Users className="w-4 h-4" />
             </div>
-          </div>
-          <p className="text-2xl font-extrabold text-slate-900 mt-3 tracking-tight">
-            {metrics.activeCustomersCount}
-          </p>
-          <div className="text-[11px] text-slate-500 mt-1">
-            <span>In your customer directory</span>
-          </div>
-        </div>
+          </CardHeader>
+          <CardContent className="p-4 pt-0">
+            <div className="text-2xl font-bold tracking-tight text-slate-900">
+              {metrics.activeCustomerCount}
+            </div>
+            <p className="text-[11px] text-slate-500 mt-1">
+              Active ledger accounts
+            </p>
+          </CardContent>
+        </Card>
       </div>
 
-      {/* B & C. Analytics Section: Collection Chart & Aging Breakdown */}
+      {/* Analytics Charts Grid: Ageing Breakdown & Collection Trends */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Collection Analytics (8 Cols) */}
-        <div className="lg:col-span-8 bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-6">
-            <div>
-              <h3 className="text-base font-bold text-slate-900">Collection Velocity Over Time</h3>
-              <p className="text-xs text-slate-500">Payment receipts logged into RecoverFlow</p>
-            </div>
-
-            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
-              <button
-                onClick={() => setAnalyticsTimeframe('7d')}
-                className={`px-2.5 py-1 text-xs rounded-md font-medium transition-colors ${
-                  analyticsTimeframe === '7d' ? 'bg-white shadow text-slate-900' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                7 Days
-              </button>
-              <button
-                onClick={() => setAnalyticsTimeframe('30d')}
-                className={`px-2.5 py-1 text-xs rounded-md font-medium transition-colors ${
-                  analyticsTimeframe === '30d' ? 'bg-white shadow text-slate-900' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                30 Days
-              </button>
-              <button
-                onClick={() => setAnalyticsTimeframe('90d')}
-                className={`px-2.5 py-1 text-xs rounded-md font-medium transition-colors ${
-                  analyticsTimeframe === '90d' ? 'bg-white shadow text-slate-900' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                3 Months
-              </button>
-            </div>
-          </div>
-
-          <div className="h-64 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={collectionTrendData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                <defs>
-                  <linearGradient id="colorCollected" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#10B981" stopOpacity={0.25} />
-                    <stop offset="95%" stopColor="#10B981" stopOpacity={0} />
-                  </linearGradient>
-                </defs>
-                <XAxis dataKey="date" stroke="#94A3B8" fontSize={11} tickLine={false} />
-                <YAxis stroke="#94A3B8" fontSize={11} tickLine={false} tickFormatter={(val) => `₹${val / 1000}k`} />
-                <Tooltip
-                  formatter={(value: any) => [formatCurrency(Number(value)), 'Collected']}
-                  labelFormatter={(label, payload) => payload?.[0]?.payload?.fullDate ? formatDate(payload[0].payload.fullDate) : label}
-                  contentStyle={{ backgroundColor: '#0F172A', color: '#FFF', borderRadius: '8px', border: 'none', fontSize: '12px' }}
-                />
-                <Area type="monotone" dataKey="collected" stroke="#10B981" strokeWidth={2.5} fillOpacity={1} fill="url(#colorCollected)" />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        {/* Outstanding Payment Aging Breakdown (4 Cols) */}
-        <div className="lg:col-span-4 bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between mb-4">
+        {/* Outstanding Ageing Breakdown (5 cols) */}
+        <Card className="lg:col-span-5 bg-white border-slate-200 shadow-sm rounded-2xl">
+          <CardHeader className="pb-2">
+            <div className="flex items-center justify-between">
               <div>
-                <h3 className="text-base font-bold text-slate-900">Aging Breakdown</h3>
-                <p className="text-xs text-slate-500">Overdue days calculated from invoice due date</p>
+                <CardTitle className="text-sm font-bold text-slate-900">
+                  Aging Receivables Breakdown
+                </CardTitle>
+                <CardDescription className="text-xs text-slate-500">
+                  Outstanding balances categorized by days past due
+                </CardDescription>
               </div>
+              <Badge variant="outline" className="text-[10px] border-slate-200 font-mono">
+                Real-time
+              </Badge>
             </div>
-
-            <div className="h-44 w-full">
+          </CardHeader>
+          <CardContent className="pt-2">
+            <div className="h-56 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={agingData} margin={{ top: 10, right: 0, left: -25, bottom: 0 }}>
-                  <XAxis dataKey="name" stroke="#94A3B8" fontSize={10} tickLine={false} />
-                  <YAxis stroke="#94A3B8" fontSize={10} tickLine={false} tickFormatter={(v) => `₹${v / 1000}k`} />
+                <BarChart data={agingData} margin={{ top: 15, right: 10, left: -20, bottom: 0 }}>
+                  <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#64748B' }} />
+                  <YAxis
+                    tick={{ fontSize: 10, fill: '#64748B' }}
+                    tickFormatter={(val) => `₹${(val / 1000).toFixed(0)}k`}
+                  />
                   <Tooltip
-                    formatter={(val: any) => [formatCurrency(Number(val)), 'Receivable']}
-                    contentStyle={{ backgroundColor: '#0F172A', color: '#FFF', borderRadius: '8px', border: 'none', fontSize: '11px' }}
+                    formatter={(val: number) => [formatCurrency(val), 'Outstanding']}
+                    contentStyle={{ borderRadius: 10, border: '1px solid #E2E8F0', fontSize: 12 }}
                   />
                   <Bar dataKey="amount" radius={[6, 6, 0, 0]}>
                     {agingData.map((entry, index) => (
@@ -468,180 +429,241 @@ export const Dashboard: React.FC = () => {
                 </BarChart>
               </ResponsiveContainer>
             </div>
-          </div>
 
-          <div className="grid grid-cols-2 gap-2 mt-4 pt-4 border-t border-slate-100">
-            {agingData.map((item) => (
-              <div key={item.name} className="p-2 rounded-lg bg-slate-50 border border-slate-100">
-                <div className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full" style={{ backgroundColor: item.color }} />
-                  <span className="text-[11px] font-medium text-slate-600">{item.name}</span>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-3 border-t border-slate-100 text-center">
+              {agingData.map((item) => (
+                <div key={item.name} className="p-2 rounded-xl bg-slate-50">
+                  <span className="text-[10px] text-slate-500 block">{item.name}</span>
+                  <span className="text-xs font-bold text-slate-900 mt-0.5 block truncate">
+                    {formatCurrency(item.amount)}
+                  </span>
                 </div>
-                <p className="text-xs font-bold text-slate-900 mt-1">{formatCurrency(item.amount)}</p>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Collection Trend Line Chart (7 cols) */}
+        <Card className="lg:col-span-7 bg-white border-slate-200 shadow-sm rounded-2xl">
+          <CardHeader className="pb-2">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <CardTitle className="text-sm font-bold text-slate-900">
+                  Payment Collections Trend
+                </CardTitle>
+                <CardDescription className="text-xs text-slate-500">
+                  Actual funds received into your accounts
+                </CardDescription>
               </div>
-            ))}
-          </div>
-        </div>
+              <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg self-start">
+                <button
+                  onClick={() => setTimeframe('30days')}
+                  className={`text-[11px] px-2.5 py-1 rounded-md font-medium transition-all ${
+                    timeframe === '30days' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  30 Days
+                </button>
+                <button
+                  onClick={() => setTimeframe('3months')}
+                  className={`text-[11px] px-2.5 py-1 rounded-md font-medium transition-all ${
+                    timeframe === '3months' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  3 Months
+                </button>
+                <button
+                  onClick={() => setTimeframe('all')}
+                  className={`text-[11px] px-2.5 py-1 rounded-md font-medium transition-all ${
+                    timeframe === 'all' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  6 Months
+                </button>
+              </div>
+            </div>
+          </CardHeader>
+          <CardContent className="pt-2">
+            <div className="h-64 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={collectionTrendData} margin={{ top: 10, right: 10, left: -15, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="colorAmount" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#10B981" stopOpacity={0.25} />
+                      <stop offset="95%" stopColor="#10B981" stopOpacity={0.0} />
+                    </linearGradient>
+                  </defs>
+                  <XAxis dataKey="date" tick={{ fontSize: 10, fill: '#64748B' }} minTickGap={20} />
+                  <YAxis
+                    tick={{ fontSize: 10, fill: '#64748B' }}
+                    tickFormatter={(val) => `₹${(val / 1000).toFixed(0)}k`}
+                  />
+                  <Tooltip
+                    formatter={(val: number) => [formatCurrency(val), 'Collected']}
+                    contentStyle={{ borderRadius: 10, border: '1px solid #E2E8F0', fontSize: 12 }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="amount"
+                    stroke="#10B981"
+                    strokeWidth={2.5}
+                    fillOpacity={1}
+                    fill="url(#colorAmount)"
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          </CardContent>
+        </Card>
       </div>
 
-      {/* E & D. Today's Follow-ups & Recent Invoices / Transactions */}
+      {/* Two Column Grid: Today's Follow-up Queue & Recent Transactions */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Today's Follow-ups (6 Cols) */}
-        <div className="lg:col-span-6 bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm">
-          <div className="flex items-center justify-between mb-4">
+        {/* Urgent Follow-ups Table (7 cols) */}
+        <Card className="lg:col-span-7 bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
+          <CardHeader className="p-4 border-b border-slate-100 flex flex-row items-center justify-between">
             <div>
-              <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                <span>Follow-ups Needing Attention</span>
+              <CardTitle className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <span>Priority Follow-ups Today</span>
                 <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
-              </h3>
-              <p className="text-xs text-slate-500">Invoices due or overdue requiring polite reminder</p>
+              </CardTitle>
+              <CardDescription className="text-xs text-slate-500">
+                Customers with overdue receivables requiring reminder action
+              </CardDescription>
             </div>
             <Button
               variant="ghost"
               size="sm"
               onClick={() => navigate('/follow-ups')}
-              className="text-xs text-blue-600 hover:text-blue-700 font-semibold gap-1"
+              className="text-xs text-blue-600 hover:text-blue-700 hover:bg-blue-50 font-medium"
             >
-              View All
-              <ArrowUpRight className="w-3.5 h-3.5" />
+              View All ({invoices.filter((i) => i.status === 'overdue' || (i.due_date <= new Date().toISOString().split('T')[0] && i.status !== 'paid')).length})
+              <ChevronRight className="w-3.5 h-3.5 ml-1" />
             </Button>
-          </div>
+          </CardHeader>
 
-          {todaysFollowups.length === 0 ? (
-            <div className="text-center py-10 bg-slate-50/80 rounded-xl border border-dashed border-slate-200">
-              <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto mb-2" />
-              <p className="text-sm font-semibold text-slate-800">All caught up!</p>
-              <p className="text-xs text-slate-500 mt-0.5">No invoices currently overdue for follow-up today.</p>
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-100">
-              {todaysFollowups.map((inv) => {
-                const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-                const overdueDays = getOverdueDays(inv.due_date);
-                return (
-                  <div key={inv.id} className="py-3 flex items-center justify-between gap-3">
-                    <div className="min-w-0">
+          <CardContent className="p-0">
+            {followUpQueue.length === 0 ? (
+              <div className="p-8 text-center text-slate-500 text-xs">
+                No overdue follow-ups! All active customer accounts are up to date.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {followUpQueue.map((inv) => (
+                  <div
+                    key={inv.id}
+                    className="p-3.5 sm:px-4 flex items-center justify-between hover:bg-slate-50/80 transition-colors"
+                  >
+                    <div className="space-y-0.5 max-w-[55%]">
                       <div className="flex items-center gap-2">
-                        <p className="text-xs font-bold text-slate-900 truncate">
+                        <span className="text-xs font-semibold text-slate-900 truncate">
                           {inv.customer?.name}
-                        </p>
-                        {inv.customer?.company_name && (
-                          <span className="text-[10px] text-slate-400 truncate">
-                            • {inv.customer.company_name}
+                        </span>
+                        {inv.overdueDays > 0 ? (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700">
+                            {inv.overdueDays}d overdue
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                            Due today
                           </span>
                         )}
                       </div>
-                      <div className="flex items-center gap-2 text-[11px] text-slate-500 mt-0.5">
-                        <span className="font-mono text-slate-700">{inv.invoice_number}</span>
-                        <span>•</span>
-                        <span className="text-rose-600 font-semibold">
-                          {overdueDays === 0 ? 'Due Today' : `${overdueDays}d overdue`}
-                        </span>
-                      </div>
+                      <p className="text-[11px] text-slate-500 truncate">
+                        Inv #{inv.invoice_number} • {inv.customer?.phone || 'No phone'}
+                      </p>
                     </div>
 
-                    <div className="flex items-center gap-3 shrink-0">
+                    <div className="flex items-center gap-3">
                       <div className="text-right">
-                        <p className="text-xs font-bold text-slate-900">{formatCurrency(remaining)}</p>
-                        <p className="text-[10px] text-slate-400">Due: {formatDate(inv.due_date)}</p>
+                        <span className="text-xs font-bold text-rose-600 block">
+                          {formatCurrency(inv.unpaid)}
+                        </span>
+                        <span className="text-[10px] text-slate-400">Balance</span>
                       </div>
 
                       <Button
                         size="sm"
                         onClick={() => handleOpenReminder(inv)}
-                        className="bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/70 h-8 px-2.5 rounded-lg text-xs gap-1.5 shadow-none"
+                        className="bg-[#25D366] hover:bg-[#20bd5a] text-white text-xs h-8 px-2.5 rounded-lg flex items-center gap-1 shadow-xs"
                       >
-                        <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
+                        <MessageSquare className="w-3.5 h-3.5 fill-white" />
                         <span className="hidden sm:inline">WhatsApp</span>
                       </Button>
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
 
-        {/* Recent Invoices & Status (6 Cols) */}
-        <div className="lg:col-span-6 bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm">
-          <div className="flex items-center justify-between mb-4">
+        {/* Recent Payment Transactions (5 cols) */}
+        <Card className="lg:col-span-5 bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
+          <CardHeader className="p-4 border-b border-slate-100 flex flex-row items-center justify-between">
             <div>
-              <h3 className="text-base font-bold text-slate-900">Recent Invoices</h3>
-              <p className="text-xs text-slate-500">Latest accounts receivable issued</p>
+              <CardTitle className="text-sm font-bold text-slate-900">
+                Recent Collections
+              </CardTitle>
+              <CardDescription className="text-xs text-slate-500">
+                Latest settlements received
+              </CardDescription>
             </div>
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => navigate('/invoices')}
-              className="text-xs text-blue-600 hover:text-blue-700 font-semibold gap-1"
+              onClick={() => navigate('/payments')}
+              className="text-xs text-blue-600 hover:text-blue-700 hover:bg-blue-50 font-medium"
             >
-              All Invoices
-              <ArrowUpRight className="w-3.5 h-3.5" />
+              All Payments
+              <ChevronRight className="w-3.5 h-3.5 ml-1" />
             </Button>
-          </div>
+          </CardHeader>
 
-          {invoices.length === 0 ? (
-            <div className="text-center py-10 bg-slate-50/80 rounded-xl border border-dashed border-slate-200">
-              <Receipt className="w-8 h-8 text-slate-400 mx-auto mb-2" />
-              <p className="text-sm font-semibold text-slate-800">No invoices generated yet</p>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => navigate('/invoices?action=new')}
-                className="mt-2 text-xs"
-              >
-                Create your first invoice
-              </Button>
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-100">
-              {invoices.slice(0, 5).map((inv) => {
-                const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-                return (
-                  <div key={inv.id} className="py-3 flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-mono font-semibold text-slate-900">
-                          {inv.invoice_number}
-                        </span>
-                        <Badge
-                          variant="outline"
-                          className={`text-[10px] uppercase font-semibold px-1.5 py-0 ${
-                            inv.status === 'paid'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : inv.status === 'overdue'
-                              ? 'bg-rose-50 text-rose-700 border-rose-200'
-                              : inv.status === 'partially_paid'
-                              ? 'bg-amber-50 text-amber-700 border-amber-200'
-                              : 'bg-slate-50 text-slate-700 border-slate-200'
-                          }`}
-                        >
-                          {inv.status.replace('_', ' ')}
-                        </Badge>
-                      </div>
-                      <p className="text-xs text-slate-600 truncate mt-0.5">{inv.customer?.name}</p>
-                    </div>
-
-                    <div className="text-right shrink-0">
-                      <p className="text-xs font-bold text-slate-900">{formatCurrency(inv.total_amount)}</p>
-                      <p className="text-[10px] text-slate-400">
-                        {inv.status === 'paid' ? 'Settled in full' : `Balance: ${formatCurrency(remaining)}`}
+          <CardContent className="p-0">
+            {payments.length === 0 ? (
+              <div className="p-8 text-center text-slate-500 text-xs">
+                No payments recorded yet. Use &ldquo;Record Payment&rdquo; to log cash receipts.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {payments.slice(0, 5).map((pay) => (
+                  <div
+                    key={pay.id}
+                    className="p-3.5 flex items-center justify-between hover:bg-slate-50/80 transition-colors"
+                  >
+                    <div className="space-y-0.5">
+                      <p className="text-xs font-semibold text-slate-900">
+                        {pay.customer?.name}
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        {formatDate(pay.payment_date)} • via {pay.payment_method}
                       </p>
                     </div>
+
+                    <div className="text-right">
+                      <span className="text-xs font-bold text-emerald-600 block">
+                        +{formatCurrency(pay.amount)}
+                      </span>
+                      <span className="text-[10px] text-slate-400 font-mono">
+                        {pay.transaction_reference || 'Settled'}
+                      </span>
+                    </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
       </div>
 
       {/* Reusable WhatsApp Reminder Modal */}
       <WhatsAppReminderModal
-        open={reminderModalOpen}
-        onOpenChange={setReminderModalOpen}
-        data={reminderData}
-        onSuccess={() => fetchDashboardData()}
+        isOpen={isReminderOpen}
+        onClose={() => setIsReminderOpen(false)}
+        customer={activeReminderCustomer}
+        invoice={activeReminderInvoice}
+        onSuccess={fetchData}
       />
     </div>
   );

@@ -1,400 +1,399 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { useAuth } from '@/contexts/AuthContext';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { supabase } from '@/integrations/supabase/client';
+import { useAuth } from '@/contexts/AuthContext';
+import { Customer, Invoice, FollowUp } from '@/types/database';
 import { formatCurrency, formatDate, getOverdueDays } from '@/lib/formatters';
-import { WhatsAppReminderModal, ReminderCustomerInfo } from '@/components/followups/WhatsAppReminderModal';
-import { 
-  PhoneCall, 
-  MessageSquare, 
-  Calendar, 
-  Clock, 
-  AlertCircle, 
-  CheckCircle2, 
-  UserCheck, 
-  Sparkles,
-  Search,
-  Filter,
-  History,
-  PhoneForwarded,
-  ArrowRight
-} from 'lucide-react';
+import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
+import { Card, CardContent } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Badge } from '@/components/ui/badge';
 import { toast } from 'sonner';
+import {
+  MessageSquare,
+  Search,
+  Phone,
+  AlertTriangle,
+  Clock,
+  CheckCircle2,
+  Calendar,
+  Sparkles,
+  PhoneCall,
+  History,
+} from 'lucide-react';
 
-export const FollowUps: React.FC = () => {
+export const FollowUpsPage: React.FC = () => {
   const { currentBusiness } = useAuth();
-  const [invoices, setInvoices] = useState<any[]>([]);
-  const [followUpsHistory, setFollowUpsHistory] = useState<any[]>([]);
+  const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [followUps, setFollowUps] = useState<FollowUp[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeBucket, setActiveBucket] = useState<'all' | 'due_today' | 'due_soon' | '1-7' | '8-30' | '30+'>('all');
+  const [activeTab, setActiveTab] = useState<'overdue30' | 'overdue8to30' | 'overdue1to7' | 'dueToday' | 'dueSoon' | 'history'>('overdue1to7');
 
   // WhatsApp modal state
-  const [reminderData, setReminderData] = useState<ReminderCustomerInfo | null>(null);
-  const [modalOpen, setModalOpen] = useState(false);
+  const [reminderCustomer, setReminderCustomer] = useState<Customer | null>(null);
+  const [reminderInvoice, setReminderInvoice] = useState<Invoice | null>(null);
+  const [isReminderOpen, setIsReminderOpen] = useState(false);
 
-  const fetchFollowUpData = async () => {
+  const fetchData = useCallback(async () => {
     if (!currentBusiness) return;
     setLoading(true);
+
     try {
-      const [invRes, histRes] = await Promise.all([
-        supabase
-          .from('invoices')
-          .select('*, customer:customers(*)')
-          .eq('business_id', currentBusiness.id)
-          .neq('status', 'paid')
-          .neq('status', 'cancelled')
-          .order('due_date', { ascending: true }),
-        supabase
-          .from('follow_ups')
-          .select('*, customer:customers(*), invoice:invoices(*)')
-          .eq('business_id', currentBusiness.id)
-          .order('reminder_date', { ascending: false })
-          .limit(50),
-      ]);
+      // Fetch open invoices
+      const { data: invData, error: invErr } = await supabase
+        .from('invoices')
+        .select('*, customer:customers(*)')
+        .eq('business_id', currentBusiness.id)
+        .neq('status', 'paid')
+        .neq('status', 'cancelled')
+        .order('due_date', { ascending: true });
 
-      if (invRes.error) throw invRes.error;
-      if (histRes.error) throw histRes.error;
+      if (invErr) throw invErr;
 
-      setInvoices(invRes.data || []);
-      setFollowUpsHistory(histRes.data || []);
+      // Fetch follow-up history
+      const { data: followData, error: followErr } = await supabase
+        .from('follow_ups')
+        .select('*, customer:customers(*), invoice:invoices(*)')
+        .eq('business_id', currentBusiness.id)
+        .order('reminder_date', { ascending: false });
+
+      if (followErr) throw followErr;
+
+      setInvoices((invData || []) as Invoice[]);
+      setFollowUps((followData || []) as FollowUp[]);
     } catch (err) {
-      console.error('Error loading follow-ups:', err);
-      toast.error('Failed to load follow-up records');
+      console.error('Error fetching follow-ups:', err);
+      toast.error('Failed to load follow-up queue');
     } finally {
       setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    fetchFollowUpData();
   }, [currentBusiness]);
 
-  // Map invoices with overdue metrics and latest follow-up date
-  const processedItems = useMemo(() => {
-    return invoices.map((inv) => {
+  useEffect(() => {
+    fetchData();
+  }, [fetchData]);
+
+  // Compute categories
+  const categorized = useMemo(() => {
+    const dueToday: Invoice[] = [];
+    const dueSoon: Invoice[] = []; // Due in next 1-7 days
+    const overdue1to7: Invoice[] = [];
+    const overdue8to30: Invoice[] = [];
+    const overdue30plus: Invoice[] = [];
+
+    invoices.forEach((inv) => {
       const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-      const overdueDays = getOverdueDays(inv.due_date);
+      if (remaining <= 0) return;
 
-      // Latest follow-up for this invoice
-      const latestFollowUp = followUpsHistory.find(
-        (f) => f.invoice_id === inv.id || f.customer_id === inv.customer_id
-      );
+      const days = getOverdueDays(inv.due_date);
 
-      let category: 'due_today' | 'due_soon' | '1-7' | '8-30' | '30+' = 'due_soon';
-      if (overdueDays === 0) category = 'due_today';
-      else if (overdueDays < 0 && overdueDays >= -3) category = 'due_soon';
-      else if (overdueDays >= 1 && overdueDays <= 7) category = '1-7';
-      else if (overdueDays >= 8 && overdueDays <= 30) category = '8-30';
-      else if (overdueDays > 30) category = '30+';
-
-      return {
-        ...inv,
-        remaining,
-        overdueDays,
-        category,
-        latestFollowUp,
-      };
+      if (days === 0) {
+        dueToday.push(inv);
+      } else if (days < 0 && days >= -7) {
+        dueSoon.push(inv);
+      } else if (days >= 1 && days <= 7) {
+        overdue1to7.push(inv);
+      } else if (days >= 8 && days <= 30) {
+        overdue8to30.push(inv);
+      } else if (days > 30) {
+        overdue30plus.push(inv);
+      }
     });
-  }, [invoices, followUpsHistory]);
 
-  // Counts for each tab badge
-  const counts = useMemo(() => {
-    const res = {
-      all: processedItems.length,
-      due_today: 0,
-      due_soon: 0,
-      '1-7': 0,
-      '8-30': 0,
-      '30+': 0,
+    return {
+      dueToday,
+      dueSoon,
+      overdue1to7,
+      overdue8to30,
+      overdue30plus,
     };
-    processedItems.forEach((item) => {
-      if (res[item.category] !== undefined) {
-        res[item.category]++;
-      }
+  }, [invoices]);
+
+  const handleLaunchReminder = (inv: Invoice) => {
+    if (!inv.customer) {
+      toast.error('Customer data not found');
+      return;
+    }
+    setReminderCustomer(inv.customer);
+    setReminderInvoice(inv);
+    setIsReminderOpen(true);
+  };
+
+  const renderInvoiceList = (list: Invoice[], badgeColor: string) => {
+    const filtered = list.filter((inv) => {
+      if (!searchQuery) return true;
+      return (
+        inv.customer?.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        inv.invoice_number.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        inv.customer?.phone.includes(searchQuery)
+      );
     });
-    return res;
-  }, [processedItems]);
 
-  // Filtered items by tab & search
-  const filteredItems = useMemo(() => {
-    return processedItems.filter((item) => {
-      const matchesSearch =
-        item.customer?.name?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        item.customer?.phone?.includes(searchQuery) ||
-        item.invoice_number?.toLowerCase().includes(searchQuery.toLowerCase());
+    if (filtered.length === 0) {
+      return (
+        <div className="p-12 text-center text-slate-400 text-xs">
+          No invoices in this follow-up category.
+        </div>
+      );
+    }
 
-      if (!matchesSearch) return false;
+    return (
+      <div className="divide-y divide-slate-100">
+        {filtered.map((inv) => {
+          const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
+          const days = getOverdueDays(inv.due_date);
 
-      if (activeBucket !== 'all' && item.category !== activeBucket) {
-        return false;
-      }
+          // Find latest follow up for this invoice
+          const lastFollowUp = followUps.find((f) => f.invoice_id === inv.id || f.customer_id === inv.customer_id);
 
-      return true;
-    });
-  }, [processedItems, searchQuery, activeBucket]);
+          return (
+            <div
+              key={inv.id}
+              className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/80 transition-colors"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="font-bold text-slate-900 text-sm">{inv.customer?.name}</span>
+                  {inv.customer?.company_name && (
+                    <span className="text-xs text-slate-500">({inv.customer.company_name})</span>
+                  )}
+                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${badgeColor}`}>
+                    {days > 0 ? `${days} Days Overdue` : days === 0 ? 'Due Today' : `Due in ${Math.abs(days)} days`}
+                  </span>
+                </div>
 
-  const handleOpenReminder = (item: any) => {
-    setReminderData({
-      customerId: item.customer?.id,
-      customerName: item.customer?.name || 'Customer',
-      phone: item.customer?.phone || '',
-      invoiceId: item.id,
-      invoiceNumber: item.invoice_number,
-      invoiceDate: item.invoice_date,
-      dueDate: item.due_date,
-      amount: item.remaining,
-    });
-    setModalOpen(true);
+                <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
+                  <span className="font-mono font-medium text-blue-600">Inv #{inv.invoice_number}</span>
+                  <span>•</span>
+                  <span className="flex items-center gap-1 font-mono text-slate-700">
+                    <Phone className="w-3.5 h-3.5 text-slate-400" />
+                    {inv.customer?.phone || 'No phone'}
+                  </span>
+                  <span>•</span>
+                  <span>Due Date: {formatDate(inv.due_date)}</span>
+                </div>
+
+                {lastFollowUp && (
+                  <div className="text-[11px] text-slate-600 pt-0.5 flex items-center gap-1.5">
+                    <History className="w-3 h-3 text-slate-400" />
+                    <span>Last contacted on {formatDate(lastFollowUp.reminder_date)}</span>
+                    {lastFollowUp.response_notes && (
+                      <span className="italic text-slate-500 truncate max-w-sm">
+                        &quot;{lastFollowUp.response_notes}&quot;
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0">
+                <div className="text-left sm:text-right">
+                  <span className="text-xs text-slate-500 block">Pending Balance</span>
+                  <span className="text-base font-bold text-rose-600 font-mono">
+                    {formatCurrency(remaining)}
+                  </span>
+                  <span className="text-[10px] text-slate-400 block">
+                    of {formatCurrency(inv.total_amount)}
+                  </span>
+                </div>
+
+                <Button
+                  onClick={() => handleLaunchReminder(inv)}
+                  className="bg-[#25D366] hover:bg-[#20bd5a] text-white text-xs h-9 px-3 rounded-xl flex items-center gap-1.5 shadow-sm"
+                >
+                  <MessageSquare className="w-3.5 h-3.5 fill-white" />
+                  <span>Send Reminder</span>
+                </Button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
   };
 
   return (
     <div className="space-y-6">
-      {/* Top Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2">
-            <h2 className="text-2xl font-bold tracking-tight text-slate-900">
-              Payment Follow-ups & Reminders
-            </h2>
-            <Badge className="bg-emerald-100 text-emerald-800 border-emerald-200 text-xs font-semibold">
-              WhatsApp Engine
-            </Badge>
-          </div>
-          <p className="text-sm text-slate-500 mt-1">
-            Prioritize who to follow up with today based on overdue aging and logged responses.
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+            Payment Follow-up & Recovery Engine
+          </h1>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Identify debtors needing follow-up today, send personalized 1-click WhatsApp payment links, and log response commitments
           </p>
         </div>
       </div>
 
-      <Tabs defaultValue="reminders" className="w-full">
-        <TabsList className="bg-slate-100 p-1 rounded-xl mb-4">
-          <TabsTrigger value="reminders" className="text-xs sm:text-sm font-medium rounded-lg">
-            Active Attention List ({processedItems.length})
+      {/* Search Input */}
+      <div className="relative w-full max-w-md">
+        <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
+        <Input
+          placeholder="Filter by customer name, phone, or invoice..."
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          className="pl-9 text-xs h-9 rounded-xl border-slate-200 bg-white"
+        />
+      </div>
+
+      {/* Tabs by Overdue Age */}
+      <Tabs value={activeTab} onValueChange={(val: any) => setActiveTab(val)} className="w-full">
+        <TabsList className="bg-slate-100 p-1 rounded-2xl flex flex-wrap h-auto gap-1">
+          <TabsTrigger value="dueToday" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
+            <span>Due Today</span>
+            <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-200 text-amber-900">
+              {categorized.dueToday.length}
+            </span>
           </TabsTrigger>
-          <TabsTrigger value="history" className="text-xs sm:text-sm font-medium rounded-lg">
-            Follow-Up History & Notes ({followUpsHistory.length})
+
+          <TabsTrigger value="overdue1to7" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
+            <span>1–7 Days Overdue</span>
+            <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-rose-200 text-rose-900">
+              {categorized.overdue1to7.length}
+            </span>
+          </TabsTrigger>
+
+          <TabsTrigger value="overdue8to30" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
+            <span>8–30 Days Overdue</span>
+            <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-rose-300 text-rose-950">
+              {categorized.overdue8to30.length}
+            </span>
+          </TabsTrigger>
+
+          <TabsTrigger value="overdue30" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
+            <span>&gt; 30 Days Overdue</span>
+            <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-rose-600 text-white">
+              {categorized.overdue30plus.length}
+            </span>
+          </TabsTrigger>
+
+          <TabsTrigger value="dueSoon" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
+            <span>Due Soon (1-7 Days)</span>
+            <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-blue-100 text-blue-900">
+              {categorized.dueSoon.length}
+            </span>
+          </TabsTrigger>
+
+          <TabsTrigger value="history" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5 ml-auto">
+            <History className="w-3.5 h-3.5 mr-1" />
+            <span>Activity Log ({followUps.length})</span>
           </TabsTrigger>
         </TabsList>
 
-        {/* Tab 1: Active Reminders / Attention List */}
-        <TabsContent value="reminders" className="space-y-4">
-          {/* Categories Pill Selector */}
-          <div className="flex items-center gap-2 overflow-x-auto pb-1">
-            {[
-              { id: 'all', label: 'All Due / Overdue', count: counts.all },
-              { id: 'due_today', label: 'Due Today', count: counts.due_today, color: 'text-amber-700 bg-amber-50' },
-              { id: 'due_soon', label: 'Due Soon (1–3d)', count: counts.due_soon, color: 'text-blue-700 bg-blue-50' },
-              { id: '1-7', label: '1–7 Days Overdue', count: counts['1-7'], color: 'text-orange-700 bg-orange-50' },
-              { id: '8-30', label: '8–30 Days Overdue', count: counts['8-30'], color: 'text-rose-700 bg-rose-50' },
-              { id: '30+', label: '30+ Days Critical', count: counts['30+'], color: 'text-red-800 bg-red-100' },
-            ].map((cat) => (
-              <button
-                key={cat.id}
-                onClick={() => setActiveBucket(cat.id as any)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
-                  activeBucket === cat.id
-                    ? 'bg-slate-900 text-white shadow-sm'
-                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <span>{cat.label}</span>
-                <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${activeBucket === cat.id ? 'bg-slate-800 text-white' : 'bg-slate-100 text-slate-600'}`}>
-                  {cat.count}
-                </span>
-              </button>
-            ))}
-          </div>
-
-          {/* Search Bar */}
-          <div className="bg-white p-3 rounded-xl border border-slate-200/80 shadow-sm max-w-md">
-            <div className="relative">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <Input
-                placeholder="Search customer, phone, invoice..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-9 h-8 text-xs rounded-lg"
-              />
-            </div>
-          </div>
-
-          {/* Follow-up Cards / Table */}
-          <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold uppercase tracking-wider">
-                  <tr>
-                    <th className="py-3.5 px-4">Customer & Contact</th>
-                    <th className="py-3.5 px-4">Invoice #</th>
-                    <th className="py-3.5 px-4">Due Date</th>
-                    <th className="py-3.5 px-4">Overdue Status</th>
-                    <th className="py-3.5 px-4 text-right">Outstanding Amount</th>
-                    <th className="py-3.5 px-4">Last Follow-up</th>
-                    <th className="py-3.5 px-4 text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {filteredItems.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className="py-12 text-center text-slate-500">
-                        <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto mb-2" />
-                        <p className="font-semibold text-slate-700">No customers require attention in this category!</p>
-                        <p className="text-[11px] text-slate-400 mt-0.5">
-                          Great job keeping receivables healthy.
-                        </p>
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredItems.map((item) => {
-                      const isOverdue = item.overdueDays > 0;
-                      return (
-                        <tr key={item.id} className="hover:bg-slate-50/80 transition-colors">
-                          <td className="py-3.5 px-4">
-                            <div className="font-bold text-slate-900">{item.customer?.name}</div>
-                            <div className="text-[11px] text-slate-500 font-medium">
-                              {item.customer?.phone}
-                            </div>
-                            {item.customer?.company_name && (
-                              <div className="text-[10px] text-slate-400 truncate max-w-xs">
-                                {item.customer.company_name}
-                              </div>
-                            )}
-                          </td>
-
-                          <td className="py-3.5 px-4 font-mono font-semibold text-slate-800">
-                            {item.invoice_number}
-                          </td>
-
-                          <td className="py-3.5 px-4 text-slate-700 font-medium">
-                            {formatDate(item.due_date)}
-                          </td>
-
-                          <td className="py-3.5 px-4">
-                            {item.overdueDays === 0 ? (
-                              <Badge className="bg-amber-100 text-amber-800 border-amber-200 text-[10px] font-semibold">
-                                Due Today
-                              </Badge>
-                            ) : item.overdueDays < 0 ? (
-                              <Badge className="bg-blue-50 text-blue-700 border-blue-200 text-[10px] font-semibold">
-                                In {Math.abs(item.overdueDays)} days
-                              </Badge>
-                            ) : (
-                              <Badge className="bg-rose-100 text-rose-800 border-rose-200 text-[10px] font-semibold">
-                                {item.overdueDays} days overdue
-                              </Badge>
-                            )}
-                          </td>
-
-                          <td className="py-3.5 px-4 text-right font-bold text-slate-900 text-sm">
-                            <span className={isOverdue ? 'text-rose-600' : 'text-slate-900'}>
-                              {formatCurrency(item.remaining)}
-                            </span>
-                          </td>
-
-                          <td className="py-3.5 px-4 text-slate-500">
-                            {item.latestFollowUp ? (
-                              <div>
-                                <span className="font-medium text-slate-700">
-                                  {formatDate(item.latestFollowUp.reminder_date)}
-                                </span>
-                                <div className="text-[10px] text-slate-400 capitalize">
-                                  {item.latestFollowUp.status.replace('_', ' ')}
-                                </div>
-                              </div>
-                            ) : (
-                              <span className="text-slate-400 text-[11px]">Not contacted yet</span>
-                            )}
-                          </td>
-
-                          <td className="py-3.5 px-4 text-right">
-                            <Button
-                              size="sm"
-                              onClick={() => handleOpenReminder(item)}
-                              className="bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg h-8 px-3 text-xs gap-1.5 shadow-sm"
-                            >
-                              <MessageSquare className="w-3.5 h-3.5" />
-                              <span>Send WhatsApp</span>
-                            </Button>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
+        {/* Tab 1: Due Today */}
+        <TabsContent value="dueToday" className="pt-4">
+          <Card className="bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
+            <CardContent className="p-0">
+              {renderInvoiceList(categorized.dueToday, 'bg-amber-100 text-amber-900')}
+            </CardContent>
+          </Card>
         </TabsContent>
 
-        {/* Tab 2: Follow-up History & Response Log */}
-        <TabsContent value="history">
-          <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
-            <div className="p-4 border-b border-slate-100 flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-bold text-slate-900">Communication & Promise Log</h3>
-                <p className="text-xs text-slate-500">Audit trail of WhatsApp reminders and promised payment dates</p>
+        {/* Tab 2: 1-7 Days Overdue */}
+        <TabsContent value="overdue1to7" className="pt-4">
+          <Card className="bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
+            <CardContent className="p-0">
+              {renderInvoiceList(categorized.overdue1to7, 'bg-rose-100 text-rose-800')}
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        {/* Tab 3: 8-30 Days Overdue */}
+        <TabsContent value="overdue8to30" className="pt-4">
+          <Card className="bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
+            <CardContent className="p-0">
+              {renderInvoiceList(categorized.overdue8to30, 'bg-rose-200 text-rose-900')}
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        {/* Tab 4: > 30 Days Overdue */}
+        <TabsContent value="overdue30" className="pt-4">
+          <Card className="bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
+            <CardContent className="p-0">
+              {renderInvoiceList(categorized.overdue30plus, 'bg-rose-600 text-white')}
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        {/* Tab 5: Due Soon */}
+        <TabsContent value="dueSoon" className="pt-4">
+          <Card className="bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
+            <CardContent className="p-0">
+              {renderInvoiceList(categorized.dueSoon, 'bg-blue-100 text-blue-800')}
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        {/* Tab 6: Follow-up Activity History */}
+        <TabsContent value="history" className="pt-4">
+          <Card className="bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
+            <CardContent className="p-0">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
+                    <tr>
+                      <th className="py-3 px-4">Contact Date</th>
+                      <th className="py-3 px-4">Customer</th>
+                      <th className="py-3 px-4">Channel</th>
+                      <th className="py-3 px-4">Outcome Status</th>
+                      <th className="py-3 px-4">Promised Notes</th>
+                      <th className="py-3 px-4">Next Follow-up</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-sans">
+                    {followUps.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="text-center py-12 text-slate-400">
+                          No follow-up interactions logged yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      followUps.map((f) => (
+                        <tr key={f.id} className="hover:bg-slate-50/80 transition-colors">
+                          <td className="py-3 px-4 text-slate-600">
+                            {formatDate(f.reminder_date)}
+                          </td>
+                          <td className="py-3 px-4 font-semibold text-slate-900">
+                            {f.customer?.name}
+                          </td>
+                          <td className="py-3 px-4 capitalize">
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-100">
+                              {f.reminder_type}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 capitalize">
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-700">
+                              {f.status.replace('_', ' ')}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-slate-700 max-w-xs truncate">
+                            {f.response_notes || '-'}
+                          </td>
+                          <td className="py-3 px-4 text-slate-600">
+                            {formatDate(f.next_follow_up_date)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
               </div>
-            </div>
-
-            <div className="divide-y divide-slate-100">
-              {followUpsHistory.length === 0 ? (
-                <div className="py-12 text-center text-slate-500 text-xs">
-                  <History className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-                  No follow-ups recorded yet. Click "Send WhatsApp" on any due customer to log your first contact.
-                </div>
-              ) : (
-                followUpsHistory.map((h) => (
-                  <div key={h.id} className="p-4 hover:bg-slate-50/60 transition-colors flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-slate-900">{h.customer?.name}</span>
-                        {h.invoice?.invoice_number && (
-                          <span className="font-mono text-slate-500">
-                            • {h.invoice.invoice_number}
-                          </span>
-                        )}
-                        <Badge
-                          variant="outline"
-                          className={`text-[9px] uppercase font-semibold px-1.5 py-0 ${
-                            h.status === 'promised_payment'
-                              ? 'bg-blue-50 text-blue-700 border-blue-200'
-                              : h.status === 'completed'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : 'bg-slate-100 text-slate-700 border-slate-200'
-                          }`}
-                        >
-                          {h.status.replace('_', ' ')}
-                        </Badge>
-                      </div>
-                      <p className="text-slate-600 italic">"{h.response_notes || 'Reminder sent'}"</p>
-                    </div>
-
-                    <div className="text-right text-[11px] text-slate-400 shrink-0">
-                      <div>Contacted: {formatDate(h.reminder_date)}</div>
-                      {h.next_follow_up_date && (
-                        <div className="text-blue-600 font-semibold mt-0.5">
-                          Next follow-up: {formatDate(h.next_follow_up_date)}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
+            </CardContent>
+          </Card>
         </TabsContent>
       </Tabs>
 
       {/* WhatsApp Modal */}
       <WhatsAppReminderModal
-        open={modalOpen}
-        onOpenChange={setModalOpen}
-        data={reminderData}
-        onSuccess={() => fetchFollowUpData()}
+        isOpen={isReminderOpen}
+        onClose={() => setIsReminderOpen(false)}
+        customer={reminderCustomer}
+        invoice={reminderInvoice}
+        onSuccess={fetchData}
       />
     </div>
   );
