@@ -325,7 +325,7 @@ export const ReportsPage: React.FC = () => {
                                 </span>
                               ) : (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800">
-                                  {days &gt; 90 ? '&gt;90d Critical' : '61–90d'}
+                                  {days > 90 ? '>90d Critical' : '61–90d'}
                                 </span>
                               )}
                             </td>
