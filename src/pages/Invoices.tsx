@@ -5,6 +5,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { Customer, Invoice, InvoiceItem, InvoiceStatus } from '@/types/database';
 import { formatCurrency, formatDate, getOverdueDays } from '@/lib/formatters';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -40,6 +41,7 @@ import {
   Eye,
   CheckCircle2,
   Calendar,
+  Layers,
 } from 'lucide-react';
 
 export const InvoicesPage: React.FC = () => {
@@ -81,6 +83,8 @@ export const InvoicesPage: React.FC = () => {
 
   // WhatsApp reminder modal
   const [reminderTarget, setReminderTarget] = useState<Invoice | null>(null);
+  const [reminderInitialIds, setReminderInitialIds] = useState<string[] | undefined>(undefined);
+  const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<string[]>([]);
 
   const fetchInvoices = useCallback(async () => {
     if (!currentBusiness) return;
@@ -527,6 +531,58 @@ export const InvoicesPage: React.FC = () => {
     });
   }, [invoices, searchQuery, statusFilter]);
 
+  // Multi-select helpers for combined WhatsApp reminders
+  const openFilteredInvoices = useMemo(
+    () =>
+      filteredInvoices.filter(
+        (inv) =>
+          inv.status !== 'cancelled' &&
+          Number(inv.total_amount) - Number(inv.paid_amount) > 0
+      ),
+    [filteredInvoices]
+  );
+
+  const selectedOpenInvoices = useMemo(
+    () =>
+      invoices.filter(
+        (inv) =>
+          selectedInvoiceIds.includes(inv.id) &&
+          inv.status !== 'cancelled' &&
+          Number(inv.total_amount) - Number(inv.paid_amount) > 0
+      ),
+    [invoices, selectedInvoiceIds]
+  );
+
+  const selectedUniqueCustomerIds = useMemo(
+    () => Array.from(new Set(selectedOpenInvoices.map((inv) => inv.customer_id))),
+    [selectedOpenInvoices]
+  );
+
+  const selectedCombinedTotal = useMemo(
+    () =>
+      selectedOpenInvoices.reduce(
+        (sum, inv) => sum + Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount)),
+        0
+      ),
+    [selectedOpenInvoices]
+  );
+
+  const toggleInvoiceSelection = (invoiceId: string) => {
+    setSelectedInvoiceIds((prev) =>
+      prev.includes(invoiceId) ? prev.filter((id) => id !== invoiceId) : [...prev, invoiceId]
+    );
+  };
+
+  const handleOpenCombinedSelected = () => {
+    if (selectedOpenInvoices.length === 0) return;
+    if (selectedUniqueCustomerIds.length > 1) {
+      toast.error('Please select invoices belonging to the same customer for a combined reminder.');
+      return;
+    }
+    setReminderInitialIds(selectedOpenInvoices.map((i) => i.id));
+    setReminderTarget(selectedOpenInvoices[0]);
+  };
+
   return (
     <div className="space-y-6">
       {/* Top Header */}
@@ -615,6 +671,52 @@ export const InvoicesPage: React.FC = () => {
         </div>
       </div>
 
+      {/* Selection Action Bar for Combined Reminders */}
+      {selectedOpenInvoices.length > 0 && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-emerald-50/90 border border-emerald-200 px-4 py-2.5 rounded-2xl text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-slate-800">
+            <Layers className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span className="font-semibold">
+              {selectedOpenInvoices.length} invoice{selectedOpenInvoices.length > 1 ? 's' : ''} selected
+            </span>
+            {selectedUniqueCustomerIds.length === 1 ? (
+              <>
+                <span className="text-slate-600">
+                  for <strong>{selectedOpenInvoices[0].customer?.name}</strong>
+                </span>
+                <span className="font-mono font-bold text-rose-600">
+                  ({formatCurrency(selectedCombinedTotal)})
+                </span>
+              </>
+            ) : (
+              <span className="text-amber-700 font-medium">
+                across {selectedUniqueCustomerIds.length} customers — select invoices of one customer to combine
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setSelectedInvoiceIds([])}
+              className="h-8 px-2.5 text-xs text-slate-600 hover:bg-emerald-100/60"
+            >
+              Clear
+            </Button>
+            <Button
+              size="sm"
+              disabled={selectedUniqueCustomerIds.length !== 1}
+              onClick={handleOpenCombinedSelected}
+              className="h-8 px-3 text-xs bg-[#25D366] hover:bg-[#20bd5a] text-white rounded-lg gap-1.5 shadow-xs disabled:opacity-50"
+            >
+              <MessageSquare className="w-3.5 h-3.5 fill-white" />
+              Send Combined Reminder
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* Invoices Table */}
       <Card className="bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
         <CardContent className="p-0">
@@ -622,6 +724,22 @@ export const InvoicesPage: React.FC = () => {
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
                 <tr>
+                  <th className="py-3 pl-4 pr-2 w-8">
+                    <Checkbox
+                      aria-label="Select all open invoices"
+                      checked={
+                        openFilteredInvoices.length > 0 &&
+                        openFilteredInvoices.every((inv) => selectedInvoiceIds.includes(inv.id))
+                      }
+                      onCheckedChange={(checked) => {
+                        if (checked) {
+                          setSelectedInvoiceIds(openFilteredInvoices.map((inv) => inv.id));
+                        } else {
+                          setSelectedInvoiceIds([]);
+                        }
+                      }}
+                    />
+                  </th>
                   <th className="py-3 px-4">Invoice #</th>
                   <th className="py-3 px-4">Customer</th>
                   <th className="py-3 px-4">Date</th>
@@ -636,7 +754,7 @@ export const InvoicesPage: React.FC = () => {
               <tbody className="divide-y divide-slate-100">
                 {filteredInvoices.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="text-center py-12 text-slate-400">
+                    <td colSpan={10} className="text-center py-12 text-slate-400">
                       No invoices found matching your filters.
                     </td>
                   </tr>
@@ -644,9 +762,23 @@ export const InvoicesPage: React.FC = () => {
                   filteredInvoices.map((inv) => {
                     const remaining = Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount));
                     const days = getOverdueDays(inv.due_date);
+                    const isSelectable = remaining > 0 && inv.status !== 'cancelled';
+                    const isSelected = selectedInvoiceIds.includes(inv.id);
 
                     return (
-                      <tr key={inv.id} className="hover:bg-slate-50/80 transition-colors">
+                      <tr
+                        key={inv.id}
+                        className={`hover:bg-slate-50/80 transition-colors ${isSelected ? 'bg-emerald-50/40' : ''}`}
+                      >
+                        <td className="py-3 pl-4 pr-2">
+                          {isSelectable ? (
+                            <Checkbox
+                              aria-label={`Select ${inv.invoice_number}`}
+                              checked={isSelected}
+                              onCheckedChange={() => toggleInvoiceSelection(inv.id)}
+                            />
+                          ) : null}
+                        </td>
                         <td className="py-3 px-4">
                           <span className="font-bold text-blue-600 font-mono">
                             {inv.invoice_number}
@@ -730,7 +862,10 @@ export const InvoicesPage: React.FC = () => {
                                 <Button
                                   size="sm"
                                   variant="ghost"
-                                  onClick={() => setReminderTarget(inv)}
+                                  onClick={() => {
+                                    setReminderInitialIds(undefined);
+                                    setReminderTarget(inv);
+                                  }}
                                   className="h-7 w-7 p-0 text-[#25D366] hover:bg-emerald-50 rounded-lg"
                                   title="WhatsApp Reminder"
                                 >
@@ -1101,10 +1236,18 @@ export const InvoicesPage: React.FC = () => {
       {/* WhatsApp Modal */}
       <WhatsAppReminderModal
         isOpen={!!reminderTarget}
-        onClose={() => setReminderTarget(null)}
+        onClose={() => {
+          setReminderTarget(null);
+          setReminderInitialIds(undefined);
+        }}
         customer={reminderTarget?.customer || null}
         invoice={reminderTarget}
-        onSuccess={fetchInvoices}
+        customerInvoices={invoices}
+        initialSelectedInvoiceIds={reminderInitialIds}
+        onSuccess={() => {
+          setSelectedInvoiceIds([]);
+          fetchInvoices();
+        }}
       />
     </div>
   );

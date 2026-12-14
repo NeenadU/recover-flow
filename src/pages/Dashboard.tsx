@@ -663,6 +663,7 @@ export const DashboardPage: React.FC = () => {
         onClose={() => setIsReminderOpen(false)}
         customer={activeReminderCustomer}
         invoice={activeReminderInvoice}
+        customerInvoices={invoices}
         onSuccess={fetchData}
       />
     </div>

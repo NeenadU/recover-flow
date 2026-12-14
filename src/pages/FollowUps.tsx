@@ -145,6 +145,14 @@ export const FollowUpsPage: React.FC = () => {
           const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
           const days = getOverdueDays(inv.due_date);
 
+          // Count other pending invoices for this customer
+          const customerPending = invoices.filter(
+            (other) =>
+              other.customer_id === inv.customer_id &&
+              Number(other.total_amount) - Number(other.paid_amount) > 0
+          );
+          const sameDueCount = customerPending.filter((other) => other.due_date === inv.due_date).length;
+
           // Find latest follow up for this invoice
           const lastFollowUp = followUps.find((f) => f.invoice_id === inv.id || f.customer_id === inv.customer_id);
 
@@ -154,7 +162,7 @@ export const FollowUpsPage: React.FC = () => {
               className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/80 transition-colors"
             >
               <div className="space-y-1">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="font-bold text-slate-900 text-sm">{inv.customer?.name}</span>
                   {inv.customer?.company_name && (
                     <span className="text-xs text-slate-500">({inv.customer.company_name})</span>
@@ -162,6 +170,15 @@ export const FollowUpsPage: React.FC = () => {
                   <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${badgeColor}`}>
                     {days > 0 ? `${days} Days Overdue` : days === 0 ? 'Due Today' : `Due in ${Math.abs(days)} days`}
                   </span>
+                  {sameDueCount > 1 ? (
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      {sameDueCount} invoices share due date
+                    </span>
+                  ) : customerPending.length > 1 ? (
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                      +{customerPending.length - 1} more pending
+                    </span>
+                  ) : null}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
@@ -393,6 +410,7 @@ export const FollowUpsPage: React.FC = () => {
         onClose={() => setIsReminderOpen(false)}
         customer={reminderCustomer}
         invoice={reminderInvoice}
+        customerInvoices={invoices}
         onSuccess={fetchData}
       />
     </div>

@@ -1012,6 +1012,7 @@ export const CustomersPage: React.FC = () => {
         isOpen={!!reminderTarget}
         onClose={() => setReminderTarget(null)}
         customer={reminderTarget}
+        customerInvoices={invoices}
         onSuccess={fetchCustomerData}
       />
 
