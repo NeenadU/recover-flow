@@ -1,3 +1,4 @@
+# Welcome to your Dyad app
 # RecoverFlow — Accounts Receivable & Payment Recovery SaaS
 
 RecoverFlow is a modern, multi-tenant SaaS application built for Indian small and medium-sized businesses (wholesalers, B2B distributors, traders, and manufacturers) selling on credit.
