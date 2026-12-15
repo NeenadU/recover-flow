@@ -12,6 +12,8 @@ class SecretRedactingFilter(logging.Filter):
     _PATTERNS = [
         (re.compile(r"(Bearer\s+)[A-Za-z0-9._-]+", re.IGNORECASE), r"\1[REDACTED]"),
         (re.compile(r"\brfa_[a-f0-9]{8,}\b", re.IGNORECASE), "rfa_[REDACTED]"),
+        (re.compile(r"\bsb_(?:publishable|secret)_[A-Za-z0-9_-]+\b", re.IGNORECASE), "sb_[REDACTED]"),
+        (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "[REDACTED_JWT]"),
         (re.compile(r"\bRF-[A-F0-9]{4}-[A-F0-9]{4}\b", re.IGNORECASE), "RF-****-****"),
     ]
 

@@ -1,6 +1,7 @@
 {
-  "api_base_url": "https://xboxpmihpscndexsxytq.supabase.co/functions/v1",
-  "supabase_anon_key": "sb_publishable_aEyQz9ffzPXkyvHnJeg5TA_dHwQofuO",
+  "environment": "staging",
+  "api_base_url": "https://your-project-ref.supabase.co/functions/v1",
+  "supabase_anon_key": "your-supabase-anon-key",
   "tally_host": "localhost",
   "tally_port": 9000,
   "tally_protocol": "xml",

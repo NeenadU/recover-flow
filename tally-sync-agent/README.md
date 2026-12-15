@@ -12,25 +12,26 @@ Standalone Windows Python service that connects locally to TallyPrime (`XML/HTTP
 ## Setup on Windows
 
 1. Ensure TallyPrime is running with **Client/Server Configuration** enabled on port `9000` (F1 Help → Settings → Connectivity → Client/Server configuration).
-2. Install Python 3.10+ and install dependencies:
+2. Install Python 3.10+ and install dependencies, then create an environment-specific config (`config.staging.json` or `config.production.json`, both gitignored):
    ```powershell
    cd tally-sync-agent
    pip install -r requirements.txt
-   copy config.example.json config.json
+   copy config.example.json config.staging.json
+   # Fill in staging api_base_url and supabase_anon_key (never paste service_role keys)
    ```
 3. Test local TallyPrime connectivity:
    ```powershell
-   python -m app.main test-tally
-   python -m app.main companies
+   python -m app.main --config config.staging.json test-tally
+   python -m app.main --config config.staging.json companies
    ```
 4. Generate a pairing code in RecoverFlow (**Settings → Integrations → Connect TallyPrime**) and pair the agent:
    ```powershell
-   python -m app.main pair --code RF-XXXX-XXXX
+   python -m app.main --config config.staging.json pair --code RF-XXXX-XXXX
    ```
-5. Run a one-time sync or start the background daemon:
+5. Run a one-time sync or start the background daemon (or set `RECOVERFLOW_AGENT_CONFIG=config.production.json` for production):
    ```powershell
-   python -m app.main sync-once --type initial
-   python -m app.main daemon
+   python -m app.main --config config.staging.json sync-once --type initial
+   python -m app.main --config config.staging.json daemon
    ```
 
 ## Troubleshooting

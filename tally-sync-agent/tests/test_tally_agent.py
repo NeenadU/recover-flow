@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.api_client import ApiClientError, RecoverFlowApiClient
 from app.checkpoint_manager import CheckpointManager
 from app.company_detector import CompanyDetector, CompanyMismatchError
-from app.config import AgentConfig, CredentialStore, StoredCredentials
+from app.config import AgentConfig, ConfigValidationError, CredentialStore, StoredCredentials
 from app.data_extractor import TallyDataExtractor
 from app.data_transformer import (
     TallyDataTransformer,
@@ -450,6 +450,41 @@ class TestTallySyncAgent(unittest.TestCase):
             ckpt.set_checkpoint("comp-B", "ledgers", "200")
             self.assertEqual(ckpt.get_checkpoint("comp-A", "ledgers"), "100")
             self.assertEqual(ckpt.get_checkpoint("comp-B", "ledgers"), "200")
+
+    def test_config_validation_and_multi_environment_loading(self):
+        # Missing/placeholder config must raise ConfigValidationError
+        empty_cfg = AgentConfig()
+        with self.assertRaises(ConfigValidationError):
+            empty_cfg.validate(require_backend=True)
+
+        # Reject service_role / sb_secret_ keys
+        bad_secret_cfg = AgentConfig(
+            api_base_url="https://staging-ref.supabase.co/functions/v1",
+            supabase_anon_key="sb_secret_not_allowed_in_client",
+        )
+        with self.assertRaises(ConfigValidationError):
+            bad_secret_cfg.validate(require_backend=True)
+
+        # Support separate staging and production config files cleanly
+        with tempfile.TemporaryDirectory() as tmpdir:
+            staging_path = Path(tmpdir) / "config.staging.json"
+            prod_path = Path(tmpdir) / "config.production.json"
+            staging_path.write_text(
+                '{"environment":"staging","api_base_url":"https://stg-ref.supabase.co/functions/v1","supabase_anon_key":"anon-stg-key"}',
+                encoding="utf-8",
+            )
+            prod_path.write_text(
+                '{"environment":"production","api_base_url":"https://prod-ref.supabase.co/functions/v1","supabase_anon_key":"anon-prod-key"}',
+                encoding="utf-8",
+            )
+            stg = AgentConfig.load(str(staging_path), require_file=True)
+            stg.validate(require_backend=True)
+            prd = AgentConfig.load(str(prod_path), require_file=True)
+            prd.validate(require_backend=True)
+            self.assertEqual(stg.environment, "staging")
+            self.assertIn("stg-ref", stg.api_base_url)
+            self.assertEqual(prd.environment, "production")
+            self.assertIn("prod-ref", prd.api_base_url)
 
 
 if __name__ == "__main__":

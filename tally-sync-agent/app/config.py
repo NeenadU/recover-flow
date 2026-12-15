@@ -9,9 +9,17 @@ from pathlib import Path
 from typing import List, Optional
 
 
+from urllib.parse import urlparse
+
+
+class ConfigValidationError(ValueError):
+    """Raised when the agent configuration is missing or invalid."""
+
+
 @dataclass
 class AgentConfig:
-    api_base_url: str = "https://xboxpmihpscndexsxytq.supabase.co/functions/v1"
+    environment: str = "production"
+    api_base_url: str = ""
     supabase_anon_key: str = ""
     tally_host: str = "localhost"
     tally_port: int = 9000
@@ -35,15 +43,70 @@ class AgentConfig:
     def tally_url(self) -> str:
         return f"http://{self.tally_host}:{self.tally_port}"
 
+    def validate(self, require_backend: bool = True) -> None:
+        errors: List[str] = []
+
+        if not self.tally_host or not str(self.tally_host).strip():
+            errors.append("tally_host must not be empty.")
+        if not isinstance(self.tally_port, int) or self.tally_port < 1 or self.tally_port > 65535:
+            errors.append("tally_port must be an integer between 1 and 65535.")
+        if self.tally_protocol not in ("xml", "json"):
+            errors.append("tally_protocol must be 'xml' or 'json'.")
+        if self.batch_size < 1:
+            errors.append("batch_size must be at least 1.")
+
+        if require_backend:
+            url = (self.api_base_url or "").strip()
+            anon = (self.supabase_anon_key or "").strip()
+            if not url or "your-project-ref" in url:
+                errors.append("api_base_url is missing or still uses the example placeholder.")
+            else:
+                parsed = urlparse(url)
+                is_local = parsed.hostname in ("localhost", "127.0.0.1")
+                if parsed.scheme != "https" and not (is_local and parsed.scheme == "http"):
+                    errors.append("api_base_url must use https:// (http:// allowed only for localhost).")
+
+            if not anon or "your-supabase-anon-key" in anon:
+                errors.append("supabase_anon_key is missing or still uses the example placeholder.")
+            elif anon.startswith("sb_secret_"):
+                errors.append("supabase_anon_key must not contain a Supabase secret/service_role key.")
+            elif len(anon.split(".")) == 3:
+                try:
+                    payload_b64 = anon.split(".")[1]
+                    payload_b64 += "=" * (-len(payload_b64) % 4)
+                    claims = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+                    if claims.get("role") == "service_role":
+                        errors.append("supabase_anon_key must not contain a Supabase service_role JWT.")
+                except Exception:
+                    pass
+
+        if errors:
+            raise ConfigValidationError("; ".join(errors))
+
     @classmethod
-    def load(cls, path: str = "config.json") -> "AgentConfig":
-        cfg_path = Path(path)
+    def load(cls, path: Optional[str] = None, require_file: bool = False) -> "AgentConfig":
+        resolved_path = path or os.environ.get("RECOVERFLOW_AGENT_CONFIG") or "config.json"
+        cfg_path = Path(resolved_path)
         if not cfg_path.exists():
-            return cls()
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        valid_fields = {f for f in cls.__dataclass_fields__}
-        filtered = {k: v for k, v in data.items() if k in valid_fields}
-        return cls(**filtered)
+            if require_file:
+                raise ConfigValidationError(
+                    f"Configuration file not found: {resolved_path}. Copy config.example.json to config.staging.json or config.production.json."
+                )
+            cfg = cls()
+        else:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            valid_fields = {f for f in cls.__dataclass_fields__}
+            filtered = {k: v for k, v in data.items() if k in valid_fields}
+            cfg = cls(**filtered)
+
+        # Allow environment variable overrides without writing secrets to disk
+        if os.environ.get("RECOVERFLOW_API_BASE_URL"):
+            cfg.api_base_url = os.environ["RECOVERFLOW_API_BASE_URL"].strip()
+        if os.environ.get("RECOVERFLOW_SUPABASE_ANON_KEY"):
+            cfg.supabase_anon_key = os.environ["RECOVERFLOW_SUPABASE_ANON_KEY"].strip()
+        if os.environ.get("RECOVERFLOW_AGENT_ENV"):
+            cfg.environment = os.environ["RECOVERFLOW_AGENT_ENV"].strip()
+        return cfg
 
     def save(self, path: str = "config.json") -> None:
         Path(path).write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")

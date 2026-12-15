@@ -75,14 +75,37 @@ PostgreSQL tables implemented in Supabase with strict Row-Level Security (RLS) p
 
 ---
 
-## 3. Environment Variables Documentation
+## 3. Environment Variables & Multi-Environment Setup
 
-Copy `.env.example` to `.env`:
+Copy `.env.example` to `.env.local` (or `.env.staging` / `.env.production`). All `.env*` files except `.env.example` are gitignored.
 
 ```env
-VITE_SUPABASE_URL=https://xboxpmihpscndexsxytq.supabase.co
-VITE_SUPABASE_ANON_KEY=sb_publishable_aEyQz9ffzPXkyvHnJeg5TA_dHwQofuO
+VITE_SUPABASE_URL=https://your-project-ref.supabase.co
+VITE_SUPABASE_ANON_KEY=your-supabase-anon-key
 ```
+
+### Required Tools
+- **Node.js 20+** and `npm` / `pnpm` (frontend build & TypeScript tests)
+- **Python 3.10+** (local Windows TallyPrime sync agent)
+- **Supabase CLI** (`npx supabase ...`) or `psql` / `pg_dump` (migrations & Edge Function deployment)
+- **Deno** (optional local Edge Function linting/typechecking)
+
+### Local Development Setup
+1. Copy `.env.example` → `.env.local` and set your **development/staging** Supabase project URL and anon key.
+2. Install dependencies and start the Vite dev server:
+   ```powershell
+   npm install
+   npm run dev
+   ```
+
+### Staging & Production Environment Setup
+- **Staging:** Provision a dedicated staging Supabase project (never reuse production credentials or data). Configure `.env.staging` (gitignored) or CI/CD staging secrets (`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`) and add the staging URL + callback URLs in **Supabase Auth → URL Configuration** (`Site URL` and `Redirect URLs`). Build with `npx vite build --mode staging`.
+- **Production:** Configure production `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` strictly via hosting/CI environment variables or `.env.production` (gitignored) — never commit project URLs or keys into source files.
+
+### Security Precautions
+- **Never** set a Supabase `service_role` / `sb_secret_` key in frontend `VITE_*` variables or `tally-sync-agent/config*.json`; `src/integrations/supabase/client.ts` and `AgentConfig.validate()` reject `sb_secret_` and `service_role` tokens at startup.
+- Keep `SUPABASE_SERVICE_ROLE_KEY` exclusively in **Supabase Edge Function Secrets** (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`).
+- Never expose TallyPrime's local XML/HTTP port (`9000`) to the public internet.
 
 ---
 
@@ -197,24 +220,34 @@ RecoverFlow works completely independently without Tally. When TallyPrime is use
 Export Sundry Debtors, Sales Register, Receipt Register, or Bills Receivable from TallyPrime to `.xlsx` or `.csv`, then upload in **Import / Export** with Data Source set to **TallyPrime Export**. The importer detects Tally title banners, `Dr`/`Cr` suffixes, and `DD-MMM-YYYY` dates automatically.
 
 ### Phase B — Local Python Sync Agent (`tally-sync-agent/`)
-1. **Apply Database Migration & Edge Functions**:
-   - Run `supabase/migrations/20261215000001_data_portability_and_tally.sql` on your Supabase database.
-   - Deploy `supabase/functions/tally-pair` and `supabase/functions/tally-sync` (requires `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in Edge Function secrets).
-2. **TallyPrime Configuration**:
+1. **Database Migration Order (Fresh Staging vs Existing DB)**:
+   - *Important:* `supabase/migrations/` contains only the two incremental portability/Tally migrations (`20261215000001_data_portability_and_tally.sql` and `20261215000002_tally_inbound_sync_stabilization.sql`). A **fresh** staging project requires applying a `schema-only` baseline dump of the original RecoverFlow schema (`businesses`, `business_members`, `business_settings`, `customers`, `invoices`, `invoice_items`, `payments`, `follow_ups`, `profiles`, `record_invoice_payment`, `reverse_invoice_payment`, `seed_demo_business_data`) first:
+     1. Original baseline schema (schema-only dump from primary DB, no production data)
+     2. `supabase/migrations/20261215000001_data_portability_and_tally.sql`
+     3. `supabase/migrations/20261215000002_tally_inbound_sync_stabilization.sql`
+2. **Deploy Edge Functions (`--no-verify-jwt`)**:
+   - Verify `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in Edge Function Secrets.
+   - Deploy both functions with `--no-verify-jwt` because the local agent authenticates with single-use pairing codes and custom SHA-256-hashed device tokens (`rfa_...`) rather than user Supabase JWTs:
+     ```powershell
+     npx supabase functions deploy tally-pair --no-verify-jwt --project-ref <PROJECT_REF>
+     npx supabase functions deploy tally-sync --no-verify-jwt --project-ref <PROJECT_REF>
+     ```
+3. **TallyPrime Configuration**:
    - Open TallyPrime → **F1: Help → Settings → Connectivity → Client/Server configuration**.
    - Enable TallyPrime as **Server / Both** on HTTP port `9000` (local loopback only — never expose port `9000` to the public internet).
-3. **Agent Authentication & Pairing**:
+4. **Agent Environment Configuration & Pairing**:
    - Open RecoverFlow **Settings → Integrations → Connect TallyPrime** to generate a single-use, 15-minute pairing code (`RF-XXXX-XXXX`).
-   - On the Tally Windows PC:
+   - Create an environment-specific config (`config.staging.json` or `config.production.json`, both gitignored) from `tally-sync-agent/config.example.json` and pass `--config` (or `RECOVERFLOW_AGENT_CONFIG`):
      ```powershell
      cd tally-sync-agent
      pip install -r requirements.txt
-     copy config.example.json config.json
-     python -m app.main test-tally
-     python -m app.main pair --code RF-XXXX-XXXX
-     python -m app.main sync-once --type initial
+     copy config.example.json config.staging.json
+     # Edit config.staging.json with staging api_base_url and supabase_anon_key
+     python -m app.main --config config.staging.json test-tally
+     python -m app.main --config config.staging.json pair --code RF-XXXX-XXXX
+     python -m app.main --config config.staging.json sync-once --type initial
      ```
-   - The pairing code is hashed (`SHA-256`) server-side, consumed once, and exchanged for a scoped device token (`rfa_...`) encrypted locally via Windows DPAPI (`CryptProtectData`).
+   - `AgentConfig.validate()` checks `api_base_url` and `supabase_anon_key` before running backend commands and rejects placeholders or `service_role` keys. The pairing code is hashed (`SHA-256`) server-side, consumed once, and exchanged for a scoped device token (`rfa_...`) encrypted locally via Windows DPAPI (`CryptProtectData`).
 4. **Synchronization & Troubleshooting**:
    - **Tally unreachable**: Verify TallyPrime is open and listening on `tally_host:tally_port` (`localhost:9000`).
    - **Company mismatch**: If the active Tally company changes, sync pauses and logs a reconciliation issue until verified in **Settings → Integrations**.

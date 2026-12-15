@@ -1495,6 +1495,10 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: 'external_company_id is required' }, 400);
       }
 
+      if (connection.external_company_id && connection.external_company_id !== companyId) {
+        return jsonResponse({ error: 'Cross-company reconciliation rejected' }, 409);
+      }
+
       const { data: mappedRows } = await supabaseAdmin
         .from('source_mappings')
         .select('external_id, external_reference, internal_record_id')

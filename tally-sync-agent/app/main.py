@@ -9,7 +9,7 @@ from . import __version__
 from .api_client import RecoverFlowApiClient
 from .checkpoint_manager import CheckpointManager
 from .company_detector import CompanyDetector
-from .config import AgentConfig, CredentialStore, StoredCredentials
+from .config import AgentConfig, ConfigValidationError, CredentialStore, StoredCredentials
 from .health_monitor import HealthMonitor
 from .logger import get_logger
 from .sync_engine import SyncEngine
@@ -27,7 +27,11 @@ def build_machine_info() -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="RecoverFlow Local TallyPrime Sync Agent")
-    parser.add_argument("--config", default="config.json", help="Path to config.json")
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to environment config file (e.g. config.staging.json, config.production.json, or RECOVERFLOW_AGENT_CONFIG)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     pair_cmd = sub.add_parser("pair", help="Pair this Windows machine using a RecoverFlow pairing code")
@@ -42,7 +46,14 @@ def main(argv=None) -> int:
     sub.add_parser("disconnect", help="Remove local device credentials")
 
     args = parser.parse_args(argv)
-    cfg = AgentConfig.load(args.config)
+    try:
+        require_backend = args.command in ("pair", "status", "sync-once", "daemon")
+        cfg = AgentConfig.load(args.config, require_file=require_backend)
+        cfg.validate(require_backend=require_backend)
+    except ConfigValidationError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 1
+
     logger = get_logger("tally_agent", log_file_path=cfg.log_file_path)
     cred_store = CredentialStore(cfg.credentials_path)
     tally_client = TallyClient(
