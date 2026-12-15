@@ -258,6 +258,52 @@ Deno.serve(async (req: Request) => {
 
               created++;
             }
+
+            // Reconcile customer closing balance against RecoverFlow ledger balance
+            if (typeof rec.closing_balance === 'number') {
+              const targetCustomerId = mapping?.internal_record_id;
+              if (targetCustomerId) {
+                const { data: custInvs } = await supabaseAdmin
+                  .from('invoices')
+                  .select('total_amount, paid_amount')
+                  .eq('business_id', businessId)
+                  .eq('customer_id', targetCustomerId)
+                  .neq('status', 'cancelled');
+                const { data: unallocPays } = await supabaseAdmin
+                  .from('payments')
+                  .select('unallocated_amount')
+                  .eq('business_id', businessId)
+                  .eq('customer_id', targetCustomerId)
+                  .gt('unallocated_amount', 0);
+
+                const rfOutstanding =
+                  (custInvs || []).reduce(
+                    (s, i) => s + Math.max(0, Number(i.total_amount) - Number(i.paid_amount)),
+                    0
+                  ) -
+                  (unallocPays || []).reduce((s, p) => s + Number(p.unallocated_amount || 0), 0);
+
+                const tallySigned =
+                  rec.closing_direction === 'credit' ? -rec.closing_balance : rec.closing_balance;
+
+                if (Math.abs(rfOutstanding - tallySigned) > 1) {
+                  await supabaseAdmin.from('reconciliation_issues').insert({
+                    business_id: businessId,
+                    connection_id: connectionId,
+                    sync_log_id: syncLogId,
+                    issue_type: 'balance_mismatch',
+                    entity_type: 'customer',
+                    internal_record_id: targetCustomerId,
+                    external_id: rec.external_id,
+                    external_reference: rec.name,
+                    description: `Customer "${rec.name}" balance differs between TallyPrime (${tallySigned}) and RecoverFlow (${Math.round(rfOutstanding * 100) / 100}).`,
+                    expected_value: tallySigned,
+                    actual_value: Math.round(rfOutstanding * 100) / 100,
+                    status: 'open',
+                  });
+                }
+              }
+            }
           } catch (e) {
             failed++;
             errors.push({
@@ -329,7 +375,7 @@ Deno.serve(async (req: Request) => {
 
               const { data: existingInv } = await supabaseAdmin
                 .from('invoices')
-                .select('id, total_amount, manually_edited_after_sync')
+                .select('id, total_amount, paid_amount, manually_edited_after_sync')
                 .eq('id', invMap.internal_record_id)
                 .maybeSingle();
 
@@ -352,23 +398,40 @@ Deno.serve(async (req: Request) => {
               }
 
               if (rec.is_cancelled) {
-                await supabaseAdmin
-                  .from('invoices')
-                  .update({ tally_cancelled: true, status: 'cancelled', updated_at: new Date().toISOString() })
-                  .eq('id', invMap.internal_record_id);
+                if (existingInv && Number(existingInv.paid_amount) > 0) {
+                  await supabaseAdmin.from('reconciliation_issues').insert({
+                    business_id: businessId,
+                    connection_id: connectionId,
+                    sync_log_id: syncLogId,
+                    issue_type: 'cancelled_voucher',
+                    entity_type: 'invoice',
+                    internal_record_id: invMap.internal_record_id,
+                    external_id: rec.external_id,
+                    external_reference: rec.invoice_number,
+                    description: `Sales voucher ${rec.invoice_number} was cancelled in TallyPrime, but already has payments (${existingInv.paid_amount}) in RecoverFlow. Review required.`,
+                    expected_value: 0,
+                    actual_value: Number(existingInv.paid_amount),
+                    status: 'open',
+                  });
+                } else {
+                  await supabaseAdmin
+                    .from('invoices')
+                    .update({ tally_cancelled: true, status: 'cancelled', updated_at: new Date().toISOString() })
+                    .eq('id', invMap.internal_record_id);
 
-                await supabaseAdmin.from('reconciliation_issues').insert({
-                  business_id: businessId,
-                  connection_id: connectionId,
-                  sync_log_id: syncLogId,
-                  issue_type: 'cancelled_voucher',
-                  entity_type: 'invoice',
-                  internal_record_id: invMap.internal_record_id,
-                  external_id: rec.external_id,
-                  external_reference: rec.invoice_number,
-                  description: `Sales voucher ${rec.invoice_number} was cancelled in TallyPrime.`,
-                  status: 'open',
-                });
+                  await supabaseAdmin.from('reconciliation_issues').insert({
+                    business_id: businessId,
+                    connection_id: connectionId,
+                    sync_log_id: syncLogId,
+                    issue_type: 'cancelled_voucher',
+                    entity_type: 'invoice',
+                    internal_record_id: invMap.internal_record_id,
+                    external_id: rec.external_id,
+                    external_reference: rec.invoice_number,
+                    description: `Sales voucher ${rec.invoice_number} was cancelled in TallyPrime.`,
+                    status: 'open',
+                  });
+                }
               } else {
                 const effectiveDue = rec.due_date || rec.invoice_date;
                 await supabaseAdmin
@@ -481,7 +544,7 @@ Deno.serve(async (req: Request) => {
           try {
             const { data: payMap } = await supabaseAdmin
               .from('source_mappings')
-              .select('id')
+              .select('id, internal_record_id, source_hash')
               .eq('business_id', businessId)
               .eq('connection_id', connectionId)
               .eq('external_company_id', companyId)
@@ -490,7 +553,32 @@ Deno.serve(async (req: Request) => {
               .maybeSingle();
 
             if (payMap) {
+              if (rec.is_cancelled && payMap.source_hash !== rec.source_hash) {
+                await supabaseAdmin.from('reconciliation_issues').insert({
+                  business_id: businessId,
+                  connection_id: connectionId,
+                  sync_log_id: syncLogId,
+                  issue_type: 'cancelled_voucher',
+                  entity_type: 'payment',
+                  internal_record_id: payMap.internal_record_id,
+                  external_id: rec.external_id,
+                  external_reference: rec.voucher_number,
+                  description: `Receipt voucher ${rec.voucher_number} was cancelled in TallyPrime. Review and reverse payment in RecoverFlow if needed.`,
+                  expected_value: 0,
+                  actual_value: rec.amount,
+                  status: 'open',
+                });
+                await supabaseAdmin
+                  .from('source_mappings')
+                  .update({ source_hash: rec.source_hash, last_synced_at: new Date().toISOString() })
+                  .eq('id', payMap.id);
+                updated++;
+              }
               continue; // Already synced idempotently
+            }
+
+            if (rec.is_cancelled) {
+              continue; // Never import a new cancelled receipt as a live payment
             }
 
             const { data: custByName } = await supabaseAdmin
@@ -519,6 +607,9 @@ Deno.serve(async (req: Request) => {
             }
 
             const resolvedAllocations: Array<{ invoice_id: string; amount: number; external_allocation_id?: string | null }> = [];
+            let remainingToAllocate = rec.amount;
+            let skippedAllocationsCount = 0;
+
             for (const alloc of rec.allocations || []) {
               if (!alloc.invoice_number) continue;
               const { data: invRow } = await supabaseAdmin
@@ -531,14 +622,19 @@ Deno.serve(async (req: Request) => {
                 .maybeSingle();
 
               if (invRow) {
-                const rem = Number(invRow.total_amount) - Number(invRow.paid_amount);
-                if (alloc.amount > 0 && alloc.amount <= rem) {
+                const rem = Math.round((Number(invRow.total_amount) - Number(invRow.paid_amount)) * 100) / 100;
+                if (alloc.amount > 0 && alloc.amount <= rem && alloc.amount <= remainingToAllocate) {
                   resolvedAllocations.push({
                     invoice_id: invRow.id,
                     amount: alloc.amount,
                     external_allocation_id: alloc.external_allocation_id || null,
                   });
+                  remainingToAllocate = Math.round((remainingToAllocate - alloc.amount) * 100) / 100;
+                } else {
+                  skippedAllocationsCount++;
                 }
+              } else {
+                skippedAllocationsCount++;
               }
             }
 
@@ -573,18 +669,22 @@ Deno.serve(async (req: Request) => {
               source_hash: rec.source_hash,
             });
 
-            if (resolvedAllocations.length === 0) {
+            if (resolvedAllocations.length === 0 || remainingToAllocate > 0 || skippedAllocationsCount > 0) {
               await supabaseAdmin.from('reconciliation_issues').insert({
                 business_id: businessId,
                 connection_id: connectionId,
                 sync_log_id: syncLogId,
-                issue_type: 'unallocated_receipt',
+                issue_type: resolvedAllocations.length === 0 ? 'unallocated_receipt' : 'missing_bill_details',
                 entity_type: 'payment',
                 internal_record_id: paymentId,
                 external_id: rec.external_id,
                 external_reference: rec.voucher_number,
-                description: `Tally receipt ${rec.voucher_number} (${rec.amount}) had no matching bill-wise invoice reference and was recorded as unallocated.`,
+                description:
+                  resolvedAllocations.length === 0
+                    ? `Tally receipt ${rec.voucher_number} (${rec.amount}) had no matching bill-wise invoice reference and was recorded as unallocated.`
+                    : `Tally receipt ${rec.voucher_number} has ${remainingToAllocate} unallocated or ${skippedAllocationsCount} unmatched bill reference(s).`,
                 expected_value: rec.amount,
+                actual_value: remainingToAllocate,
                 status: 'open',
               });
             }

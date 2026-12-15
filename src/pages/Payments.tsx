@@ -67,13 +67,25 @@ export const PaymentsPage: React.FC = () => {
     setLoading(true);
 
     try {
+      let payRows: Payment[] = [];
       const { data: payData, error: payErr } = await supabase
         .from('payments')
-        .select('*, customer:customers(*), invoice:invoices(*)')
+        .select('*, customer:customers(*), invoice:invoices(*), allocations:payment_allocations(*, invoice:invoices(invoice_number))')
         .eq('business_id', currentBusiness.id)
         .order('payment_date', { ascending: false });
 
-      if (payErr) throw payErr;
+      if (payErr) {
+        // Fallback when payment_allocations migration has not been applied yet
+        const { data: legacyPayData, error: legacyPayErr } = await supabase
+          .from('payments')
+          .select('*, customer:customers(*), invoice:invoices(*)')
+          .eq('business_id', currentBusiness.id)
+          .order('payment_date', { ascending: false });
+        if (legacyPayErr) throw legacyPayErr;
+        payRows = (legacyPayData || []) as Payment[];
+      } else {
+        payRows = (payData || []) as Payment[];
+      }
 
       const { data: invData, error: invErr } = await supabase
         .from('invoices')
@@ -90,7 +102,7 @@ export const PaymentsPage: React.FC = () => {
 
       if (custErr) throw custErr;
 
-      setPayments((payData || []) as Payment[]);
+      setPayments(payRows);
       setInvoices((invData || []) as Invoice[]);
       setCustomers((custData || []) as Customer[]);
     } catch (err) {
@@ -557,22 +569,44 @@ export const PaymentsPage: React.FC = () => {
                       </td>
 
                       <td className="py-3 px-4 font-mono font-medium text-blue-600">
-                        {p.invoice?.invoice_number ? (
-                          <span>{p.invoice.invoice_number}</span>
-                        ) : (
-                          <div className="flex items-center gap-1.5 font-sans">
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
-                              Unallocated ({formatCurrency(Number(p.unallocated_amount ?? p.amount))})
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => handleOpenAllocate(p)}
-                              className="text-[11px] font-semibold text-blue-600 hover:underline"
-                            >
-                              Allocate
-                            </button>
-                          </div>
-                        )}
+                        {(() => {
+                          const allocs = p.allocations || [];
+                          const allocLabels =
+                            allocs.length > 0
+                              ? allocs
+                                  .map((a) => a.invoice?.invoice_number || 'Invoice')
+                                  .join(', ')
+                              : p.invoice?.invoice_number || '';
+                          const unallocAmt = Number(
+                            p.unallocated_amount !== undefined
+                              ? p.unallocated_amount
+                              : p.invoice_id || allocs.length > 0
+                                ? 0
+                                : p.amount
+                          );
+
+                          return (
+                            <div className="space-y-1">
+                              {allocLabels && <div>{allocLabels}</div>}
+                              {(unallocAmt > 0 || !allocLabels) && (
+                                <div className="flex items-center gap-1.5 font-sans">
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                                    Unallocated ({formatCurrency(unallocAmt)})
+                                  </span>
+                                  {unallocAmt > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenAllocate(p)}
+                                      className="text-[11px] font-semibold text-blue-600 hover:underline"
+                                    >
+                                      Allocate
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
 
                       <td className="py-3 px-4">

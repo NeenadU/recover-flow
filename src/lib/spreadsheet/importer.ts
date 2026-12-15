@@ -109,6 +109,58 @@ export async function executeValidatedImport(
   const errors: ImportErrorDetail[] = [];
   const failedRawRows: Record<string, unknown>[] = [];
 
+  type PendingInsertItem = {
+    row: ValidatedRow;
+    extended: Record<string, unknown>;
+    core: Record<string, unknown>;
+    reference: string;
+  };
+  const pendingBulkInserts: PendingInsertItem[] = [];
+
+  const flushBulkInserts = async (tableName: 'customers' | 'invoices') => {
+    const CHUNK_SIZE = 100;
+    for (let i = 0; i < pendingBulkInserts.length; i += CHUNK_SIZE) {
+      const chunk = pendingBulkInserts.slice(i, i + CHUNK_SIZE);
+      const { error } = await supabase.from(tableName).insert(chunk.map((c) => c.extended));
+      if (!error) {
+        successfulCount += chunk.length;
+        continue;
+      }
+
+      if (isMissingSchemaError(error)) {
+        const { error: coreChunkErr } = await supabase.from(tableName).insert(chunk.map((c) => c.core));
+        if (!coreChunkErr) {
+          successfulCount += chunk.length;
+          continue;
+        }
+      }
+
+      // Chunk failed (e.g. single bad row constraint): fall back row-by-row so good rows still succeed
+      for (const item of chunk) {
+        try {
+          const { error: rowErr } = await supabase.from(tableName).insert(item.extended);
+          if (rowErr) {
+            if (isMissingSchemaError(rowErr)) {
+              const { error: fallbackErr } = await supabase.from(tableName).insert(item.core);
+              if (fallbackErr) throw fallbackErr;
+            } else {
+              throw rowErr;
+            }
+          }
+          successfulCount++;
+        } catch (rowEx: unknown) {
+          failedCount++;
+          errors.push({
+            rowNumber: item.row.rowNumber,
+            reference: item.reference,
+            message: rowEx instanceof Error ? rowEx.message : 'Database write error',
+          });
+          failedRawRows.push(item.row.rawRow);
+        }
+      }
+    }
+  };
+
   for (const row of validatedRows) {
     if (row.status === 'invalid' || !row.normalized) {
       failedCount++;
@@ -166,6 +218,7 @@ export async function executeValidatedImport(
             .eq('id', row.duplicateOfId)
             .eq('business_id', businessId);
           if (error) throw error;
+          successfulCount++;
         } else {
           const extendedPayload = {
             ...corePayload,
@@ -173,17 +226,13 @@ export async function executeValidatedImport(
             external_id: (norm.external_id as string | null) ?? null,
             import_batch_id: batchId,
           };
-          const { error } = await supabase.from('customers').insert(extendedPayload);
-          if (error) {
-            if (isMissingSchemaError(error)) {
-              const { error: fallbackErr } = await supabase.from('customers').insert(corePayload);
-              if (fallbackErr) throw fallbackErr;
-            } else {
-              throw error;
-            }
-          }
+          pendingBulkInserts.push({
+            row,
+            extended: extendedPayload,
+            core: corePayload,
+            reference: String(norm.name || ''),
+          });
         }
-        successfulCount++;
       } else if (importType === 'invoices') {
         const invDate = norm.invoice_date as string;
         const dueDate = norm.due_date as string;
@@ -202,39 +251,60 @@ export async function executeValidatedImport(
         };
 
         if (row.status === 'duplicate' && duplicateStrategy === 'update' && row.duplicateOfId) {
+          const { data: existingInv, error: fetchInvErr } = await supabase
+            .from('invoices')
+            .select('paid_amount')
+            .eq('id', row.duplicateOfId)
+            .eq('business_id', businessId)
+            .single();
+          if (fetchInvErr) throw fetchInvErr;
+
+          const existingPaid = Number(existingInv?.paid_amount || 0);
+          if (invCore.total_amount < existingPaid) {
+            throw new Error(
+              `Cannot update ${invCore.invoice_number} total (${invCore.total_amount}) below already paid amount (${existingPaid})`
+            );
+          }
+
+          const nextStatus =
+            existingPaid >= invCore.total_amount
+              ? 'paid'
+              : dueDate < todayStr
+                ? 'overdue'
+                : existingPaid > 0
+                  ? 'partially_paid'
+                  : 'unpaid';
+
           const { error } = await supabase
             .from('invoices')
             .update({
               ...invCore,
+              status: nextStatus,
               updated_at: new Date().toISOString(),
             })
             .eq('id', row.duplicateOfId)
             .eq('business_id', businessId);
           if (error) throw error;
+          successfulCount++;
         } else {
-          const invExtended = {
+          const coreInsert = {
             ...invCore,
             paid_amount: 0,
             status: dueDate < todayStr ? 'overdue' : 'unpaid',
+          };
+          const extendedInsert = {
+            ...coreInsert,
             source: sourceTag,
             external_id: (norm.external_id as string | null) ?? null,
             import_batch_id: batchId,
           };
-          const { error } = await supabase.from('invoices').insert(invExtended);
-          if (error) {
-            if (isMissingSchemaError(error)) {
-              const { error: fallbackErr } = await supabase.from('invoices').insert({
-                ...invCore,
-                paid_amount: 0,
-                status: dueDate < todayStr ? 'overdue' : 'unpaid',
-              });
-              if (fallbackErr) throw fallbackErr;
-            } else {
-              throw error;
-            }
-          }
+          pendingBulkInserts.push({
+            row,
+            extended: extendedInsert,
+            core: coreInsert,
+            reference: String(norm.invoice_number || ''),
+          });
         }
-        successfulCount++;
       } else if (importType === 'payments') {
         if (norm.invoice_id) {
           // Reuse existing atomic payment recording RPC
@@ -341,6 +411,10 @@ export async function executeValidatedImport(
       });
       failedRawRows.push(row.rawRow);
     }
+  }
+
+  if (pendingBulkInserts.length > 0 && (importType === 'customers' || importType === 'invoices')) {
+    await flushBulkInserts(importType);
   }
 
   // Finalize import batch log

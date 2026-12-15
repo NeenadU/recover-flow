@@ -556,7 +556,12 @@ export const CustomersPage: React.FC = () => {
                         </td>
 
                         <td className="py-3 px-4 text-right font-bold text-slate-900">
-                          {formatCurrency(outstanding)}
+                          <div>{formatCurrency(outstanding)}</div>
+                          {cust.is_unreconciled && Number(cust.unreconciled_outstanding || 0) > 0 && (
+                            <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[9px] font-semibold bg-amber-100 text-amber-800">
+                              Unreconciled: {formatCurrency(Number(cust.unreconciled_outstanding))}
+                            </span>
+                          )}
                         </td>
 
                         <td className="py-3 px-4 text-right font-bold text-rose-600">
@@ -847,6 +852,11 @@ export const CustomersPage: React.FC = () => {
                   <span className="text-sm font-bold text-amber-900 block mt-0.5">
                     {formatCurrency(viewCustomer.outstanding_balance)}
                   </span>
+                  {viewCustomer.is_unreconciled && Number(viewCustomer.unreconciled_outstanding || 0) > 0 && (
+                    <span className="text-[10px] font-semibold text-amber-700 block mt-0.5">
+                      + Unreconciled: {formatCurrency(Number(viewCustomer.unreconciled_outstanding))}
+                    </span>
+                  )}
                 </div>
                 <div className="p-3 bg-rose-50/60 border border-rose-100 rounded-xl">
                   <span className="text-[10px] text-rose-800 uppercase tracking-wider block">Overdue Amount</span>

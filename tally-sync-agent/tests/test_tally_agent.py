@@ -328,6 +328,26 @@ class TestTallySyncAgent(unittest.TestCase):
             self.assertEqual(len(ckpt_mgr.list_pending_batches("comp-guid-001")), 0)
             self.assertIsNotNone(ckpt_mgr.get_checkpoint("comp-guid-001", "sales_vouchers"))
 
+    def test_regression_sync_once_enforces_backend_bound_company(self):
+        def mock_post(url, headers, payload, timeout):
+            if payload.get("action") == "heartbeat":
+                return {
+                    "ok": True,
+                    "external_company_id": "different-bound-guid",
+                    "external_company_name": "Different Corp",
+                }
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AgentConfig(state_db_path=str(Path(tmpdir) / "state.db"))
+            tally_client = TallyClient(transport_fn=self._mock_tally_transport)
+            api_client = RecoverFlowApiClient("https://example.com/functions/v1", "anon", "rfa_test", http_post_fn=mock_post)
+            ckpt_mgr = CheckpointManager(cfg.state_db_path)
+            engine = SyncEngine(cfg, tally_client, api_client, ckpt_mgr, logging.getLogger("test_bound"))
+
+            with self.assertRaises(CompanyMismatchError):
+                engine.run_sync("incremental")
+
 
 if __name__ == "__main__":
     unittest.main()

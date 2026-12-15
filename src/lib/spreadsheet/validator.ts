@@ -125,6 +125,15 @@ export function validateImportRows(
   const seenOpeningKeys = new Set<string>();
   const seenOutstandingCustomers = new Set<string>();
 
+  // Track cumulative remaining invoice balance across multiple payment rows in the same file
+  const invoiceRemainingMap = new Map<string, number>();
+  context.existingInvoices.forEach((inv) => {
+    if (inv.status !== 'cancelled') {
+      const rem = Math.round((Number(inv.total_amount) - Number(inv.paid_amount)) * 100) / 100;
+      invoiceRemainingMap.set(inv.id, Math.max(0, rem));
+    }
+  });
+
   rawRows.forEach((rawRow, idx) => {
     const rowNumber = headerRowIndex + idx + 2;
     const errors: string[] = [];
@@ -370,10 +379,17 @@ export function validateImportRows(
         if (!matchedInvoice) {
           errors.push(`Invoice "${invoiceNumber}" not found for customer ${customer.name}`);
         } else if (amountParsed.amount !== null) {
-          const remaining = Math.round((Number(matchedInvoice.total_amount) - Number(matchedInvoice.paid_amount)) * 100) / 100;
+          const remaining =
+            invoiceRemainingMap.get(matchedInvoice.id) ??
+            Math.round((Number(matchedInvoice.total_amount) - Number(matchedInvoice.paid_amount)) * 100) / 100;
           if (amountParsed.amount > remaining) {
             errors.push(
               `Payment (${amountParsed.amount}) exceeds remaining balance (${remaining}) of ${matchedInvoice.invoice_number}`
+            );
+          } else {
+            invoiceRemainingMap.set(
+              matchedInvoice.id,
+              Math.round((remaining - amountParsed.amount) * 100) / 100
             );
           }
         }

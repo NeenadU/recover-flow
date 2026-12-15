@@ -114,7 +114,16 @@ class SyncEngine:
                 self.logger.warning(f"Failed to replay batch #{item['id']}: {exc}")
 
     def run_sync(self, sync_type: str = "incremental") -> Dict[str, Any]:
-        # 1. Verify active Tally company
+        # 1. Verify backend binding & active Tally company
+        if not self.config.bound_company_id and not self.config.bound_company_name:
+            try:
+                hb = self.api_client.send_heartbeat()
+                if hb.get("external_company_id"):
+                    self.config.bound_company_id = str(hb["external_company_id"])
+                    self.config.bound_company_name = str(hb.get("external_company_name") or "")
+            except Exception as exc:
+                self.logger.warning(f"Heartbeat pre-check skipped: {exc}")
+
         companies = self.detector.list_companies()
         if companies:
             try:

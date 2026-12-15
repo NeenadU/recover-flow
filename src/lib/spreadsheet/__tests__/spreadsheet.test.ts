@@ -224,11 +224,110 @@ test('buildExportSheets and buildWorkbookFromSheets generate valid Excel workboo
         updated_at: '2026-12-14',
       },
     ],
-    payments: [],
+    payments: [
+      {
+        id: 'pay-1',
+        business_id: 'biz-1',
+        customer_id: 'cust-1',
+        invoice_id: 'inv-1',
+        amount: 10000,
+        payment_date: '2026-12-20',
+        payment_method: 'UPI',
+        transaction_reference: 'UPI/123456',
+        notes: null,
+        created_at: '2026-12-20',
+      },
+    ],
     openingBalances: [],
   });
 
   assert.equal(sheets.length, 2);
   const wb = buildWorkbookFromSheets(sheets);
   assert.deepEqual(wb.SheetNames, ['Ledger Summary', 'Ledger Transactions']);
+
+  // Round-trip write & re-parse check for Excel compatibility
+  const outBuf = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
+  const reparsed = parseExcelBuffer(outBuf, 'roundtrip.xlsx', 'xlsx');
+  assert.deepEqual(reparsed.sheetNames, ['Ledger Summary', 'Ledger Transactions']);
+  assert.equal(reparsed.sheets['Ledger Summary'].rows[0]['Closing Balance'], 20680);
+});
+
+test('regression: cumulative partial payments against same invoice within one file catch overpayment', () => {
+  const existingCustomers = [
+    {
+      id: 'cust-1',
+      business_id: 'biz-1',
+      name: 'Aditya',
+      company_name: 'Uttarwar',
+      phone: '9820123456',
+      email: null,
+      billing_address: null,
+      gstin: null,
+      credit_limit: 0,
+      payment_terms_days: 30,
+      notes: null,
+      is_active: true,
+      created_at: '2026-01-01',
+      updated_at: '2026-01-01',
+    },
+  ];
+  const existingInvoices = [
+    {
+      id: 'inv-1',
+      business_id: 'biz-1',
+      customer_id: 'cust-1',
+      invoice_number: 'INV-1006',
+      invoice_date: '2026-12-14',
+      due_date: '2027-01-13',
+      description: 'Goods',
+      subtotal: 30680,
+      discount: 0,
+      tax_amount: 0,
+      total_amount: 30680,
+      paid_amount: 0,
+      status: 'unpaid' as const,
+      notes: null,
+      created_at: '2026-12-14',
+      updated_at: '2026-12-14',
+    },
+  ];
+
+  const payMap = autoMapColumns(['Party Name', 'Invoice No', 'Receipt Date', 'Amount Received'], 'payments');
+  const res = validateImportRows(
+    [
+      { 'Party Name': 'Aditya', 'Invoice No': 'INV-1006', 'Receipt Date': '20/12/2026', 'Amount Received': '15000' },
+      { 'Party Name': 'Aditya', 'Invoice No': 'INV-1006', 'Receipt Date': '21/12/2026', 'Amount Received': '15680' },
+      { 'Party Name': 'Aditya', 'Invoice No': 'INV-1006', 'Receipt Date': '22/12/2026', 'Amount Received': '500' },
+    ],
+    'payments',
+    payMap,
+    { existingCustomers, existingInvoices, existingPayments: [], existingOpeningBalances: [] }
+  );
+
+  assert.equal(res.validCount, 2);
+  assert.equal(res.invalidCount, 1);
+  assert.match(res.rows[2].errors[0], /exceeds remaining balance \(0\)/);
+});
+
+test('regression: large 2000-row customer spreadsheet parses and validates cleanly', () => {
+  const rows = Array.from({ length: 2000 }, (_, i) => ({
+    'Customer Name': `Buyer ${i + 1}`,
+    Phone: `98${String(10000000 + i).padStart(8, '0')}`,
+    'Credit Limit': 50000,
+  }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Buyers');
+  const ab = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+
+  const parsed = parseExcelBuffer(ab, 'large.xlsx', 'xlsx');
+  assert.equal(parsed.sheets.Buyers.rows.length, 2000);
+  const map = autoMapColumns(parsed.sheets.Buyers.headers, 'customers');
+  const summary = validateImportRows(parsed.sheets.Buyers.rows, 'customers', map, {
+    existingCustomers: [],
+    existingInvoices: [],
+    existingPayments: [],
+    existingOpeningBalances: [],
+  });
+  assert.equal(summary.validCount, 2000);
+  assert.equal(summary.invalidCount, 0);
 });

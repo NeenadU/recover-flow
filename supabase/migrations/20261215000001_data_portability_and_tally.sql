@@ -46,6 +46,25 @@ AS $$
   );
 $$;
 
+CREATE OR REPLACE FUNCTION public.user_is_business_admin(p_business_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.businesses b
+    WHERE b.id = p_business_id AND b.owner_id = auth.uid()
+  )
+  OR EXISTS (
+    SELECT 1 FROM public.business_members bm
+    WHERE bm.business_id = p_business_id
+      AND bm.user_id = auth.uid()
+      AND bm.role IN ('owner', 'admin')
+  );
+$$;
+
 -- ----------------------------------------------------------------------------
 -- 2. Extend Existing Tables Safely (No Destructive Changes)
 -- ----------------------------------------------------------------------------
@@ -266,7 +285,7 @@ BEGIN
 
   v_alloc_count := COALESCE(jsonb_array_length(p_allocations), 0);
 
-  IF v_alloc_count = 1 THEN
+  IF v_alloc_count = 1 AND NULLIF(TRIM(p_allocations->0->>'invoice_id'), '') IS NOT NULL THEN
     v_single_invoice_id := (p_allocations->0->>'invoice_id')::UUID;
   END IF;
 
@@ -597,8 +616,8 @@ CREATE POLICY "integration_connections_select" ON public.integration_connections
 
 DROP POLICY IF EXISTS "integration_connections_write" ON public.integration_connections;
 CREATE POLICY "integration_connections_write" ON public.integration_connections
-  FOR ALL USING (public.user_can_write_business(business_id))
-  WITH CHECK (public.user_can_write_business(business_id));
+  FOR ALL USING (public.user_is_business_admin(business_id))
+  WITH CHECK (public.user_is_business_admin(business_id));
 
 CREATE TABLE IF NOT EXISTS public.tally_pairing_codes (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -624,8 +643,8 @@ CREATE POLICY "tally_pairing_codes_select" ON public.tally_pairing_codes
 
 DROP POLICY IF EXISTS "tally_pairing_codes_write" ON public.tally_pairing_codes;
 CREATE POLICY "tally_pairing_codes_write" ON public.tally_pairing_codes
-  FOR ALL USING (public.user_can_write_business(business_id))
-  WITH CHECK (public.user_can_write_business(business_id));
+  FOR ALL USING (public.user_is_business_admin(business_id))
+  WITH CHECK (public.user_is_business_admin(business_id));
 
 CREATE TABLE IF NOT EXISTS public.sync_agents (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -653,8 +672,8 @@ CREATE POLICY "sync_agents_select" ON public.sync_agents
 
 DROP POLICY IF EXISTS "sync_agents_write" ON public.sync_agents;
 CREATE POLICY "sync_agents_write" ON public.sync_agents
-  FOR ALL USING (public.user_can_write_business(business_id))
-  WITH CHECK (public.user_can_write_business(business_id));
+  FOR ALL USING (public.user_is_business_admin(business_id))
+  WITH CHECK (public.user_is_business_admin(business_id));
 
 CREATE TABLE IF NOT EXISTS public.source_mappings (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -798,7 +817,7 @@ CREATE OR REPLACE FUNCTION public.create_tally_pairing_code(
 RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, extensions
 AS $$
 DECLARE
   v_connection_id UUID;
@@ -807,7 +826,7 @@ DECLARE
   v_code_hash TEXT;
   v_expires_at TIMESTAMPTZ := now() + INTERVAL '15 minutes';
 BEGIN
-  IF auth.uid() IS NULL OR NOT public.user_can_write_business(p_business_id) THEN
+  IF auth.uid() IS NULL OR NOT public.user_is_business_admin(p_business_id) THEN
     RAISE EXCEPTION 'Permission denied';
   END IF;
 
@@ -866,7 +885,7 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 BEGIN
-  IF auth.uid() IS NULL OR NOT public.user_can_write_business(p_business_id) THEN
+  IF auth.uid() IS NULL OR NOT public.user_is_business_admin(p_business_id) THEN
     RAISE EXCEPTION 'Permission denied';
   END IF;
 
