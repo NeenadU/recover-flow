@@ -150,6 +150,11 @@ class SyncEngine:
             # 3. Extract ledgers & bills outstanding
             raw_ledgers = self.extractor.fetch_ledgers(company.name)
             ledgers = [self.transformer.transform_ledger(l, company.starting_from) for l in raw_ledgers]
+            ledger_guid_map = {
+                l["name"].lower(): l["external_id"]
+                for l in ledgers
+                if l.get("name") and l.get("external_id")
+            }
 
             raw_bills = self.extractor.fetch_bills_outstanding(company.name)
             bill_due_map: Dict[str, str] = {}
@@ -177,18 +182,30 @@ class SyncEngine:
             sales = [
                 transformed
                 for v in raw_sales
-                if (transformed := self.transformer.transform_sales_voucher(v, bill_due_map)) is not None
+                if (transformed := self.transformer.transform_sales_voucher(v, bill_due_map, ledger_guid_map)) is not None
             ]
             receipts = [
                 transformed
                 for v in raw_receipts
-                if (transformed := self.transformer.transform_receipt_voucher(v)) is not None
+                if (transformed := self.transformer.transform_receipt_voucher(v, ledger_guid_map)) is not None
             ]
 
             today_ymd = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             ledger_stats = self._push_with_retry_and_recovery(sync_log_id, company.id, "ledgers", ledgers, today_ymd)
             sales_stats = self._push_with_retry_and_recovery(sync_log_id, company.id, "sales_vouchers", sales, today_ymd)
             receipt_stats = self._push_with_retry_and_recovery(sync_log_id, company.id, "receipt_vouchers", receipts, today_ymd)
+
+            # On full initial/reconciliation scans, check for previously synced vouchers missing from Tally
+            if sync_type in ("initial", "reconciliation") and sales_stats["failed"] == 0 and receipt_stats["failed"] == 0:
+                try:
+                    self.api_client.reconcile_missing(
+                        sync_log_id, company.id, "invoice", [s["external_id"] for s in sales]
+                    )
+                    self.api_client.reconcile_missing(
+                        sync_log_id, company.id, "payment", [r["external_id"] for r in receipts]
+                    )
+                except Exception as rec_exc:
+                    self.logger.warning(f"Missing-voucher reconciliation check skipped: {rec_exc}")
 
             total_failed = ledger_stats["failed"] + sales_stats["failed"] + receipt_stats["failed"]
             final_status = "completed" if total_failed == 0 else "partial"

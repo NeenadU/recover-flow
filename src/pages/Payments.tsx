@@ -425,7 +425,9 @@ export const PaymentsPage: React.FC = () => {
   }, [payments, searchQuery, methodFilter]);
 
   const totalCollected = useMemo(() => {
-    return payments.reduce((acc, p) => acc + Number(p.amount), 0);
+    return payments
+      .filter((p) => !p.is_cancelled)
+      .reduce((acc, p) => acc + Number(p.amount), 0);
   }, [payments]);
 
   return (
@@ -570,6 +572,13 @@ export const PaymentsPage: React.FC = () => {
 
                       <td className="py-3 px-4 font-mono font-medium text-blue-600">
                         {(() => {
+                          if (p.is_cancelled) {
+                            return (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200 text-slate-600 line-through font-sans">
+                                Cancelled ({p.cancel_reason || 'Tally'})
+                              </span>
+                            );
+                          }
                           const allocs = p.allocations || [];
                           const allocLabels =
                             allocs.length > 0
@@ -619,7 +628,7 @@ export const PaymentsPage: React.FC = () => {
                         {p.transaction_reference || '-'}
                       </td>
 
-                      <td className="py-3 px-4 text-right font-bold text-emerald-600 font-sans">
+                      <td className={`py-3 px-4 text-right font-bold font-sans ${p.is_cancelled ? 'text-slate-400 line-through' : 'text-emerald-600'}`}>
                         +{formatCurrency(p.amount)}
                       </td>
 
@@ -629,7 +638,8 @@ export const PaymentsPage: React.FC = () => {
                             size="sm"
                             variant="ghost"
                             onClick={() => generateReceiptPDF(p)}
-                            className="h-7 w-7 p-0 text-slate-600 hover:bg-slate-100 rounded-lg"
+                            disabled={!!p.is_cancelled}
+                            className="h-7 w-7 p-0 text-slate-600 hover:bg-slate-100 rounded-lg disabled:opacity-40"
                             title="Download Receipt"
                           >
                             <Receipt className="w-3.5 h-3.5" />
@@ -638,7 +648,8 @@ export const PaymentsPage: React.FC = () => {
                             size="sm"
                             variant="ghost"
                             onClick={() => handleReversePayment(p)}
-                            className="h-7 w-7 p-0 text-rose-500 hover:bg-rose-50 rounded-lg"
+                            disabled={!!p.is_cancelled}
+                            className="h-7 w-7 p-0 text-rose-500 hover:bg-rose-50 rounded-lg disabled:opacity-40"
                             title="Reverse Payment"
                           >
                             <Trash2 className="w-3.5 h-3.5" />

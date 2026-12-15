@@ -348,6 +348,91 @@ class TestTallySyncAgent(unittest.TestCase):
             with self.assertRaises(CompanyMismatchError):
                 engine.run_sync("incremental")
 
+    def test_regression_missing_due_date_never_falls_back_to_invoice_date(self):
+        raw_sale = {
+            "guid": "vch-no-due",
+            "voucher_number": "INV-2001",
+            "date": "20261101",
+            "party_name": "Aditya",
+            "amount": "-15000.00",
+            "tax_amount": 0.0,
+            "is_cancelled": False,
+            "bill_allocations": [],
+        }
+        transformed = TallyDataTransformer.transform_sales_voucher(raw_sale, bill_due_map={})
+        self.assertIsNotNone(transformed)
+        self.assertIsNone(transformed["due_date"])
+        self.assertEqual(transformed["due_date_status"], "missing")
+        self.assertEqual(transformed["due_date_source"], "missing")
+        self.assertEqual(transformed["invoice_date"], "2026-11-01")
+
+    def test_regression_credit_period_marks_estimated_due_date(self):
+        raw_sale = {
+            "guid": "vch-est-due",
+            "voucher_number": "INV-2002",
+            "date": "20261201",
+            "party_name": "Aditya",
+            "amount": "-20000.00",
+            "tax_amount": 0.0,
+            "is_cancelled": False,
+            "bill_allocations": [
+                {"name": "INV-2002", "bill_type": "New Ref", "amount": "-20000", "credit_period": "30 Days"}
+            ],
+        }
+        transformed = TallyDataTransformer.transform_sales_voucher(raw_sale, bill_due_map={})
+        self.assertEqual(transformed["due_date"], "2026-12-31")
+        self.assertEqual(transformed["due_date_status"], "estimated")
+        self.assertEqual(transformed["due_date_source"], "tally_credit_period")
+
+    def test_regression_cancelled_receipt_with_zero_amount_is_preserved(self):
+        raw_cancelled_rcpt = {
+            "guid": "vch-rcpt-501",
+            "voucher_number": "RCPT-501",
+            "date": "20261220",
+            "party_name": "Aditya",
+            "amount": "0",
+            "is_cancelled": True,
+            "bill_allocations": [],
+        }
+        transformed = TallyDataTransformer.transform_receipt_voucher(raw_cancelled_rcpt)
+        self.assertIsNotNone(transformed)
+        self.assertTrue(transformed["is_cancelled"])
+        self.assertEqual(transformed["external_id"], "vch-rcpt-501")
+
+    def test_regression_opening_balance_zero_positive_and_credit_and_reconcile_missing(self):
+        op_zero = TallyDataTransformer.transform_ledger(
+            {"guid": "l0", "name": "ZeroCo", "opening_balance": "0"}, "20260401"
+        )
+        self.assertEqual(op_zero["opening_balance"], 0.0)
+
+        op_credit = TallyDataTransformer.transform_ledger(
+            {"guid": "l1", "name": "AdvCo", "opening_balance": "5000.00 Cr"}, "20260401"
+        )
+        self.assertEqual(op_credit["opening_balance"], 5000.0)
+        self.assertEqual(op_credit["opening_direction"], "credit")
+
+        # Verify initial sync invokes reconcile_missing for invoices and payments
+        actions_seen = []
+
+        def mock_post(url, headers, payload, timeout):
+            actions_seen.append((payload.get("action"), payload.get("entity_type")))
+            if payload.get("action") == "start_run":
+                return {"sync_log_id": "log-99", "checkpoints": []}
+            if payload.get("action") == "push_batch":
+                return {"ok": True, "processed": len(payload["records"]), "created": len(payload["records"]), "updated": 0, "failed": 0}
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AgentConfig(state_db_path=str(Path(tmpdir) / "state.db"), bound_company_id="comp-guid-001")
+            tally_client = TallyClient(transport_fn=self._mock_tally_transport)
+            api_client = RecoverFlowApiClient("https://example.com/functions/v1", "anon", "rfa_test", http_post_fn=mock_post)
+            ckpt_mgr = CheckpointManager(cfg.state_db_path)
+            engine = SyncEngine(cfg, tally_client, api_client, ckpt_mgr, logging.getLogger("test_missing"))
+            res = engine.run_sync("initial")
+            self.assertEqual(res["status"], "completed")
+            self.assertIn(("reconcile_missing", "invoice"), actions_seen)
+            self.assertIn(("reconcile_missing", "payment"), actions_seen)
+
 
 if __name__ == "__main__":
     unittest.main()

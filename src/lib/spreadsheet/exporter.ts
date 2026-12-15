@@ -2,7 +2,7 @@ import * as XLSX from 'xlsx';
 import Papa from 'papaparse';
 import { format } from 'date-fns';
 import { Customer, CustomerOpeningBalance, Invoice, Payment } from '../../types/database';
-import { formatDate, getAgingBucket, getOverdueDays } from '../formatters';
+import { formatDate, getAgingBucket, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '../formatters';
 
 export type ExportFormat = 'xlsx' | 'csv';
 export type ExportCategory =
@@ -130,7 +130,7 @@ export function buildExportSheets(
       const totalPaid = custInvs.reduce((s, i) => s + Number(i.paid_amount), 0);
       const outstanding = Math.max(0, totalInvoiced - totalPaid);
       const overdue = custInvs
-        .filter((i) => i.due_date < todayStr && Number(i.total_amount) - Number(i.paid_amount) > 0)
+        .filter((i) => hasReliableDueDate(i) && i.due_date! < todayStr && Number(i.total_amount) - Number(i.paid_amount) > 0)
         .reduce((s, i) => s + (Number(i.total_amount) - Number(i.paid_amount)), 0);
 
       return {
@@ -170,7 +170,8 @@ export function buildExportSheets(
         'Customer Phone': cust?.phone || '',
         'Customer GSTIN': cust?.gstin || '',
         'Invoice Date': formatDate(i.invoice_date),
-        'Due Date': formatDate(i.due_date),
+        'Due Date': i.due_date ? formatDate(i.due_date) : 'Missing',
+        'Due Date Status': i.due_date_status || (i.due_date ? 'actual' : 'missing'),
         Subtotal: Number(i.subtotal || 0),
         Discount: Number(i.discount || 0),
         'Tax Amount': Number(i.tax_amount || 0),
@@ -346,7 +347,7 @@ export function buildExportSheets(
     const rows = invoices
       .filter((i) => {
         const rem = Number(i.total_amount) - Number(i.paid_amount);
-        return i.status !== 'cancelled' && rem > 0 && getOverdueDays(i.due_date) > 0;
+        return i.status !== 'cancelled' && rem > 0 && hasReliableDueDate(i) && getInvoiceOverdueDays(i) > 0;
       })
       .map((i) => {
         const cust = i.customer || customerMap.get(i.customer_id);
@@ -380,18 +381,20 @@ export function buildExportSheets(
       .map((i) => {
         const cust = i.customer || customerMap.get(i.customer_id);
         const rem = Number(i.total_amount) - Number(i.paid_amount);
-        const bucket = getAgingBucket(i.due_date);
+        const reliable = hasReliableDueDate(i);
+        const bucket = reliable ? getAgingBucket(i.due_date) : null;
         return {
           'Customer Name': cust?.name || '',
           Phone: cust?.phone || '',
           'Invoice Number': i.invoice_number,
-          'Due Date': formatDate(i.due_date),
-          'Days Past Due': Math.max(0, getOverdueDays(i.due_date)),
+          'Due Date': reliable ? formatDate(i.due_date) : 'Missing',
+          'Days Past Due': reliable ? Math.max(0, getOverdueDays(i.due_date)) : 0,
           Current: bucket === 'current' ? rem : 0,
           '1-30 Days': bucket === '1-30' ? rem : 0,
           '31-60 Days': bucket === '31-60' ? rem : 0,
           '61-90 Days': bucket === '61-90' ? rem : 0,
           '90+ Days': bucket === '90+' ? rem : 0,
+          'Missing Due Date': !reliable ? rem : 0,
           'Total Pending': rem,
         };
       });
@@ -400,7 +403,7 @@ export function buildExportSheets(
       {
         name: 'Receivables Aging',
         rows,
-        currencyColumns: ['Current', '1-30 Days', '31-60 Days', '61-90 Days', '90+ Days', 'Total Pending'],
+        currencyColumns: ['Current', '1-30 Days', '31-60 Days', '61-90 Days', '90+ Days', 'Missing Due Date', 'Total Pending'],
       },
     ];
   }

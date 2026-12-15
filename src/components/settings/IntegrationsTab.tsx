@@ -7,6 +7,7 @@ import {
   IntegrationConnection,
   ReconciliationIssue,
   SyncAgent,
+  SyncFieldConflict,
   SyncLog,
   TallyConnectionStatus,
 } from '@/types/database';
@@ -63,6 +64,7 @@ export const IntegrationsTab: React.FC = () => {
   const [agents, setAgents] = useState<SyncAgent[]>([]);
   const [syncLogs, setSyncLogs] = useState<SyncLog[]>([]);
   const [issues, setIssues] = useState<ReconciliationIssue[]>([]);
+  const [fieldConflicts, setFieldConflicts] = useState<SyncFieldConflict[]>([]);
 
   const [pairingCode, setPairingCode] = useState<{ code: string; expiresAt: string } | null>(null);
   const [generatingCode, setGeneratingCode] = useState(false);
@@ -75,7 +77,7 @@ export const IntegrationsTab: React.FC = () => {
     if (!currentBusiness) return;
     setLoading(true);
     try {
-      const [batchRes, connRes, agentRes, logRes, issueRes] = await Promise.all([
+      const [batchRes, connRes, agentRes, logRes, issueRes, conflictRes] = await Promise.all([
         supabase
           .from('import_batches')
           .select('*')
@@ -105,6 +107,13 @@ export const IntegrationsTab: React.FC = () => {
           .eq('business_id', currentBusiness.id)
           .order('created_at', { ascending: false })
           .limit(25),
+        supabase
+          .from('sync_field_conflicts')
+          .select('*')
+          .eq('business_id', currentBusiness.id)
+          .eq('status', 'pending')
+          .order('detected_at', { ascending: false })
+          .limit(25),
       ]);
 
       if (connRes.error && (connRes.error.code === '42P01' || connRes.error.message?.includes('does not exist'))) {
@@ -118,6 +127,7 @@ export const IntegrationsTab: React.FC = () => {
       setAgents((agentRes.error ? [] : agentRes.data || []) as SyncAgent[]);
       setSyncLogs((logRes.error ? [] : logRes.data || []) as SyncLog[]);
       setIssues((issueRes.error ? [] : issueRes.data || []) as ReconciliationIssue[]);
+      setFieldConflicts((conflictRes.error ? [] : conflictRes.data || []) as SyncFieldConflict[]);
     } catch (err) {
       console.error('Failed to fetch integrations state:', err);
     } finally {
@@ -283,10 +293,32 @@ export const IntegrationsTab: React.FC = () => {
     }
   };
 
+  const handleResolveConflict = async (
+    conflictId: string,
+    decision: 'accepted_tally' | 'kept_manual'
+  ) => {
+    try {
+      const { error } = await supabase.rpc('resolve_sync_field_conflict', {
+        p_conflict_id: conflictId,
+        p_decision: decision,
+      });
+      if (error) throw error;
+      toast.success(
+        decision === 'accepted_tally'
+          ? 'Accepted incoming TallyPrime value.'
+          : 'Kept RecoverFlow manual value.'
+      );
+      fetchIntegrationsData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to resolve field conflict';
+      toast.error(msg);
+    }
+  };
+
   const activeAgent = agents.find((a) => a.status === 'active');
   const openIssues = issues.filter((i) => i.status === 'open');
   const effectiveStatus: TallyConnectionStatus =
-    openIssues.length > 0 && connection?.status === 'connected'
+    (openIssues.length > 0 || fieldConflicts.length > 0) && connection?.status === 'connected'
       ? 'reconciliation_required'
       : connection?.status || 'not_connected';
   const statusMeta = STATUS_BADGE[effectiveStatus];
@@ -595,6 +627,60 @@ python -m app.main sync-once`}
               </span>
             </div>
           </div>
+
+          {/* Protected Field Conflicts */}
+          {fieldConflicts.length > 0 && (
+            <div className="space-y-2">
+              <Label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600" />
+                Protected Field Conflicts ({fieldConflicts.length} pending)
+              </Label>
+              <div className="border border-amber-200 rounded-xl overflow-x-auto max-h-64 text-xs">
+                <table className="w-full text-left">
+                  <thead className="bg-amber-50/70 border-b border-amber-200 text-[10px] uppercase font-semibold text-amber-900 sticky top-0">
+                    <tr>
+                      <th className="py-2 px-3">Record</th>
+                      <th className="py-2 px-3">Field</th>
+                      <th className="py-2 px-3">RecoverFlow (Protected)</th>
+                      <th className="py-2 px-3">Tally Incoming</th>
+                      <th className="py-2 px-3 text-right">Decision</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-amber-100 bg-white">
+                    {fieldConflicts.map((c) => (
+                      <tr key={c.id} className="hover:bg-amber-50/30">
+                        <td className="py-2 px-3 font-medium text-slate-900">
+                          <span className="capitalize">{c.entity_type.replace('_', ' ')}</span>:{' '}
+                          <span className="font-mono">{c.external_reference || c.external_id}</span>
+                        </td>
+                        <td className="py-2 px-3 font-mono text-[11px] text-slate-700">{c.field_name}</td>
+                        <td className="py-2 px-3 text-slate-800">{c.previous_value || '-'}</td>
+                        <td className="py-2 px-3 font-semibold text-blue-700">{c.incoming_value || '-'}</td>
+                        <td className="py-2 px-3 text-right whitespace-nowrap">
+                          <div className="inline-flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleResolveConflict(c.id, 'accepted_tally')}
+                              className="text-[11px] font-semibold text-blue-600 hover:underline"
+                            >
+                              Accept Tally
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleResolveConflict(c.id, 'kept_manual')}
+                              className="text-[11px] font-semibold text-slate-600 hover:underline"
+                            >
+                              Keep Manual
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           {/* Reconciliation Issues */}
           <div className="space-y-2">

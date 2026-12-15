@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Customer, CustomerOpeningBalance, Invoice, Payment, FollowUp } from '@/types/database';
-import { formatCurrency, formatDate, formatDateTime } from '@/lib/formatters';
+import { formatCurrency, formatDate, formatDateTime, hasReliableDueDate } from '@/lib/formatters';
 import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
 import { CsvImportModal } from '@/components/modals/CsvImportModal';
@@ -132,7 +132,7 @@ export const CustomersPage: React.FC = () => {
             totalInv += Number(inv.total_amount);
             totalPaid += Number(inv.paid_amount);
             const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-            if (remaining > 0 && inv.due_date < todayStr) {
+            if (remaining > 0 && hasReliableDueDate(inv) && inv.due_date! < todayStr) {
               overdueAmt += remaining;
             }
           }
@@ -211,23 +211,51 @@ export const CustomersPage: React.FC = () => {
 
     try {
       if (editingCustomer) {
+        const nextCore = {
+          name: formData.name.trim(),
+          company_name: formData.company_name.trim() || null,
+          phone: formData.phone.trim(),
+          email: formData.email.trim() || null,
+          billing_address: formData.billing_address.trim() || null,
+          gstin: formData.gstin.trim().toUpperCase() || null,
+          credit_limit: Number(formData.credit_limit) || 0,
+          payment_terms_days: Number(formData.payment_terms_days) || 30,
+          notes: formData.notes.trim() || null,
+          updated_at: new Date().toISOString(),
+        };
+
+        const trackedFields = ['name', 'company_name', 'phone', 'email', 'billing_address', 'gstin', 'notes'] as const;
+        const nextSources = { ...(editingCustomer.field_sources || {}) };
+        const nextEdited = new Set<string>(editingCustomer.manually_edited_fields || []);
+        trackedFields.forEach((f) => {
+          const prevVal = editingCustomer[f] ?? null;
+          const nextVal = nextCore[f] ?? null;
+          if (prevVal !== nextVal) {
+            nextSources[f] = 'manual';
+            nextEdited.add(f);
+          }
+        });
+
         const { error } = await supabase
           .from('customers')
           .update({
-            name: formData.name.trim(),
-            company_name: formData.company_name.trim() || null,
-            phone: formData.phone.trim(),
-            email: formData.email.trim() || null,
-            billing_address: formData.billing_address.trim() || null,
-            gstin: formData.gstin.trim().toUpperCase() || null,
-            credit_limit: Number(formData.credit_limit) || 0,
-            payment_terms_days: Number(formData.payment_terms_days) || 30,
-            notes: formData.notes.trim() || null,
-            updated_at: new Date().toISOString(),
+            ...nextCore,
+            field_sources: nextSources,
+            manually_edited_fields: Array.from(nextEdited),
           })
           .eq('id', editingCustomer.id);
 
-        if (error) throw error;
+        if (error) {
+          if (error.code === 'PGRST204' || error.message?.includes('Could not find')) {
+            const { error: fallbackErr } = await supabase
+              .from('customers')
+              .update(nextCore)
+              .eq('id', editingCustomer.id);
+            if (fallbackErr) throw fallbackErr;
+          } else {
+            throw error;
+          }
+        }
         toast.success('Customer details updated');
       } else {
         const { error } = await supabase.from('customers').insert({
@@ -362,7 +390,7 @@ export const CustomersPage: React.FC = () => {
       });
 
     payments
-      .filter((p) => p.customer_id === viewCustomer.id)
+      .filter((p) => p.customer_id === viewCustomer.id && !p.is_cancelled)
       .forEach((pay) => {
         entries.push({
           id: pay.id,

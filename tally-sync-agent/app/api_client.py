@@ -147,3 +147,21 @@ class RecoverFlowApiClient:
                 "error_message": error_message,
             },
         )
+
+    def reconcile_missing(
+        self,
+        sync_log_id: str,
+        external_company_id: str,
+        entity_type: str,
+        seen_external_ids: List[str],
+    ) -> Dict[str, Any]:
+        return self._post(
+            "tally-sync",
+            {
+                "action": "reconcile_missing",
+                "sync_log_id": sync_log_id,
+                "external_company_id": external_company_id,
+                "entity_type": entity_type,
+                "seen_external_ids": seen_external_ids,
+            },
+        )

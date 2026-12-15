@@ -43,7 +43,7 @@ class TallyDataExtractor:
         <TDLMESSAGE>
           <COLLECTION NAME="RecoverFlowLedgers">
             <TYPE>Ledger</TYPE>
-            <FETCH>NAME,PARENT,GUID,ADDRESS,LEDGERMOBILE,LEDGERPHONE,EMAIL,PARTYGSTIN,OPENINGBALANCE,CLOSINGBALANCE</FETCH>
+            <FETCH>NAME,PARENT,GUID,ADDRESS,LEDGERMOBILE,LEDGERPHONE,EMAIL,PARTYGSTIN,OPENINGBALANCE,CLOSINGBALANCE,CREDITPERIOD</FETCH>
           </COLLECTION>
         </TDLMESSAGE>
       </TDL>
@@ -78,6 +78,7 @@ class TallyDataExtractor:
                 "gstin": (elem.findtext("PARTYGSTIN") or elem.findtext("GSTIN") or "").strip(),
                 "opening_balance": (elem.findtext("OPENINGBALANCE") or "0").strip(),
                 "closing_balance": (elem.findtext("CLOSINGBALANCE") or "0").strip(),
+                "credit_period": (elem.findtext("CREDITPERIOD") or "").strip(),
             })
         return results
 
@@ -216,7 +217,7 @@ class TallyDataExtractor:
         <TDLMESSAGE>
           <COLLECTION NAME="RecoverFlowBills">
             <TYPE>Bill</TYPE>
-            <FETCH>NAME,PARENT,BILLDATE,BILLDUE,OPENINGBALANCE,CLOSINGBALANCE</FETCH>
+            <FETCH>NAME,PARENT,BILLDATE,BILLDUE,BILLCREDITPERIOD,OPENINGBALANCE,CLOSINGBALANCE</FETCH>
           </COLLECTION>
         </TDLMESSAGE>
       </TDL>
@@ -235,6 +236,7 @@ class TallyDataExtractor:
                 "party_name": (b.findtext("PARENT") or "").strip(),
                 "bill_date": (b.findtext("BILLDATE") or "").strip(),
                 "due_date": (b.findtext("BILLDUE") or "").strip(),
+                "credit_period": (b.findtext("BILLCREDITPERIOD") or "").strip(),
                 "opening_amount": (b.findtext("OPENINGBALANCE") or "0").strip(),
                 "outstanding_amount": (b.findtext("CLOSINGBALANCE") or "0").strip(),
             })

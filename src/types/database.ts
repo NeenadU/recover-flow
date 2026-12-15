@@ -63,6 +63,8 @@ export interface Customer {
   unreconciled_outstanding?: number;
   unreconciled_as_of?: string | null;
   is_unreconciled?: boolean;
+  field_sources?: Record<string, string>;
+  manually_edited_fields?: string[];
   created_at: string;
   updated_at: string;
   // Calculated in queries
@@ -90,7 +92,9 @@ export interface Invoice {
   customer_id: string;
   invoice_number: string;
   invoice_date: string;
-  due_date: string;
+  due_date: string | null;
+  due_date_status?: 'actual' | 'estimated' | 'missing';
+  due_date_source?: string;
   description: string | null;
   subtotal: number;
   discount: number;
@@ -105,6 +109,8 @@ export interface Invoice {
   source_hash?: string | null;
   tally_cancelled?: boolean;
   manually_edited_after_sync?: boolean;
+  manually_edited_fields?: string[];
+  field_sources?: Record<string, string>;
   created_at: string;
   updated_at: string;
   // Join properties
@@ -129,6 +135,10 @@ export interface Payment {
   external_id?: string | null;
   import_batch_id?: string | null;
   source_hash?: string | null;
+  is_cancelled?: boolean;
+  cancelled_at?: string | null;
+  cancel_reason?: string | null;
+  manually_edited_after_sync?: boolean;
   created_at: string;
   // Join properties
   customer?: Customer;
@@ -159,6 +169,10 @@ export interface CustomerOpeningBalance {
   source: string;
   external_id: string | null;
   import_batch_id: string | null;
+  source_hash?: string | null;
+  manually_edited_after_sync?: boolean;
+  previous_amount?: number | null;
+  previous_direction?: string | null;
   created_at: string;
   updated_at: string;
   customer?: Customer;
@@ -281,6 +295,25 @@ export interface ReconciliationIssue {
   resolved_by: string | null;
   resolved_at: string | null;
   created_at: string;
+}
+
+export interface SyncFieldConflict {
+  id: string;
+  business_id: string;
+  connection_id: string;
+  sync_log_id: string | null;
+  entity_type: 'customer' | 'invoice' | 'opening_balance';
+  internal_record_id: string;
+  external_id: string;
+  external_reference: string | null;
+  field_name: string;
+  previous_value: string | null;
+  incoming_value: string | null;
+  source: string;
+  status: 'pending' | 'accepted_tally' | 'kept_manual' | 'dismissed';
+  detected_at: string;
+  resolved_by: string | null;
+  resolved_at: string | null;
 }
 
 export type FollowUpStatus = 'sent' | 'promised_payment' | 'disputed' | 'no_answer' | 'completed';
