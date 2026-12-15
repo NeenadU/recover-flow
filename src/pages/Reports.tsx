@@ -3,6 +3,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Customer, Invoice, Payment } from '@/types/database';
 import { formatCurrency, formatDate, getOverdueDays } from '@/lib/formatters';
+import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -246,34 +247,53 @@ export const ReportsPage: React.FC = () => {
                 </CardDescription>
               </div>
 
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  const headers = ['Invoice #', 'Customer', 'Invoice Date', 'Due Date', 'Total', 'Paid', 'Outstanding', 'Days Overdue', 'Aging Bracket'];
-                  const rows = invoices
-                    .filter((i) => Number(i.total_amount) - Number(i.paid_amount) > 0)
-                    .map((i) => {
-                      const days = getOverdueDays(i.due_date);
-                      const bracket = days <= 0 ? 'Not Due' : days <= 30 ? '1-30 Days' : days <= 60 ? '31-60 Days' : days <= 90 ? '61-90 Days' : '90+ Days';
-                      return [
-                        i.invoice_number,
-                        i.customer?.name || '',
-                        i.invoice_date,
-                        i.due_date,
-                        i.total_amount,
-                        i.paid_amount,
-                        Number(i.total_amount) - Number(i.paid_amount),
-                        days,
-                        bracket,
-                      ];
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    const sheets = buildExportSheets('receivables_aging', {
+                      businessName: currentBusiness?.name || 'RecoverFlow',
+                      customers,
+                      invoices,
+                      payments,
                     });
-                  exportTableToCsv('Aging_Receivables_Report', headers, rows);
-                }}
-                className="text-xs h-8"
-              >
-                <Download className="w-3.5 h-3.5 mr-1.5" /> Export CSV
-              </Button>
+                    exportSheetsToFile(sheets, 'Aging_Receivables_Report', 'xlsx');
+                    toast.success('Aging report exported to Excel (.xlsx)');
+                  }}
+                  className="text-xs h-8"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 mr-1.5 text-emerald-600" /> Export Excel
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    const headers = ['Invoice #', 'Customer', 'Invoice Date', 'Due Date', 'Total', 'Paid', 'Outstanding', 'Days Overdue', 'Aging Bracket'];
+                    const rows = invoices
+                      .filter((i) => Number(i.total_amount) - Number(i.paid_amount) > 0)
+                      .map((i) => {
+                        const days = getOverdueDays(i.due_date);
+                        const bracket = days <= 0 ? 'Not Due' : days <= 30 ? '1-30 Days' : days <= 60 ? '31-60 Days' : days <= 90 ? '61-90 Days' : '90+ Days';
+                        return [
+                          i.invoice_number,
+                          i.customer?.name || '',
+                          i.invoice_date,
+                          i.due_date,
+                          i.total_amount,
+                          i.paid_amount,
+                          Number(i.total_amount) - Number(i.paid_amount),
+                          days,
+                          bracket,
+                        ];
+                      });
+                    exportTableToCsv('Aging_Receivables_Report', headers, rows);
+                  }}
+                  className="text-xs h-8"
+                >
+                  <Download className="w-3.5 h-3.5 mr-1.5" /> Export CSV
+                </Button>
+              </div>
             </CardHeader>
 
             <CardContent className="p-0">

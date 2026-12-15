@@ -5,6 +5,8 @@ import { useAuth } from '@/contexts/AuthContext';
 import { Customer, Invoice, InvoiceItem, InvoiceStatus } from '@/types/database';
 import { formatCurrency, formatDate, getOverdueDays } from '@/lib/formatters';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
+import { CsvImportModal } from '@/components/modals/CsvImportModal';
+import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -42,6 +44,7 @@ import {
   CheckCircle2,
   Calendar,
   Layers,
+  Upload,
 } from 'lucide-react';
 
 export const InvoicesPage: React.FC = () => {
@@ -85,6 +88,7 @@ export const InvoicesPage: React.FC = () => {
   const [reminderTarget, setReminderTarget] = useState<Invoice | null>(null);
   const [reminderInitialIds, setReminderInitialIds] = useState<string[] | undefined>(undefined);
   const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<string[]>([]);
+  const [isImportOpen, setIsImportOpen] = useState(false);
 
   const fetchInvoices = useCallback(async () => {
     if (!currentBusiness) return;
@@ -596,7 +600,30 @@ export const InvoicesPage: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              if (invoices.length === 0) {
+                toast.info('No invoices to export');
+                return;
+              }
+              const sheets = buildExportSheets('invoices', {
+                businessName: currentBusiness?.name || 'RecoverFlow',
+                customers,
+                invoices,
+                payments: [],
+              });
+              exportSheetsToFile(sheets, 'RecoverFlow_Invoices', 'xlsx');
+              toast.success('Invoices exported to Excel (.xlsx)');
+            }}
+            className="text-xs h-9 rounded-lg border-slate-200"
+          >
+            <Download className="w-3.5 h-3.5 mr-1.5" />
+            Export Excel
+          </Button>
+
           <Button
             variant="outline"
             size="sm"
@@ -630,6 +657,16 @@ export const InvoicesPage: React.FC = () => {
           >
             <Download className="w-3.5 h-3.5 mr-1.5" />
             Export CSV
+          </Button>
+
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setIsImportOpen(true)}
+            className="text-xs h-9 rounded-lg border-slate-200"
+          >
+            <Upload className="w-3.5 h-3.5 mr-1.5 text-blue-600" />
+            Import Excel / CSV
           </Button>
 
           <Button
@@ -1248,6 +1285,14 @@ export const InvoicesPage: React.FC = () => {
           setSelectedInvoiceIds([]);
           fetchInvoices();
         }}
+      />
+
+      {/* Guided Excel / CSV Import Modal */}
+      <CsvImportModal
+        isOpen={isImportOpen}
+        onClose={() => setIsImportOpen(false)}
+        type="invoices"
+        onSuccess={fetchInvoices}
       />
     </div>
   );

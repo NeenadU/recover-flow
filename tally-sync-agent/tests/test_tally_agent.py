@@ -1,0 +1,333 @@
+import json
+import logging
+import os
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+import sys
+
+# Ensure tally-sync-agent root is on sys.path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.api_client import ApiClientError, RecoverFlowApiClient
+from app.checkpoint_manager import CheckpointManager
+from app.company_detector import CompanyDetector, CompanyMismatchError
+from app.config import AgentConfig, CredentialStore, StoredCredentials
+from app.data_extractor import TallyDataExtractor
+from app.data_transformer import (
+    TallyDataTransformer,
+    normalize_tally_date,
+    parse_tally_amount,
+)
+from app.logger import SecretRedactingFilter
+from app.retry_manager import NonRetryableError, RetryManager
+from app.sync_engine import SyncEngine
+from app.tally_client import TallyClient, TallyCompanyUnavailableError, TallyConnectionError
+
+
+MOCK_COMPANIES_XML = """<ENVELOPE>
+  <BODY>
+    <DATA>
+      <COLLECTION>
+        <COMPANY NAME="UttarwarTraders">
+          <NAME>UttarwarTraders</NAME>
+          <GUID>comp-guid-001</GUID>
+          <STARTINGFROM>20260401</STARTINGFROM>
+          <BASECURRENCYNAME>INR</BASECURRENCYNAME>
+          <GSTREGISTRATIONNUMBER>27AABCU1234F1Z5</GSTREGISTRATIONNUMBER>
+        </COMPANY>
+      </COLLECTION>
+    </DATA>
+  </BODY>
+</ENVELOPE>"""
+
+MOCK_LEDGERS_XML = """<ENVELOPE>
+  <BODY>
+    <DATA>
+      <COLLECTION>
+        <LEDGER NAME="Aditya">
+          <NAME>Aditya</NAME>
+          <PARENT>Sundry Debtors</PARENT>
+          <GUID>ldg-001</GUID>
+          <LEDGERMOBILE>9820123456</LEDGERMOBILE>
+          <EMAIL>aditya@uttarwar.in</EMAIL>
+          <PARTYGSTIN>27AABCA1111B1Z2</PARTYGSTIN>
+          <OPENINGBALANCE>-15000.00</OPENINGBALANCE>
+          <CLOSINGBALANCE>-45680.00</CLOSINGBALANCE>
+          <ADDRESS.LIST><ADDRESS>Market Yard, Pune</ADDRESS></ADDRESS.LIST>
+        </LEDGER>
+        <LEDGER NAME="HDFC Bank">
+          <NAME>HDFC Bank</NAME>
+          <PARENT>Bank Accounts</PARENT>
+          <GUID>ldg-bank-1</GUID>
+          <CLOSINGBALANCE>500000.00</CLOSINGBALANCE>
+        </LEDGER>
+        <LEDGER NAME="Office Rent">
+          <NAME>Office Rent</NAME>
+          <PARENT>Indirect Expenses</PARENT>
+          <GUID>ldg-exp-1</GUID>
+          <CLOSINGBALANCE>-25000.00</CLOSINGBALANCE>
+        </LEDGER>
+      </COLLECTION>
+    </DATA>
+  </BODY>
+</ENVELOPE>"""
+
+MOCK_SALES_XML = """<ENVELOPE>
+  <BODY>
+    <DATA>
+      <COLLECTION>
+        <VOUCHER VCHTYPE="Sales">
+          <GUID>vch-sales-1006</GUID>
+          <ALTERID>101</ALTERID>
+          <VOUCHERNUMBER>INV-1006</VOUCHERNUMBER>
+          <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+          <DATE>20261214</DATE>
+          <PARTYLEDGERNAME>Aditya</PARTYLEDGERNAME>
+          <ISCANCELLED>No</ISCANCELLED>
+          <ISDELETED>No</ISDELETED>
+          <NARRATION>Copper Wire Supply</NARRATION>
+          <ALLLEDGERENTRIES.LIST>
+            <LEDGERNAME>Aditya</LEDGERNAME>
+            <AMOUNT>-30680.00</AMOUNT>
+            <BILLALLOCATIONS.LIST>
+              <NAME>INV-1006</NAME>
+              <BILLTYPE>New Ref</BILLTYPE>
+              <AMOUNT>-30680.00</AMOUNT>
+              <BILLCREDITPERIOD>30 Days</BILLCREDITPERIOD>
+            </BILLALLOCATIONS.LIST>
+          </ALLLEDGERENTRIES.LIST>
+          <ALLLEDGERENTRIES.LIST>
+            <LEDGERNAME>CGST</LEDGERNAME>
+            <AMOUNT>2340.00</AMOUNT>
+          </ALLLEDGERENTRIES.LIST>
+          <ALLLEDGERENTRIES.LIST>
+            <LEDGERNAME>SGST</LEDGERNAME>
+            <AMOUNT>2340.00</AMOUNT>
+          </ALLLEDGERENTRIES.LIST>
+        </VOUCHER>
+      </COLLECTION>
+    </DATA>
+  </BODY>
+</ENVELOPE>"""
+
+MOCK_RECEIPTS_XML = """<ENVELOPE>
+  <BODY>
+    <DATA>
+      <COLLECTION>
+        <VOUCHER VCHTYPE="Receipt">
+          <GUID>vch-rcpt-501</GUID>
+          <VOUCHERNUMBER>RCPT-501</VOUCHERNUMBER>
+          <VOUCHERTYPENAME>Receipt</VOUCHERTYPENAME>
+          <DATE>20261220</DATE>
+          <PARTYLEDGERNAME>Aditya</PARTYLEDGERNAME>
+          <ISCANCELLED>No</ISCANCELLED>
+          <NARRATION>Received via UPI Ref 998877</NARRATION>
+          <ALLLEDGERENTRIES.LIST>
+            <LEDGERNAME>Aditya</LEDGERNAME>
+            <AMOUNT>10000.00</AMOUNT>
+            <BILLALLOCATIONS.LIST>
+              <NAME>INV-1006</NAME>
+              <BILLTYPE>Agst Ref</BILLTYPE>
+              <AMOUNT>10000.00</AMOUNT>
+            </BILLALLOCATIONS.LIST>
+          </ALLLEDGERENTRIES.LIST>
+        </VOUCHER>
+      </COLLECTION>
+    </DATA>
+  </BODY>
+</ENVELOPE>"""
+
+MOCK_BILLS_XML = """<ENVELOPE>
+  <BODY>
+    <DATA>
+      <COLLECTION>
+        <BILL NAME="INV-1006">
+          <NAME>INV-1006</NAME>
+          <PARENT>Aditya</PARENT>
+          <BILLDATE>20261214</BILLDATE>
+          <BILLDUE>20270113</BILLDUE>
+          <OPENINGBALANCE>-30680.00</OPENINGBALANCE>
+          <CLOSINGBALANCE>-20680.00</CLOSINGBALANCE>
+        </BILL>
+      </COLLECTION>
+    </DATA>
+  </BODY>
+</ENVELOPE>"""
+
+
+class TestTallySyncAgent(unittest.TestCase):
+    def _mock_tally_transport(self, url, payload, timeout):
+        if "RecoverFlowCompanies" in payload or "List of Companies" in payload:
+            return MOCK_COMPANIES_XML
+        if "RecoverFlowLedgers" in payload:
+            return MOCK_LEDGERS_XML
+        if "RecoverFlowBills" in payload:
+            return MOCK_BILLS_XML
+        if '"Sales"' in payload:
+            return MOCK_SALES_XML
+        if '"Receipt"' in payload:
+            return MOCK_RECEIPTS_XML
+        return "<ENVELOPE><BODY></BODY></ENVELOPE>"
+
+    def test_normalization_helpers(self):
+        self.assertEqual(normalize_tally_date("20261214"), "2026-12-14")
+        self.assertEqual(normalize_tally_date("14-Dec-2026"), "2026-12-14")
+        self.assertEqual(normalize_tally_date("14/12/2026"), "2026-12-14")
+        self.assertIsNone(normalize_tally_date(""))
+
+        amt, direction = parse_tally_amount("-30680.00")
+        self.assertEqual(amt, 30680.0)
+        self.assertEqual(direction, "debit")
+
+        amt2, dir2 = parse_tally_amount("15,000.50 Cr")
+        self.assertEqual(amt2, 15000.5)
+        self.assertEqual(dir2, "credit")
+
+    def test_company_detection_and_mismatch_guard(self):
+        client = TallyClient(transport_fn=self._mock_tally_transport)
+        detector = CompanyDetector(client)
+        companies = detector.list_companies()
+        self.assertEqual(len(companies), 1)
+        self.assertEqual(companies[0].id, "comp-guid-001")
+        self.assertEqual(companies[0].gstin, "27AABCU1234F1Z5")
+
+        verified = detector.verify_company(bound_company_id="comp-guid-001")
+        self.assertEqual(verified.name, "UttarwarTraders")
+
+        with self.assertRaises(CompanyMismatchError):
+            detector.verify_company(bound_company_id="other-company-guid")
+
+    def test_no_company_error_handling(self):
+        def err_transport(url, payload, timeout):
+            return "<ENVELOPE><LINEERROR>No company is open</LINEERROR></ENVELOPE>"
+
+        client = TallyClient(transport_fn=err_transport)
+        with self.assertRaises(TallyCompanyUnavailableError):
+            client.test_connection()
+
+    def test_ledger_filtering_only_sundry_debtors(self):
+        client = TallyClient(transport_fn=self._mock_tally_transport)
+        extractor = TallyDataExtractor(client, customer_groups=["Sundry Debtors"])
+        ledgers = extractor.fetch_ledgers("UttarwarTraders")
+        self.assertEqual(len(ledgers), 1)
+        self.assertEqual(ledgers[0]["name"], "Aditya")
+        transformed = TallyDataTransformer.transform_ledger(ledgers[0], "20260401")
+        self.assertEqual(transformed["opening_balance"], 15000.0)
+        self.assertEqual(transformed["opening_direction"], "debit")
+        self.assertEqual(transformed["opening_date"], "2026-04-01")
+
+    def test_sales_and_receipt_extraction_and_bill_allocations(self):
+        client = TallyClient(transport_fn=self._mock_tally_transport)
+        extractor = TallyDataExtractor(client)
+        bills = extractor.fetch_bills_outstanding("UttarwarTraders")
+        due_map = {b["bill_ref"].lower(): normalize_tally_date(b["due_date"]) for b in bills}
+
+        sales = extractor.fetch_vouchers("Sales", "UttarwarTraders")
+        self.assertEqual(len(sales), 1)
+        t_sale = TallyDataTransformer.transform_sales_voucher(sales[0], due_map)
+        self.assertIsNotNone(t_sale)
+        self.assertEqual(t_sale["invoice_number"], "INV-1006")
+        self.assertEqual(t_sale["total_amount"], 30680.0)
+        self.assertEqual(t_sale["tax_amount"], 4680.0)
+        self.assertEqual(t_sale["due_date"], "2027-01-13")
+
+        receipts = extractor.fetch_vouchers("Receipt", "UttarwarTraders")
+        t_rcpt = TallyDataTransformer.transform_receipt_voucher(receipts[0])
+        self.assertIsNotNone(t_rcpt)
+        self.assertEqual(t_rcpt["amount"], 10000.0)
+        self.assertEqual(t_rcpt["payment_method"], "UPI")
+        self.assertEqual(len(t_rcpt["allocations"]), 1)
+        self.assertEqual(t_rcpt["allocations"][0]["invoice_number"], "INV-1006")
+
+    def test_secret_redaction_and_credential_store(self):
+        filt = SecretRedactingFilter()
+        rec = logging.LogRecord("test", logging.INFO, "", 0, "Auth Bearer rfa_1234567890abcdef and code RF-ABCD-1234", (), None)
+        filt.filter(rec)
+        self.assertNotIn("rfa_1234567890abcdef", rec.msg)
+        self.assertNotIn("RF-ABCD-1234", rec.msg)
+        self.assertIn("[REDACTED]", rec.msg)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cred_path = str(Path(tmpdir) / ".creds.dat")
+            store = CredentialStore(cred_path)
+            creds = StoredCredentials("ag1", "biz1", "conn1", "rfa_supersecret")
+            store.save(creds)
+            loaded = store.load()
+            self.assertEqual(loaded, creds)
+
+    def test_retry_manager_and_non_retryable(self):
+        attempts = {"count": 0}
+        rm = RetryManager(max_retries=2, base_delay_seconds=0.01, sleep_fn=lambda _: None)
+
+        def flaky():
+            attempts["count"] += 1
+            if attempts["count"] < 2:
+                raise ApiClientError("Temporary timeout")
+            return "ok"
+
+        self.assertEqual(rm.execute(flaky, retry_exceptions=(ApiClientError,)), "ok")
+        self.assertEqual(attempts["count"], 2)
+
+        def revoked():
+            raise NonRetryableError("Revoked token")
+
+        with self.assertRaises(NonRetryableError):
+            rm.execute(revoked, retry_exceptions=(ApiClientError,))
+
+    def test_sync_engine_checkpoints_and_retry_without_duplication(self):
+        calls = []
+        fail_once = {"sales": True}
+
+        def mock_post(url, headers, payload, timeout):
+            calls.append(payload)
+            action = payload.get("action")
+            if action == "report_companies":
+                return {"ok": True}
+            if action == "start_run":
+                return {"sync_log_id": "log-123", "checkpoints": []}
+            if action == "push_batch":
+                etype = payload["entity_type"]
+                if etype == "sales_vouchers" and fail_once["sales"]:
+                    fail_once["sales"] = False
+                    raise ApiClientError("Simulated transient 503")
+                return {
+                    "ok": True,
+                    "processed": len(payload["records"]),
+                    "created": len(payload["records"]),
+                    "updated": 0,
+                    "failed": 0,
+                }
+            if action == "complete_run":
+                return {"ok": True}
+            return {}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AgentConfig(
+                max_retries=0,  # Force enqueueing failed batch for replay verification
+                state_db_path=str(Path(tmpdir) / "state.db"),
+                bound_company_id="comp-guid-001",
+            )
+            tally_client = TallyClient(transport_fn=self._mock_tally_transport)
+            api_client = RecoverFlowApiClient("https://example.com/functions/v1", "anon", "rfa_test", http_post_fn=mock_post)
+            ckpt_mgr = CheckpointManager(cfg.state_db_path)
+            logger = logging.getLogger("test_sync")
+            engine = SyncEngine(cfg, tally_client, api_client, ckpt_mgr, logger)
+
+            res1 = engine.run_sync("initial")
+            self.assertEqual(res1["status"], "partial")
+            self.assertIsNotNone(ckpt_mgr.get_checkpoint("comp-guid-001", "ledgers"))
+            # Sales checkpoint must NOT advance on failure
+            self.assertIsNone(ckpt_mgr.get_checkpoint("comp-guid-001", "sales_vouchers"))
+            self.assertEqual(len(ckpt_mgr.list_pending_batches("comp-guid-001")), 1)
+
+            # Run second sync: pending batch replays cleanly and sales checkpoint advances
+            res2 = engine.run_sync("incremental")
+            self.assertEqual(res2["status"], "completed")
+            self.assertEqual(len(ckpt_mgr.list_pending_batches("comp-guid-001")), 0)
+            self.assertIsNotNone(ckpt_mgr.get_checkpoint("comp-guid-001", "sales_vouchers"))
+
+
+if __name__ == "__main__":
+    unittest.main()

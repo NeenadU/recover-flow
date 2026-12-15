@@ -158,3 +158,66 @@ VITE_SUPABASE_ANON_KEY=sb_publishable_aEyQz9ffzPXkyvHnJeg5TA_dHwQofuO
 
 - **WhatsApp Business Cloud API**: The MVP uses direct WhatsApp Click-to-Chat (`wa.me`), requiring zero paid API costs. Direct automated delivery without browser interaction can be connected to the Meta WhatsApp Cloud API via Supabase Edge Functions.
 - **Payment Gateway (Razorpay / Cashfree)**: For automated online payment links on invoices.
+
+---
+
+## 7. Excel & CSV Data Portability
+
+Navigate to **Import / Export** (`/import-export`) or **Settings → Integrations** to access the unified Excel & CSV hub.
+
+### Supported Import Types & Formats
+- **Formats**: `.xlsx`, `.xls`, and `.csv` (powered by SheetJS `xlsx` and `PapaParse`). Macros and embedded scripts are never executed.
+- **Record Types**:
+  1. **Customers**: Name, Company, Phone (leading zeros preserved), Email, Address, GSTIN, Credit Limit, Payment Terms, Notes.
+  2. **Invoices**: Invoice #, Customer match (GSTIN, normalized Phone, or Name), Dates, Subtotal, Discount, Tax, Total, Description. Prevents duplicate invoice numbers per business.
+  3. **Payments / Receipts**: Allocates against matched invoices via atomic `record_invoice_payment`, or records unallocated receipts via `record_payment_with_allocations` when no invoice reference is supplied.
+  4. **Opening Balances**: Stored distinctly in `customer_opening_balances` (`debit` / `credit`, effective date) without fabricating invoices.
+  5. **Customer Outstanding Balances**: Preserved at the customer level (`unreconciled_outstanding`, `is_unreconciled = true`) without inventing due dates.
+
+### 7-Step Guided Import Workflow
+1. **Upload**: Drag-and-drop or browse, choose source (`Excel / CSV` or `TallyPrime Export`), and pick worksheet for multi-sheet workbooks.
+2. **Preview**: Inspect filename, sheet name, detected headers, and sample rows.
+3. **Column Mapping**: Automatic fuzzy header matching with manual overrides.
+4. **Validation**: Row-level checks for required fields, Indian dates (`DD/MM/YYYY`, `DD-MM-YYYY`, `DD-MMM-YYYY`, `YYYY-MM-DD`, Excel date serials), INR currency amounts, GSTIN regex, phone numbers, and customer matching.
+5. **Duplicate Detection**: Choose `Skip duplicates`, `Update existing`, or `Import as new` (duplicate invoice numbers remain blocked).
+6. **Confirmation**: Explicit summary before committing records.
+7. **Results & Retry**: Batch logged in `import_batches`, downloadable `.xlsx` / `.csv` error report, and 1-click **Retry Failed Rows**.
+
+### Templates & Exports
+- **Downloadable Templates**: `.xlsx` (with `Data` + `Instructions` worksheets) and `.csv` templates for Customers, Invoices, Payments, Opening Balances, and Customer Outstanding.
+- **Exports (`.xlsx` & `.csv`)**: Customers, Invoices, Payments, Customer Running Ledgers (multi-sheet workbook), Outstanding Balances, Overdue Invoices, Receivables Aging, and Monthly Collections.
+
+---
+
+## 8. Optional TallyPrime Integration (`TallyPrime → RecoverFlow`)
+
+RecoverFlow works completely independently without Tally. When TallyPrime is used, two integration paths are available:
+
+### Phase A — Tally File-Based Import
+Export Sundry Debtors, Sales Register, Receipt Register, or Bills Receivable from TallyPrime to `.xlsx` or `.csv`, then upload in **Import / Export** with Data Source set to **TallyPrime Export**. The importer detects Tally title banners, `Dr`/`Cr` suffixes, and `DD-MMM-YYYY` dates automatically.
+
+### Phase B — Local Python Sync Agent (`tally-sync-agent/`)
+1. **Apply Database Migration & Edge Functions**:
+   - Run `supabase/migrations/20261215000001_data_portability_and_tally.sql` on your Supabase database.
+   - Deploy `supabase/functions/tally-pair` and `supabase/functions/tally-sync` (requires `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in Edge Function secrets).
+2. **TallyPrime Configuration**:
+   - Open TallyPrime → **F1: Help → Settings → Connectivity → Client/Server configuration**.
+   - Enable TallyPrime as **Server / Both** on HTTP port `9000` (local loopback only — never expose port `9000` to the public internet).
+3. **Agent Authentication & Pairing**:
+   - Open RecoverFlow **Settings → Integrations → Connect TallyPrime** to generate a single-use, 15-minute pairing code (`RF-XXXX-XXXX`).
+   - On the Tally Windows PC:
+     ```powershell
+     cd tally-sync-agent
+     pip install -r requirements.txt
+     copy config.example.json config.json
+     python -m app.main test-tally
+     python -m app.main pair --code RF-XXXX-XXXX
+     python -m app.main sync-once --type initial
+     ```
+   - The pairing code is hashed (`SHA-256`) server-side, consumed once, and exchanged for a scoped device token (`rfa_...`) encrypted locally via Windows DPAPI (`CryptProtectData`).
+4. **Synchronization & Troubleshooting**:
+   - **Tally unreachable**: Verify TallyPrime is open and listening on `tally_host:tally_port` (`localhost:9000`).
+   - **Company mismatch**: If the active Tally company changes, sync pauses and logs a reconciliation issue until verified in **Settings → Integrations**.
+   - **Revoked / 401**: Disconnect and generate a new pairing code in **Settings → Integrations**.
+   - **Reconciliation**: Review `reconciliation_issues` in **Settings → Integrations** for changed amounts, cancelled vouchers, edited conflicts, unallocated receipts, or missing phone numbers.
+

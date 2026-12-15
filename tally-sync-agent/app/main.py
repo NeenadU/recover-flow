@@ -1,0 +1,139 @@
+import argparse
+import json
+import platform
+import socket
+import sys
+import time
+
+from . import __version__
+from .api_client import RecoverFlowApiClient
+from .checkpoint_manager import CheckpointManager
+from .company_detector import CompanyDetector
+from .config import AgentConfig, CredentialStore, StoredCredentials
+from .health_monitor import HealthMonitor
+from .logger import get_logger
+from .sync_engine import SyncEngine
+from .tally_client import TallyClient
+
+
+def build_machine_info() -> dict:
+    return {
+        "hostname": socket.gethostname(),
+        "os": platform.system(),
+        "os_release": platform.release(),
+        "python_version": platform.python_version(),
+    }
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="RecoverFlow Local TallyPrime Sync Agent")
+    parser.add_argument("--config", default="config.json", help="Path to config.json")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    pair_cmd = sub.add_parser("pair", help="Pair this Windows machine using a RecoverFlow pairing code")
+    pair_cmd.add_argument("--code", required=True, help="Single-use pairing code (e.g. RF-A1B2-C3D4)")
+
+    sub.add_parser("test-tally", help="Test local TallyPrime HTTP XML/JSON connectivity")
+    sub.add_parser("companies", help="List available TallyPrime companies")
+    sync_cmd = sub.add_parser("sync-once", help="Run a single synchronization cycle")
+    sync_cmd.add_argument("--type", choices=["initial", "incremental"], default="incremental")
+    sub.add_parser("daemon", help="Run continuous heartbeat & scheduled synchronization")
+    sub.add_parser("status", help="Check Tally and RecoverFlow backend health")
+    sub.add_parser("disconnect", help="Remove local device credentials")
+
+    args = parser.parse_args(argv)
+    cfg = AgentConfig.load(args.config)
+    logger = get_logger("tally_agent", log_file_path=cfg.log_file_path)
+    cred_store = CredentialStore(cfg.credentials_path)
+    tally_client = TallyClient(
+        host=cfg.tally_host,
+        port=cfg.tally_port,
+        protocol=cfg.tally_protocol,
+        timeout_seconds=cfg.tally_timeout_seconds,
+    )
+
+    if args.command == "test-tally":
+        res = tally_client.test_connection()
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.command == "companies":
+        detector = CompanyDetector(tally_client)
+        companies = [c.to_dict() for c in detector.list_companies()]
+        print(json.dumps(companies, indent=2))
+        return 0
+
+    if args.command == "disconnect":
+        cred_store.clear()
+        logger.info("Local device credentials cleared.")
+        print("Disconnected locally. Also revoke the agent in RecoverFlow Settings -> Integrations if needed.")
+        return 0
+
+    if args.command == "pair":
+        api = RecoverFlowApiClient(cfg.api_base_url, cfg.supabase_anon_key)
+        resp = api.exchange_pairing_code(
+            pairing_code=args.code,
+            agent_name=cfg.agent_name,
+            agent_version=__version__,
+            machine_info=build_machine_info(),
+        )
+        creds = StoredCredentials(
+            agent_id=resp["agent_id"],
+            business_id=resp["business_id"],
+            connection_id=resp["connection_id"],
+            agent_token=resp["agent_token"],
+        )
+        cred_store.save(creds)
+        logger.info("Paired successfully with RecoverFlow.")
+        print(json.dumps({"paired": True, "agent_id": creds.agent_id, "business_id": creds.business_id}, indent=2))
+        return 0
+
+    creds = cred_store.load()
+    if not creds:
+        print("Error: Agent is not paired. Run 'python -m app.main pair --code RF-XXXX-XXXX' first.", file=sys.stderr)
+        return 1
+
+    api = RecoverFlowApiClient(cfg.api_base_url, cfg.supabase_anon_key, agent_token=creds.agent_token)
+
+    if args.command == "status":
+        monitor = HealthMonitor(tally_client, api, cfg.bound_company_id, cfg.bound_company_name)
+        print(json.dumps(monitor.check().to_dict(), indent=2))
+        return 0
+
+    checkpoints = CheckpointManager(cfg.state_db_path)
+    engine = SyncEngine(cfg, tally_client, api, checkpoints, logger)
+
+    if args.command == "sync-once":
+        summary = engine.run_sync(sync_type=args.type)
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    if args.command == "daemon":
+        logger.info("Starting TallyPrime sync daemon...")
+        last_sync_at = 0.0
+        last_seen_sync_request = None
+        while True:
+            try:
+                hb = api.send_heartbeat(build_machine_info())
+                if hb.get("external_company_id") and not cfg.bound_company_id:
+                    cfg.bound_company_id = hb["external_company_id"]
+                    cfg.bound_company_name = hb.get("external_company_name") or ""
+
+                sync_requested = hb.get("sync_requested_at")
+                should_sync = (time.time() - last_sync_at >= cfg.sync_interval_seconds) or (
+                    sync_requested and sync_requested != last_seen_sync_request
+                )
+                if should_sync:
+                    last_seen_sync_request = sync_requested
+                    result = engine.run_sync(sync_type="incremental")
+                    last_sync_at = time.time()
+                    logger.info(f"Sync cycle completed: {result.get('status')}")
+            except Exception as exc:
+                logger.error(f"Daemon cycle error: {exc}")
+            time.sleep(cfg.heartbeat_interval_seconds)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -4,6 +4,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Customer, Invoice, Payment, PaymentMethod } from '@/types/database';
 import { formatCurrency, formatDate } from '@/lib/formatters';
+import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -54,6 +55,12 @@ export const PaymentsPage: React.FC = () => {
 
   // Payment Receipt Modal
   const [viewReceipt, setViewReceipt] = useState<Payment | null>(null);
+
+  // Allocate Unallocated Payment Modal
+  const [allocPayment, setAllocPayment] = useState<Payment | null>(null);
+  const [allocInvoiceId, setAllocInvoiceId] = useState('');
+  const [allocAmount, setAllocAmount] = useState<number>(0);
+  const [isAllocating, setIsAllocating] = useState(false);
 
   const fetchData = useCallback(async () => {
     if (!currentBusiness) return;
@@ -185,11 +192,20 @@ export const PaymentsPage: React.FC = () => {
     }
 
     try {
-      const { error } = await supabase.rpc('reverse_invoice_payment', {
+      const { error } = await supabase.rpc('reverse_payment_with_allocations', {
         p_payment_id: pay.id,
       });
 
-      if (error) throw error;
+      if (error) {
+        if (error.message?.includes('Could not find') || error.code === 'PGRST202') {
+          const { error: legacyErr } = await supabase.rpc('reverse_invoice_payment', {
+            p_payment_id: pay.id,
+          });
+          if (legacyErr) throw legacyErr;
+        } else {
+          throw error;
+        }
+      }
 
       toast.success('Payment reversed and invoice balance recalculated.');
       fetchData();
@@ -198,6 +214,65 @@ export const PaymentsPage: React.FC = () => {
       const msg = err instanceof Error ? err.message : 'Failed to reverse payment';
       toast.error(msg);
     }
+  };
+
+  const handleOpenAllocate = (pay: Payment) => {
+    const unalloc = Number(pay.unallocated_amount ?? (pay.invoice_id ? 0 : pay.amount));
+    const customerOpenInvoices = invoices.filter(
+      (i) =>
+        i.customer_id === pay.customer_id &&
+        i.status !== 'cancelled' &&
+        Number(i.total_amount) - Number(i.paid_amount) > 0
+    );
+    setAllocPayment(pay);
+    if (customerOpenInvoices.length > 0) {
+      const first = customerOpenInvoices[0];
+      const rem = Number(first.total_amount) - Number(first.paid_amount);
+      setAllocInvoiceId(first.id);
+      setAllocAmount(Math.min(unalloc, rem));
+    } else {
+      setAllocInvoiceId('');
+      setAllocAmount(0);
+    }
+  };
+
+  const handleConfirmAllocation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!allocPayment || !allocInvoiceId || allocAmount <= 0) return;
+
+    setIsAllocating(true);
+    try {
+      const { error } = await supabase.rpc('allocate_existing_payment', {
+        p_payment_id: allocPayment.id,
+        p_invoice_id: allocInvoiceId,
+        p_amount: allocAmount,
+      });
+      if (error) throw error;
+
+      toast.success(`Allocated ${formatCurrency(allocAmount)} to invoice.`);
+      setAllocPayment(null);
+      fetchData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to allocate payment';
+      toast.error(msg);
+    } finally {
+      setIsAllocating(false);
+    }
+  };
+
+  const handleExportExcel = () => {
+    if (payments.length === 0) {
+      toast.info('No payments to export');
+      return;
+    }
+    const sheets = buildExportSheets('payments', {
+      businessName: currentBusiness?.name || 'RecoverFlow',
+      customers,
+      invoices,
+      payments,
+    });
+    exportSheetsToFile(sheets, 'RecoverFlow_Payments', 'xlsx');
+    toast.success('Payments exported to Excel (.xlsx)');
   };
 
   // Export to CSV
@@ -358,6 +433,15 @@ export const PaymentsPage: React.FC = () => {
           <Button
             variant="outline"
             size="sm"
+            onClick={handleExportExcel}
+            className="text-xs h-9 rounded-lg border-slate-200"
+          >
+            <Download className="w-3.5 h-3.5 mr-1.5" />
+            Export Excel
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
             onClick={handleExportCSV}
             className="text-xs h-9 rounded-lg border-slate-200"
           >
@@ -473,7 +557,22 @@ export const PaymentsPage: React.FC = () => {
                       </td>
 
                       <td className="py-3 px-4 font-mono font-medium text-blue-600">
-                        {p.invoice?.invoice_number || '-'}
+                        {p.invoice?.invoice_number ? (
+                          <span>{p.invoice.invoice_number}</span>
+                        ) : (
+                          <div className="flex items-center gap-1.5 font-sans">
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                              Unallocated ({formatCurrency(Number(p.unallocated_amount ?? p.amount))})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAllocate(p)}
+                              className="text-[11px] font-semibold text-blue-600 hover:underline"
+                            >
+                              Allocate
+                            </button>
+                          </div>
+                        )}
                       </td>
 
                       <td className="py-3 px-4">
@@ -644,6 +743,89 @@ export const PaymentsPage: React.FC = () => {
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Allocate Unallocated Receipt Dialog */}
+      <Dialog open={!!allocPayment} onOpenChange={() => setAllocPayment(null)}>
+        <DialogContent className="max-w-md bg-white rounded-2xl p-6 border-slate-200">
+          {allocPayment && (
+            <>
+              <DialogHeader className="border-b border-slate-100 pb-3">
+                <DialogTitle className="text-base font-bold text-slate-900">
+                  Allocate Unallocated Receipt
+                </DialogTitle>
+                <DialogDescription className="text-xs text-slate-500">
+                  Assign funds from {allocPayment.customer?.name} ({formatCurrency(Number(allocPayment.unallocated_amount ?? allocPayment.amount))} unallocated) to an open invoice
+                </DialogDescription>
+              </DialogHeader>
+
+              <form onSubmit={handleConfirmAllocation} className="space-y-4 pt-2">
+                <div className="space-y-1">
+                  <Label className="text-xs font-semibold text-slate-700">Target Invoice *</Label>
+                  <Select
+                    value={allocInvoiceId}
+                    onValueChange={(val) => {
+                      setAllocInvoiceId(val);
+                      const inv = invoices.find((i) => i.id === val);
+                      if (inv) {
+                        const rem = Number(inv.total_amount) - Number(inv.paid_amount);
+                        const unalloc = Number(allocPayment.unallocated_amount ?? allocPayment.amount);
+                        setAllocAmount(Math.min(unalloc, rem));
+                      }
+                    }}
+                  >
+                    <SelectTrigger className="text-xs h-9 rounded-lg">
+                      <SelectValue placeholder="Select customer invoice" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {invoices
+                        .filter(
+                          (i) =>
+                            i.customer_id === allocPayment.customer_id &&
+                            i.status !== 'cancelled' &&
+                            Number(i.total_amount) - Number(i.paid_amount) > 0
+                        )
+                        .map((i) => {
+                          const rem = Number(i.total_amount) - Number(i.paid_amount);
+                          return (
+                            <SelectItem key={i.id} value={i.id} className="text-xs">
+                              {i.invoice_number} (Due {formatDate(i.due_date)}) — Bal: {formatCurrency(rem)}
+                            </SelectItem>
+                          );
+                        })}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-xs font-semibold text-slate-700">Allocation Amount (INR) *</Label>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={allocAmount}
+                    onChange={(e) => setAllocAmount(Number(e.target.value))}
+                    className="text-xs h-9 rounded-lg font-mono font-bold text-emerald-700"
+                    required
+                  />
+                </div>
+
+                <DialogFooter className="pt-3 border-t border-slate-100">
+                  <Button type="button" variant="outline" size="sm" onClick={() => setAllocPayment(null)} className="text-xs">
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    disabled={isAllocating || !allocInvoiceId || allocAmount <= 0}
+                    className="bg-blue-600 hover:bg-blue-700 text-white text-xs"
+                  >
+                    {isAllocating ? 'Allocating...' : 'Confirm Allocation'}
+                  </Button>
+                </DialogFooter>
+              </form>
+            </>
+          )}
         </DialogContent>
       </Dialog>
     </div>

@@ -2,8 +2,9 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
-import { Customer, Invoice, Payment, FollowUp } from '@/types/database';
+import { Customer, CustomerOpeningBalance, Invoice, Payment, FollowUp } from '@/types/database';
 import { formatCurrency, formatDate, formatDateTime } from '@/lib/formatters';
+import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
 import { CsvImportModal } from '@/components/modals/CsvImportModal';
 import { Button } from '@/components/ui/button';
@@ -52,6 +53,7 @@ export const CustomersPage: React.FC = () => {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [payments, setPayments] = useState<Payment[]>([]);
+  const [openingBalances, setOpeningBalances] = useState<CustomerOpeningBalance[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'outstanding' | 'overdue'>('all');
@@ -107,6 +109,16 @@ export const CustomersPage: React.FC = () => {
 
       setInvoices((invData || []) as Invoice[]);
       setPayments((payData || []) as Payment[]);
+
+      const { data: opData, error: opErr } = await supabase
+        .from('customer_opening_balances')
+        .select('*')
+        .eq('business_id', currentBusiness.id);
+      if (!opErr && opData) {
+        setOpeningBalances(opData as CustomerOpeningBalance[]);
+      } else {
+        setOpeningBalances([]);
+      }
 
       // Compute live balances per customer from ledger
       const todayStr = new Date().toISOString().split('T')[0];
@@ -309,7 +321,7 @@ export const CustomersPage: React.FC = () => {
     type LedgerEntry = {
       id: string;
       date: string;
-      type: 'INVOICE' | 'PAYMENT';
+      type: 'OPENING' | 'INVOICE' | 'PAYMENT';
       reference: string;
       description: string;
       debit: number;
@@ -318,6 +330,21 @@ export const CustomersPage: React.FC = () => {
     };
 
     const entries: LedgerEntry[] = [];
+
+    openingBalances
+      .filter((o) => o.customer_id === viewCustomer.id)
+      .forEach((op) => {
+        entries.push({
+          id: op.id,
+          date: op.effective_date,
+          type: 'OPENING',
+          reference: 'Opening Balance',
+          description: op.description || 'Brought forward opening balance',
+          debit: op.direction === 'debit' ? Number(op.amount) : 0,
+          credit: op.direction === 'credit' ? Number(op.amount) : 0,
+          balance: 0,
+        });
+      });
 
     invoices
       .filter((i) => i.customer_id === viewCustomer.id && i.status !== 'cancelled')
@@ -360,7 +387,7 @@ export const CustomersPage: React.FC = () => {
     });
 
     return entries.reverse(); // Newest first for visual display
-  }, [viewCustomer, invoices, payments]);
+  }, [viewCustomer, invoices, payments, openingBalances]);
 
   return (
     <div className="space-y-6">
@@ -384,33 +411,20 @@ export const CustomersPage: React.FC = () => {
                 toast.info('No customers to export');
                 return;
               }
-              const headers = ['Customer Name', 'Firm Name', 'Phone', 'Email', 'GSTIN', 'Credit Limit', 'Total Invoiced', 'Total Paid', 'Outstanding', 'Overdue'];
-              const rows = customers.map((c) => [
-                `"${c.name}"`,
-                `"${c.company_name || ''}"`,
-                `"${c.phone}"`,
-                `"${c.email || ''}"`,
-                `"${c.gstin || ''}"`,
-                c.credit_limit,
-                c.total_invoiced || 0,
-                c.total_paid || 0,
-                c.outstanding_balance || 0,
-                c.overdue_amount || 0,
-              ]);
-              const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-              const encodedUri = encodeURI(csvContent);
-              const link = document.createElement('a');
-              link.setAttribute('href', encodedUri);
-              link.setAttribute('download', `RecoverFlow_Customers_${new Date().toISOString().split('T')[0]}.csv`);
-              document.body.appendChild(link);
-              link.click();
-              document.body.removeChild(link);
-              toast.success('Customers exported to CSV');
+              const sheets = buildExportSheets('customers', {
+                businessName: currentBusiness?.name || 'RecoverFlow',
+                customers,
+                invoices,
+                payments,
+                openingBalances,
+              });
+              exportSheetsToFile(sheets, 'RecoverFlow_Customers', 'xlsx');
+              toast.success('Customers exported to Excel (.xlsx)');
             }}
             className="text-xs h-9 rounded-lg border-slate-200"
           >
             <Download className="w-3.5 h-3.5 mr-1.5" />
-            Export CSV
+            Export Excel
           </Button>
 
           <Button
@@ -420,7 +434,7 @@ export const CustomersPage: React.FC = () => {
             className="text-xs h-9 rounded-lg border-slate-200"
           >
             <Upload className="w-3.5 h-3.5 mr-1.5 text-blue-600" />
-            Import CSV
+            Import Excel / CSV
           </Button>
 
           <Button
@@ -884,7 +898,11 @@ export const CustomersPage: React.FC = () => {
                                 {formatDate(row.date)}
                               </td>
                               <td className="py-2.5 px-3">
-                                {row.type === 'INVOICE' ? (
+                                {row.type === 'OPENING' ? (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800">
+                                    OPN
+                                  </span>
+                                ) : row.type === 'INVOICE' ? (
                                   <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-100 text-blue-700">
                                     INV
                                   </span>

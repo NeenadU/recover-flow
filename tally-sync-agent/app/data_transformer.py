@@ -1,0 +1,201 @@
+import hashlib
+import json
+import re
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def normalize_tally_date(raw: Any) -> Optional[str]:
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+
+    # YYYYMMDD (standard Tally XML date)
+    if re.fullmatch(r"\d{8}", text):
+        try:
+            dt = datetime.strptime(text, "%Y%m%d")
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y", "%d-%b-%y", "%d %b %Y"):
+        try:
+            dt = datetime.strptime(text, fmt)
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def parse_tally_amount(raw: Any, default_negative_is_debit: bool = True) -> Tuple[float, str]:
+    """
+    Parse Tally amounts (handles Dr/Cr suffix and Tally's signed convention where
+    debit is typically negative in XML). Returns (abs_amount, 'debit' | 'credit').
+    """
+    if raw is None or raw == "":
+        return 0.0, "debit"
+
+    if isinstance(raw, (int, float)):
+        val = round(abs(float(raw)), 2)
+        if raw < 0:
+            return val, "debit" if default_negative_is_debit else "credit"
+        return val, "credit" if default_negative_is_debit else "debit"
+
+    text = str(raw).strip()
+    direction: Optional[str] = None
+    if re.search(r"\bdr\.?$", text, re.IGNORECASE):
+        direction = "debit"
+        text = re.sub(r"\bdr\.?$", "", text, flags=re.IGNORECASE).strip()
+    elif re.search(r"\bcr\.?$", text, re.IGNORECASE):
+        direction = "credit"
+        text = re.sub(r"\bcr\.?$", "", text, flags=re.IGNORECASE).strip()
+
+    cleaned = re.sub(r"[₹,\s]", "", text)
+    if not cleaned:
+        return 0.0, direction or "debit"
+
+    try:
+        num = float(cleaned)
+    except ValueError:
+        return 0.0, direction or "debit"
+
+    if not direction:
+        if num < 0:
+            direction = "debit" if default_negative_is_debit else "credit"
+        else:
+            direction = "credit" if default_negative_is_debit else "debit"
+
+    return round(abs(num), 2), direction
+
+
+def compute_source_hash(payload: Dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def parse_credit_period_due_date(invoice_date_ymd: str, credit_period_raw: str) -> Optional[str]:
+    """Only compute due date if Tally explicitly provides a bill credit period (e.g. '30 Days')."""
+    if not invoice_date_ymd or not credit_period_raw:
+        return None
+    m = re.search(r"(\d+)\s*day", credit_period_raw, re.IGNORECASE)
+    if not m:
+        return None
+    days = int(m.group(1))
+    dt = datetime.strptime(invoice_date_ymd, "%Y-%m-%d") + timedelta(days=days)
+    return dt.strftime("%Y-%m-%d")
+
+
+class TallyDataTransformer:
+    """Normalizes extracted Tally entities into RecoverFlow backend payloads."""
+
+    @staticmethod
+    def transform_ledger(raw: Dict[str, Any], company_opening_date: Optional[str] = None) -> Dict[str, Any]:
+        op_amt, op_dir = parse_tally_amount(raw.get("opening_balance"))
+        cl_amt, cl_dir = parse_tally_amount(raw.get("closing_balance"))
+
+        core = {
+            "external_id": str(raw.get("guid") or raw.get("name") or "").strip(),
+            "name": str(raw.get("name") or "").strip(),
+            "company_name": str(raw.get("name") or "").strip(),
+            "phone": re.sub(r"[^\d+]", "", str(raw.get("phone") or ""))[:15] or None,
+            "email": str(raw.get("email") or "").strip() or None,
+            "billing_address": str(raw.get("address") or "").strip() or None,
+            "gstin": str(raw.get("gstin") or "").strip().upper() or None,
+            "opening_balance": op_amt,
+            "opening_direction": op_dir,
+            "opening_date": normalize_tally_date(company_opening_date) or None,
+            "closing_balance": cl_amt,
+            "closing_direction": cl_dir,
+        }
+        core["source_hash"] = compute_source_hash(core)
+        return core
+
+    @staticmethod
+    def transform_sales_voucher(
+        raw: Dict[str, Any],
+        bill_due_map: Optional[Dict[str, str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        inv_num = str(raw.get("voucher_number") or "").strip()
+        inv_date = normalize_tally_date(raw.get("date"))
+        party_name = str(raw.get("party_name") or "").strip()
+        total_amount, _ = parse_tally_amount(raw.get("amount"))
+
+        if not inv_num or not inv_date or not party_name:
+            return None
+
+        due_date: Optional[str] = None
+        if bill_due_map and inv_num.lower() in bill_due_map:
+            due_date = bill_due_map[inv_num.lower()]
+        else:
+            for alloc in raw.get("bill_allocations", []):
+                if alloc.get("credit_period"):
+                    due_date = parse_credit_period_due_date(inv_date, str(alloc["credit_period"]))
+                    if due_date:
+                        break
+
+        tax_amount = round(float(raw.get("tax_amount") or 0.0), 2)
+        subtotal = round(max(0.0, total_amount - tax_amount), 2)
+
+        payload = {
+            "external_id": str(raw.get("guid") or inv_num).strip(),
+            "invoice_number": inv_num,
+            "customer_name": party_name,
+            "invoice_date": inv_date,
+            "due_date": due_date,  # Remains None if unavailable in Tally (never fabricated)
+            "subtotal": subtotal,
+            "discount": 0.0,
+            "tax_amount": tax_amount,
+            "total_amount": total_amount,
+            "description": str(raw.get("narration") or "TallyPrime Sales Voucher").strip(),
+            "is_cancelled": bool(raw.get("is_cancelled")),
+        }
+        payload["source_hash"] = compute_source_hash(payload)
+        return payload
+
+    @staticmethod
+    def transform_receipt_voucher(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        vch_num = str(raw.get("voucher_number") or "").strip()
+        pay_date = normalize_tally_date(raw.get("date"))
+        party_name = str(raw.get("party_name") or "").strip()
+        amount, _ = parse_tally_amount(raw.get("amount"))
+
+        if not vch_num or not pay_date or not party_name or amount <= 0:
+            return None
+
+        allocations: List[Dict[str, Any]] = []
+        for alloc in raw.get("bill_allocations", []):
+            bill_type = str(alloc.get("bill_type") or "").lower()
+            bill_name = str(alloc.get("name") or "").strip()
+            alloc_amt, _ = parse_tally_amount(alloc.get("amount"))
+            if bill_name and alloc_amt > 0 and ("agst" in bill_type or not bill_type):
+                allocations.append({
+                    "invoice_number": bill_name,
+                    "amount": alloc_amt,
+                })
+
+        narration = str(raw.get("narration") or "").strip()
+        method = "Bank Transfer"
+        lower_narr = narration.lower()
+        if "upi" in lower_narr:
+            method = "UPI"
+        elif "cash" in lower_narr:
+            method = "Cash"
+        elif "cheque" in lower_narr or "chq" in lower_narr:
+            method = "Cheque"
+
+        payload = {
+            "external_id": str(raw.get("guid") or vch_num).strip(),
+            "voucher_number": vch_num,
+            "customer_name": party_name,
+            "payment_date": pay_date,
+            "amount": amount,
+            "payment_method": method,
+            "transaction_reference": vch_num,
+            "notes": narration or f"Tally Receipt {vch_num}",
+            "is_cancelled": bool(raw.get("is_cancelled")),
+            "allocations": allocations,
+        }
+        payload["source_hash"] = compute_source_hash(payload)
+        return payload

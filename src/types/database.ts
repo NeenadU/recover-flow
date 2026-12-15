@@ -7,6 +7,8 @@ export type BusinessType =
   | 'Services' 
   | 'Other';
 
+export type DataSource = 'manual' | 'excel' | 'csv' | 'tally' | 'tally_file' | 'tally_agent';
+
 export interface Business {
   id: string;
   name: string;
@@ -55,6 +57,12 @@ export interface Customer {
   payment_terms_days: number;
   notes: string | null;
   is_active: boolean;
+  source?: string;
+  external_id?: string | null;
+  import_batch_id?: string | null;
+  unreconciled_outstanding?: number;
+  unreconciled_as_of?: string | null;
+  is_unreconciled?: boolean;
   created_at: string;
   updated_at: string;
   // Calculated in queries
@@ -91,6 +99,12 @@ export interface Invoice {
   paid_amount: number;
   status: InvoiceStatus;
   notes: string | null;
+  source?: string;
+  external_id?: string | null;
+  import_batch_id?: string | null;
+  source_hash?: string | null;
+  tally_cancelled?: boolean;
+  manually_edited_after_sync?: boolean;
   created_at: string;
   updated_at: string;
   // Join properties
@@ -104,16 +118,169 @@ export interface Payment {
   id: string;
   business_id: string;
   customer_id: string;
-  invoice_id: string;
+  invoice_id: string | null;
   amount: number;
+  unallocated_amount?: number;
   payment_date: string;
   payment_method: PaymentMethod;
   transaction_reference: string | null;
   notes: string | null;
+  source?: string;
+  external_id?: string | null;
+  import_batch_id?: string | null;
+  source_hash?: string | null;
   created_at: string;
   // Join properties
   customer?: Customer;
   invoice?: Invoice;
+  allocations?: PaymentAllocation[];
+}
+
+export interface PaymentAllocation {
+  id: string;
+  business_id: string;
+  payment_id: string;
+  invoice_id: string;
+  allocated_amount: number;
+  source: string;
+  external_allocation_id: string | null;
+  created_at: string;
+  invoice?: Invoice;
+}
+
+export interface CustomerOpeningBalance {
+  id: string;
+  business_id: string;
+  customer_id: string;
+  effective_date: string;
+  direction: 'debit' | 'credit';
+  amount: number;
+  description: string | null;
+  source: string;
+  external_id: string | null;
+  import_batch_id: string | null;
+  created_at: string;
+  updated_at: string;
+  customer?: Customer;
+}
+
+export type ImportSource = 'excel' | 'csv' | 'tally_file' | 'tally_agent';
+export type ImportFileType = 'xlsx' | 'xls' | 'csv' | 'xml' | 'json';
+export type ImportType =
+  | 'customers'
+  | 'invoices'
+  | 'payments'
+  | 'opening_balances'
+  | 'outstanding_balances'
+  | 'tally_sync';
+export type DuplicateStrategy = 'skip' | 'update' | 'create_new';
+
+export interface ImportBatch {
+  id: string;
+  business_id: string;
+  user_id: string | null;
+  file_name: string;
+  worksheet_name: string | null;
+  source: ImportSource;
+  file_type: ImportFileType;
+  import_type: ImportType;
+  duplicate_strategy: DuplicateStrategy;
+  total_records: number;
+  successful_records: number;
+  failed_records: number;
+  skipped_records: number;
+  duplicate_records: number;
+  status: 'pending' | 'processing' | 'completed' | 'partial' | 'failed';
+  error_report: Array<{ rowNumber: number; message: string; reference?: string }>;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export type TallyConnectionStatus =
+  | 'not_connected'
+  | 'pairing_required'
+  | 'connected'
+  | 'syncing'
+  | 'sync_failed'
+  | 'reconciliation_required'
+  | 'disconnected';
+
+export interface IntegrationConnection {
+  id: string;
+  business_id: string;
+  provider: string;
+  connection_name: string;
+  status: TallyConnectionStatus;
+  external_company_id: string | null;
+  external_company_name: string | null;
+  last_sync_at: string | null;
+  last_error: string | null;
+  configuration: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SyncAgent {
+  id: string;
+  business_id: string;
+  connection_id: string;
+  agent_name: string;
+  agent_version: string;
+  token_prefix: string;
+  status: 'active' | 'revoked' | 'offline';
+  last_heartbeat_at: string | null;
+  machine_info: Record<string, unknown>;
+  created_at: string;
+  revoked_at: string | null;
+}
+
+export interface SyncLog {
+  id: string;
+  business_id: string;
+  connection_id: string;
+  agent_id: string | null;
+  sync_type: 'initial' | 'incremental' | 'reconciliation' | 'manual';
+  status: 'running' | 'completed' | 'partial' | 'failed';
+  records_processed: number;
+  records_created: number;
+  records_updated: number;
+  records_failed: number;
+  error_details: unknown;
+  started_at: string;
+  completed_at: string | null;
+}
+
+export type ReconciliationIssueType =
+  | 'missing_invoice'
+  | 'missing_receipt'
+  | 'duplicate_voucher'
+  | 'changed_amount'
+  | 'cancelled_voucher'
+  | 'balance_mismatch'
+  | 'unallocated_receipt'
+  | 'missing_bill_details'
+  | 'unmatched_ledger'
+  | 'edited_conflict';
+
+export interface ReconciliationIssue {
+  id: string;
+  business_id: string;
+  connection_id: string | null;
+  sync_log_id: string | null;
+  issue_type: ReconciliationIssueType;
+  entity_type: string | null;
+  internal_record_id: string | null;
+  external_id: string | null;
+  external_reference: string | null;
+  description: string;
+  expected_value: number | null;
+  actual_value: number | null;
+  details: Record<string, unknown>;
+  status: 'open' | 'acknowledged' | 'resolved' | 'ignored';
+  resolved_by: string | null;
+  resolved_at: string | null;
+  created_at: string;
 }
 
 export type FollowUpStatus = 'sent' | 'promised_payment' | 'disputed' | 'no_answer' | 'completed';
