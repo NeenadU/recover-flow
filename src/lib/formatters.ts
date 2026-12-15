@@ -57,7 +57,7 @@ export function hasReliableDueDate(inv: {
   due_date?: string | null;
   due_date_status?: string | null;
 }): boolean {
-  return Boolean(inv?.due_date) && inv?.due_date_status !== 'missing';
+  return Boolean(inv?.due_date) && inv?.due_date_status !== 'missing' && inv?.due_date_status !== 'unknown';
 }
 
 export function getOverdueDays(dueDateString: string | null | undefined): number {

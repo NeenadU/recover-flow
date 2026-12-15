@@ -597,6 +597,11 @@ export const PaymentsPage: React.FC = () => {
                           return (
                             <div className="space-y-1">
                               {allocLabels && <div>{allocLabels}</div>}
+                              {p.source === 'tally' && p.manually_edited_after_sync && (
+                                <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200 font-sans">
+                                  Protected Manual Edit
+                                </span>
+                              )}
                               {(unallocAmt > 0 || !allocLabels) && (
                                 <div className="flex items-center gap-1.5 font-sans">
                                   <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">

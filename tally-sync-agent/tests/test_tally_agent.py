@@ -433,6 +433,24 @@ class TestTallySyncAgent(unittest.TestCase):
             self.assertIn(("reconcile_missing", "invoice"), actions_seen)
             self.assertIn(("reconcile_missing", "payment"), actions_seen)
 
+    def test_regression_opening_date_change_updates_source_hash_and_company_checkpoints_isolate(self):
+        l_apr = TallyDataTransformer.transform_ledger(
+            {"guid": "l-op", "name": "Aditya", "opening_balance": "-15000.00"}, "20260401"
+        )
+        l_may = TallyDataTransformer.transform_ledger(
+            {"guid": "l-op", "name": "Aditya", "opening_balance": "-15000.00"}, "20260501"
+        )
+        self.assertEqual(l_apr["opening_date"], "2026-04-01")
+        self.assertEqual(l_may["opening_date"], "2026-05-01")
+        self.assertNotEqual(l_apr["source_hash"], l_may["source_hash"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = CheckpointManager(str(Path(tmpdir) / "multi.db"))
+            ckpt.set_checkpoint("comp-A", "ledgers", "100")
+            ckpt.set_checkpoint("comp-B", "ledgers", "200")
+            self.assertEqual(ckpt.get_checkpoint("comp-A", "ledgers"), "100")
+            self.assertEqual(ckpt.get_checkpoint("comp-B", "ledgers"), "200")
+
 
 if __name__ == "__main__":
     unittest.main()

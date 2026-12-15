@@ -387,7 +387,7 @@ export function buildExportSheets(
           'Customer Name': cust?.name || '',
           Phone: cust?.phone || '',
           'Invoice Number': i.invoice_number,
-          'Due Date': reliable ? formatDate(i.due_date) : 'Missing',
+          'Due Date': reliable ? formatDate(i.due_date) : i.due_date_status === 'unknown' ? 'Unverified' : 'Missing',
           'Days Past Due': reliable ? Math.max(0, getOverdueDays(i.due_date)) : 0,
           Current: bucket === 'current' ? rem : 0,
           '1-30 Days': bucket === '1-30' ? rem : 0,

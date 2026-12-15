@@ -93,7 +93,7 @@ export interface Invoice {
   invoice_number: string;
   invoice_date: string;
   due_date: string | null;
-  due_date_status?: 'actual' | 'estimated' | 'missing';
+  due_date_status?: 'actual' | 'estimated' | 'missing' | 'unknown';
   due_date_source?: string;
   description: string | null;
   subtotal: number;

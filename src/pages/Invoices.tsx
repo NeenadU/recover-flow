@@ -988,8 +988,19 @@ export const InvoicesPage: React.FC = () => {
                               )}
                             </div>
                           ) : (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800">
-                              Missing Due Date
+                            <span
+                              title={
+                                inv.due_date_status === 'unknown'
+                                  ? 'Historical Tally due date provenance could not be verified'
+                                  : 'No bill due date available from Tally'
+                              }
+                              className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800"
+                            >
+                              {inv.due_date_status === 'unknown'
+                                ? inv.due_date
+                                  ? `Unverified (${formatDate(inv.due_date)})`
+                                  : 'Unverified Date'
+                                : 'Missing Due Date'}
                             </span>
                           )}
                           {remaining > 0 && reliableDue && days > 0 && (

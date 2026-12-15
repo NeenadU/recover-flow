@@ -2,10 +2,13 @@ import { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
 import { authenticateAgent, corsHeaders, jsonResponse } from '../_shared/agentAuth.ts';
 import {
   deriveInvoiceStatusFromDueDate,
+  DueDateStatus,
   InvoiceBalanceSnapshot,
   mergeProtectedFields,
   planReceiptAllocationResolution,
+  reconcileInvoiceDueDate,
   reconcileOpeningBalanceDecision,
+  shouldSuppressResolvedConflict,
 } from './syncLogic.ts';
 
 interface LedgerPayload {
@@ -33,6 +36,7 @@ interface SalesVoucherPayload {
   due_date?: string | null;
   due_date_status?: 'actual' | 'estimated' | 'missing';
   due_date_source?: string;
+  explicit_due_date_removed?: boolean;
   subtotal?: number;
   discount?: number;
   tax_amount?: number;
@@ -155,7 +159,7 @@ async function upsertFieldConflict(
     previous_value: string | null;
     incoming_value: string | null;
   }
-) {
+): Promise<boolean> {
   const { data: existing } = await supabaseAdmin
     .from('sync_field_conflicts')
     .select('id')
@@ -177,7 +181,23 @@ async function upsertFieldConflict(
         detected_at: new Date().toISOString(),
       })
       .eq('id', existing.id);
-    return;
+    return true;
+  }
+
+  const { data: latestResolved } = await supabaseAdmin
+    .from('sync_field_conflicts')
+    .select('status, previous_value, incoming_value')
+    .eq('business_id', params.business_id)
+    .eq('entity_type', params.entity_type)
+    .eq('internal_record_id', params.internal_record_id)
+    .eq('field_name', params.field_name)
+    .in('status', ['kept_manual', 'dismissed'])
+    .order('resolved_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (shouldSuppressResolvedConflict(latestResolved, params.previous_value, params.incoming_value)) {
+    return false;
   }
 
   await supabaseAdmin.from('sync_field_conflicts').insert({
@@ -194,6 +214,7 @@ async function upsertFieldConflict(
     source: 'tally',
     status: 'pending',
   });
+  return true;
 }
 
 async function resolveCustomerId(
@@ -401,8 +422,9 @@ Deno.serve(async (req: Request) => {
                       .eq('business_id', businessId);
                   }
 
+                  let hasPendingConflict = false;
                   for (const conf of merged.conflicts) {
-                    await upsertFieldConflict(supabaseAdmin, {
+                    const active = await upsertFieldConflict(supabaseAdmin, {
                       business_id: businessId,
                       connection_id: connectionId,
                       sync_log_id: syncLogId,
@@ -414,9 +436,10 @@ Deno.serve(async (req: Request) => {
                       previous_value: conf.previous_value,
                       incoming_value: conf.incoming_value,
                     });
+                    if (active) hasPendingConflict = true;
                   }
 
-                  if (merged.conflicts.length > 0) {
+                  if (hasPendingConflict) {
                     await upsertOpenIssue(supabaseAdmin, {
                       business_id: businessId,
                       connection_id: connectionId,
@@ -426,7 +449,7 @@ Deno.serve(async (req: Request) => {
                       internal_record_id: targetCustomerId,
                       external_id: rec.external_id,
                       external_reference: rec.name,
-                      description: `Customer "${rec.name}" has ${merged.conflicts.length} protected field conflict(s) (${merged.conflicts.map((c) => c.field_name).join(', ')}). Review in Settings → Integrations.`,
+                      description: `Customer "${rec.name}" has protected field conflict(s) (${merged.conflicts.map((c) => c.field_name).join(', ')}). Review in Settings → Integrations.`,
                     });
                   }
 
@@ -491,8 +514,9 @@ Deno.serve(async (req: Request) => {
                     .eq('id', targetCustomerId)
                     .eq('business_id', businessId);
                 }
+                let hasPendingConflict = false;
                 for (const conf of merged.conflicts) {
-                  await upsertFieldConflict(supabaseAdmin, {
+                  const active = await upsertFieldConflict(supabaseAdmin, {
                     business_id: businessId,
                     connection_id: connectionId,
                     sync_log_id: syncLogId,
@@ -503,6 +527,20 @@ Deno.serve(async (req: Request) => {
                     field_name: conf.field_name,
                     previous_value: conf.previous_value,
                     incoming_value: conf.incoming_value,
+                  });
+                  if (active) hasPendingConflict = true;
+                }
+                if (hasPendingConflict) {
+                  await upsertOpenIssue(supabaseAdmin, {
+                    business_id: businessId,
+                    connection_id: connectionId,
+                    sync_log_id: syncLogId,
+                    issue_type: 'edited_conflict',
+                    entity_type: 'customer',
+                    internal_record_id: targetCustomerId,
+                    external_id: rec.external_id,
+                    external_reference: rec.name,
+                    description: `Customer "${rec.name}" has protected field conflict(s) (${merged.conflicts.map((c) => c.field_name).join(', ')}). Review in Settings → Integrations.`,
                   });
                 }
                 await supabaseAdmin.from('source_mappings').insert({
@@ -575,76 +613,142 @@ Deno.serve(async (req: Request) => {
               }
             }
 
-            // Opening Balance Synchronization (for BOTH new and existing customers)
+            // Opening Balance Synchronization using stable source identity (business + connection + company + external ledger)
             if (typeof rec.opening_balance === 'number') {
               const opDate = rec.opening_date || defaultFyStart;
               const opAmt = Math.round(Math.abs(rec.opening_balance) * 100) / 100;
               const opDir = rec.opening_direction || 'debit';
 
-              const { data: existingOp } = await supabaseAdmin
-                .from('customer_opening_balances')
-                .select('*')
+              const { data: opMap } = await supabaseAdmin
+                .from('source_mappings')
+                .select('id, internal_record_id, source_hash')
                 .eq('business_id', businessId)
-                .eq('customer_id', targetCustomerId)
-                .eq('effective_date', opDate)
+                .eq('connection_id', connectionId)
+                .eq('external_company_id', companyId)
+                .eq('entity_type', 'opening_balance')
+                .eq('external_id', rec.external_id)
                 .maybeSingle();
+
+              let existingOp: Record<string, unknown> | null = null;
+              if (opMap?.internal_record_id) {
+                const { data } = await supabaseAdmin
+                  .from('customer_opening_balances')
+                  .select('*')
+                  .eq('id', opMap.internal_record_id)
+                  .eq('business_id', businessId)
+                  .maybeSingle();
+                existingOp = data as Record<string, unknown> | null;
+              } else {
+                // Associate legacy unmapped opening balance safely (legacy Tally row or manual date match)
+                const { data: legacyOp } = await supabaseAdmin
+                  .from('customer_opening_balances')
+                  .select('*')
+                  .eq('business_id', businessId)
+                  .eq('customer_id', targetCustomerId)
+                  .is('connection_id', null)
+                  .or(`external_id.eq.${rec.external_id},effective_date.eq.${opDate}`)
+                  .limit(1)
+                  .maybeSingle();
+                if (legacyOp) {
+                  existingOp = legacyOp as Record<string, unknown>;
+                  await supabaseAdmin.from('source_mappings').insert({
+                    business_id: businessId,
+                    connection_id: connectionId,
+                    entity_type: 'opening_balance',
+                    external_company_id: companyId,
+                    external_id: rec.external_id,
+                    external_reference: rec.name,
+                    internal_record_id: legacyOp.id,
+                    source_hash: rec.source_hash,
+                  });
+                }
+              }
 
               const decision = reconcileOpeningBalanceDecision(
                 existingOp
                   ? {
-                      id: existingOp.id,
+                      id: String(existingOp.id),
                       amount: Number(existingOp.amount),
-                      direction: existingOp.direction,
-                      source: existingOp.source,
+                      direction: existingOp.direction as 'debit' | 'credit',
+                      effective_date: String(existingOp.effective_date || ''),
+                      source: String(existingOp.source || 'manual'),
                       manually_edited_after_sync: !!existingOp.manually_edited_after_sync,
                     }
                   : null,
                 opAmt,
-                opDir
+                opDir,
+                opDate
               );
 
               if (decision === 'insert') {
-                await supabaseAdmin.from('customer_opening_balances').insert({
+                const { data: newOp, error: opErr } = await supabaseAdmin
+                  .from('customer_opening_balances')
+                  .insert({
+                    business_id: businessId,
+                    customer_id: targetCustomerId,
+                    connection_id: connectionId,
+                    external_company_id: companyId,
+                    effective_date: opDate,
+                    direction: opDir,
+                    amount: opAmt,
+                    description: 'TallyPrime Opening Balance',
+                    source: 'tally',
+                    external_id: rec.external_id,
+                    source_hash: rec.source_hash,
+                  })
+                  .select('id')
+                  .single();
+                if (opErr || !newOp) throw opErr || new Error('Insert opening balance failed');
+
+                await supabaseAdmin.from('source_mappings').insert({
                   business_id: businessId,
-                  customer_id: targetCustomerId,
-                  effective_date: opDate,
-                  direction: opDir,
-                  amount: opAmt,
-                  description: 'TallyPrime Opening Balance',
-                  source: 'tally',
+                  connection_id: connectionId,
+                  entity_type: 'opening_balance',
+                  external_company_id: companyId,
                   external_id: rec.external_id,
+                  external_reference: rec.name,
+                  internal_record_id: newOp.id,
                   source_hash: rec.source_hash,
                 });
               } else if (decision === 'conflict' && existingOp) {
-                await upsertFieldConflict(supabaseAdmin, {
+                const prevStr = `${existingOp.amount} ${existingOp.direction} | ${existingOp.effective_date}`;
+                const incStr = `${opAmt} ${opDir} | ${opDate}`;
+                const hasPendingOpConflict = await upsertFieldConflict(supabaseAdmin, {
                   business_id: businessId,
                   connection_id: connectionId,
                   sync_log_id: syncLogId,
                   entity_type: 'opening_balance',
-                  internal_record_id: existingOp.id,
+                  internal_record_id: String(existingOp.id),
                   external_id: rec.external_id,
                   external_reference: rec.name,
                   field_name: 'opening_balance',
-                  previous_value: `${existingOp.amount} ${existingOp.direction}`,
-                  incoming_value: `${opAmt} ${opDir}`,
+                  previous_value: prevStr,
+                  incoming_value: incStr,
                 });
-                await upsertOpenIssue(supabaseAdmin, {
-                  business_id: businessId,
-                  connection_id: connectionId,
-                  sync_log_id: syncLogId,
-                  issue_type: 'edited_conflict',
-                  entity_type: 'opening_balance',
-                  internal_record_id: existingOp.id,
-                  external_id: rec.external_id,
-                  external_reference: rec.name,
-                  description: `Opening balance for "${rec.name}" was edited manually (${existingOp.amount} ${existingOp.direction}) and changed in Tally (${opAmt} ${opDir}).`,
-                  expected_value: opAmt,
-                  actual_value: Number(existingOp.amount),
-                });
+                if (hasPendingOpConflict) {
+                  await upsertOpenIssue(supabaseAdmin, {
+                    business_id: businessId,
+                    connection_id: connectionId,
+                    sync_log_id: syncLogId,
+                    issue_type: 'edited_conflict',
+                    entity_type: 'opening_balance',
+                    internal_record_id: String(existingOp.id),
+                    external_id: rec.external_id,
+                    external_reference: rec.name,
+                    description: `Opening balance for "${rec.name}" was edited manually (${prevStr}) and changed in Tally (${incStr}).`,
+                    expected_value: opAmt,
+                    actual_value: Number(existingOp.amount),
+                  });
+                }
               } else if (decision === 'update' && existingOp) {
                 await supabaseAdmin
                   .from('customer_opening_balances')
                   .update({
+                    customer_id: targetCustomerId,
+                    connection_id: connectionId,
+                    external_company_id: companyId,
+                    external_id: rec.external_id,
+                    effective_date: opDate,
                     previous_amount: existingOp.amount,
                     previous_direction: existingOp.direction,
                     amount: opAmt,
@@ -652,8 +756,15 @@ Deno.serve(async (req: Request) => {
                     source_hash: rec.source_hash,
                     updated_at: new Date().toISOString(),
                   })
-                  .eq('id', existingOp.id)
+                  .eq('id', String(existingOp.id))
                   .eq('business_id', businessId);
+
+                if (opMap?.id) {
+                  await supabaseAdmin
+                    .from('source_mappings')
+                    .update({ source_hash: rec.source_hash, last_synced_at: new Date().toISOString() })
+                    .eq('id', opMap.id);
+                }
               }
             }
 
@@ -845,7 +956,6 @@ Deno.serve(async (req: Request) => {
                 invoice_number: rec.invoice_number,
                 customer_id: customerId,
                 invoice_date: rec.invoice_date,
-                due_date: dueDate,
                 subtotal: rec.subtotal ?? rec.total_amount,
                 discount: rec.discount ?? 0,
                 tax_amount: rec.tax_amount ?? 0,
@@ -856,12 +966,40 @@ Deno.serve(async (req: Request) => {
               const merged = mergeProtectedFields(
                 existingInv as Record<string, unknown>,
                 incomingInvFields,
-                ['invoice_number', 'customer_id', 'invoice_date', 'due_date', 'subtotal', 'discount', 'tax_amount', 'total_amount', 'description'],
+                ['invoice_number', 'customer_id', 'invoice_date', 'subtotal', 'discount', 'tax_amount', 'total_amount', 'description'],
                 String(existingInv.source || 'tally')
               );
 
-              for (const conf of merged.conflicts) {
-                await upsertFieldConflict(supabaseAdmin, {
+              const manualListInv = Array.isArray(existingInv.manually_edited_fields)
+                ? (existingInv.manually_edited_fields as string[])
+                : [];
+              const existingDueSourceMap =
+                existingInv.field_sources && typeof existingInv.field_sources === 'object'
+                  ? (existingInv.field_sources as Record<string, string>)
+                  : {};
+              const isDueDateProtected =
+                manualListInv.includes('due_date') ||
+                existingDueSourceMap.due_date === 'manual' ||
+                (String(existingInv.source || 'tally') !== 'tally' && Boolean(existingInv.due_date));
+
+              const dueDatePlan = reconcileInvoiceDueDate({
+                existingDueDate: (existingInv.due_date as string | null) ?? null,
+                existingStatus: ((existingInv.due_date_status as DueDateStatus) || 'unknown'),
+                existingSource: String(existingInv.due_date_source || 'unknown'),
+                isManuallyProtected: isDueDateProtected,
+                incomingDueDate: dueDate,
+                incomingStatus: dueDateStatus as 'actual' | 'estimated' | 'missing',
+                incomingSource: dueDateSource,
+                explicitRemoval: Boolean(rec.explicit_due_date_removed),
+              });
+
+              const allConflicts = dueDatePlan.conflict
+                ? [...merged.conflicts, dueDatePlan.conflict]
+                : merged.conflicts;
+
+              let hasPendingInvConflict = false;
+              for (const conf of allConflicts) {
+                const active = await upsertFieldConflict(supabaseAdmin, {
                   business_id: businessId,
                   connection_id: connectionId,
                   sync_log_id: syncLogId,
@@ -873,9 +1011,10 @@ Deno.serve(async (req: Request) => {
                   previous_value: conf.previous_value,
                   incoming_value: conf.incoming_value,
                 });
+                if (active) hasPendingInvConflict = true;
               }
 
-              if (merged.conflicts.length > 0) {
+              if (hasPendingInvConflict) {
                 await upsertOpenIssue(supabaseAdmin, {
                   business_id: businessId,
                   connection_id: connectionId,
@@ -885,22 +1024,31 @@ Deno.serve(async (req: Request) => {
                   internal_record_id: existingInv.id,
                   external_id: rec.external_id,
                   external_reference: rec.invoice_number,
-                  description: `Invoice ${rec.invoice_number} has protected manual edits (${merged.conflicts.map((c) => c.field_name).join(', ')}) conflicting with TallyPrime.`,
+                  description: `Invoice ${rec.invoice_number} has protected manual edits (${allConflicts.map((c) => c.field_name).join(', ')}) conflicting with TallyPrime.`,
                   expected_value: rec.total_amount,
                   actual_value: Number(existingInv.total_amount),
                 });
               }
 
+              const nextFieldSources = { ...merged.nextFieldSources };
+              if (!isDueDateProtected) {
+                nextFieldSources.due_date =
+                  dueDatePlan.dueDate && (dueDatePlan.dueDateStatus === 'actual' || dueDatePlan.dueDateStatus === 'estimated')
+                    ? 'tally'
+                    : dueDatePlan.dueDateStatus;
+              }
+
               const updatePayload: Record<string, unknown> = {
                 ...merged.updates,
-                field_sources: merged.nextFieldSources,
+                field_sources: nextFieldSources,
                 source_hash: rec.source_hash,
                 updated_at: new Date().toISOString(),
               };
 
-              if ('due_date' in merged.updates) {
-                updatePayload.due_date_status = dueDateStatus;
-                updatePayload.due_date_source = dueDateSource;
+              if (dueDatePlan.changed) {
+                updatePayload.due_date = dueDatePlan.dueDate;
+                updatePayload.due_date_status = dueDatePlan.dueDateStatus;
+                updatePayload.due_date_source = dueDatePlan.dueDateSource;
               }
 
               const nextTotal =
@@ -925,20 +1073,11 @@ Deno.serve(async (req: Request) => {
                 });
                 delete updatePayload.total_amount;
               } else {
-                const effectiveDueAfter =
-                  'due_date' in merged.updates
-                    ? (merged.updates.due_date as string | null)
-                    : (existingInv.due_date as string | null);
-                const effectiveDueStatusAfter =
-                  'due_date' in merged.updates
-                    ? dueDateStatus
-                    : ((existingInv.due_date_status as 'actual' | 'estimated' | 'missing') || 'actual');
-
                 updatePayload.status = deriveInvoiceStatusFromDueDate({
                   totalAmount: nextTotal,
                   paidAmount: existingPaid,
-                  dueDate: effectiveDueAfter,
-                  dueDateStatus: effectiveDueStatusAfter,
+                  dueDate: dueDatePlan.dueDate,
+                  dueDateStatus: dueDatePlan.dueDateStatus,
                   isCancelled: existingInv.status === 'cancelled',
                 });
               }
@@ -965,9 +1104,7 @@ Deno.serve(async (req: Request) => {
                 .eq('id', existingInv.id)
                 .eq('business_id', businessId);
 
-              if (dueDate) {
-                await resolveOpenIssue(supabaseAdmin, businessId, 'missing_bill_details', 'invoice', rec.external_id);
-              } else if (!existingInv.due_date) {
+              if (dueDatePlan.reconciliationNote) {
                 await upsertOpenIssue(supabaseAdmin, {
                   business_id: businessId,
                   connection_id: connectionId,
@@ -977,8 +1114,13 @@ Deno.serve(async (req: Request) => {
                   internal_record_id: existingInv.id,
                   external_id: rec.external_id,
                   external_reference: rec.invoice_number,
-                  description: `Voucher ${rec.invoice_number} has no bill due date in Tally; kept unknown (not marked overdue).`,
+                  description: `${rec.invoice_number}: ${dueDatePlan.reconciliationNote}`,
                 });
+              } else if (
+                dueDatePlan.dueDate &&
+                (dueDatePlan.dueDateStatus === 'actual' || dueDatePlan.dueDateStatus === 'estimated')
+              ) {
+                await resolveOpenIssue(supabaseAdmin, businessId, 'missing_bill_details', 'invoice', rec.external_id);
               }
 
               await supabaseAdmin

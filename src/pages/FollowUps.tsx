@@ -176,7 +176,9 @@ export const FollowUpsPage: React.FC = () => {
                   )}
                   <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${badgeColor}`}>
                     {!hasReliableDueDate(inv)
-                      ? 'Missing Due Date'
+                      ? inv.due_date_status === 'unknown'
+                        ? 'Unverified Due Date'
+                        : 'Missing Due Date'
                       : days > 0
                         ? `${days} Days Overdue`
                         : days === 0
@@ -202,7 +204,14 @@ export const FollowUpsPage: React.FC = () => {
                     {inv.customer?.phone || 'No phone'}
                   </span>
                   <span>•</span>
-                  <span>Due Date: {hasReliableDueDate(inv) ? formatDate(inv.due_date) : 'Missing (Needs Review)'}</span>
+                  <span>
+                    Due Date:{' '}
+                    {hasReliableDueDate(inv)
+                      ? formatDate(inv.due_date)
+                      : inv.due_date_status === 'unknown' && inv.due_date
+                        ? `Unverified (${formatDate(inv.due_date)})`
+                        : 'Missing (Needs Review)'}
+                  </span>
                 </div>
 
                 {lastFollowUp && (

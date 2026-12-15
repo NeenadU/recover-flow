@@ -291,12 +291,12 @@ export const ReportsPage: React.FC = () => {
                       .map((i) => {
                         const reliable = hasReliableDueDate(i);
                         const days = reliable ? getOverdueDays(i.due_date) : 0;
-                        const bracket = !reliable ? 'Missing Due Date' : days <= 0 ? 'Not Due' : days <= 30 ? '1-30 Days' : days <= 60 ? '31-60 Days' : days <= 90 ? '61-90 Days' : '90+ Days';
+                        const bracket = !reliable ? (i.due_date_status === 'unknown' ? 'Unverified Due Date' : 'Missing Due Date') : days <= 0 ? 'Not Due' : days <= 30 ? '1-30 Days' : days <= 60 ? '31-60 Days' : days <= 90 ? '61-90 Days' : '90+ Days';
                         return [
                           i.invoice_number,
                           i.customer?.name || '',
                           i.invoice_date,
-                          reliable ? i.due_date : 'Missing',
+                          reliable ? i.due_date : i.due_date_status === 'unknown' ? 'Unverified' : 'Missing',
                           i.total_amount,
                           i.paid_amount,
                           Number(i.total_amount) - Number(i.paid_amount),
@@ -343,7 +343,7 @@ export const ReportsPage: React.FC = () => {
                             <td className="py-2.5 px-4 text-slate-600">
                               {reliable ? formatDate(inv.due_date) : (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800">
-                                  Missing
+                                  {inv.due_date_status === 'unknown' ? 'Unverified' : 'Missing'}
                                 </span>
                               )}
                             </td>
