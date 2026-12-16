@@ -1,539 +1,553 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import React, { useState } from 'react';
+import Papa from 'papaparse';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
-import {
-  Customer,
-  CustomerOpeningBalance,
-  ImportBatch,
-  Invoice,
-  Payment,
-} from '@/types/database';
-import { formatDateTime } from '@/lib/formatters';
-import { GuidedImportWizard } from '@/components/import/GuidedImportWizard';
-import {
-  buildExportSheets,
-  ExportCategory,
-  ExportFormat,
-  exportSheetsToFile,
-} from '@/lib/spreadsheet/exporter';
-import { downloadImportTemplate } from '@/lib/spreadsheet/templates';
-import { SupportedImportType } from '@/lib/spreadsheet/mappers';
-import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogDescription,
-} from '@/components/ui/dialog';
-import { toast } from 'sonner';
-import {
-  FileSpreadsheet,
-  Upload,
-  Download,
-  History,
-  FileDown,
-  Users,
+import { formatCurrency, formatDate } from '@/lib/formatters';
+import { 
+  FileSpreadsheet, 
+  Upload, 
+  Download, 
+  CheckCircle, 
+  AlertTriangle, 
+  FileDown, 
+  RefreshCw, 
+  Users, 
   Receipt,
-  CreditCard,
-  BookOpen,
-  AlertTriangle,
-  Clock,
-  TrendingUp,
-  Scale,
-  RefreshCw,
-  Eye,
+  FileText
 } from 'lucide-react';
-
-const EXPORT_CARDS: Array<{
-  category: ExportCategory;
-  title: string;
-  description: string;
-  icon: React.FC<{ className?: string }>;
-  accentClass: string;
-}> = [
-  {
-    category: 'customers',
-    title: 'Customers Directory',
-    description: 'Customer master profiles, GSTINs, phones, credit limits, and live outstanding balances.',
-    icon: Users,
-    accentClass: 'bg-blue-50 text-blue-600',
-  },
-  {
-    category: 'invoices',
-    title: 'Sales Invoices Register',
-    description: 'All invoices with dates, due dates, subtotal, GST, paid amount, and balance due.',
-    icon: Receipt,
-    accentClass: 'bg-emerald-50 text-emerald-600',
-  },
-  {
-    category: 'payments',
-    title: 'Payments & Receipts Ledger',
-    description: 'Cashbook of settlements, UPI/NEFT UTR references, unallocated balances, and modes.',
-    icon: CreditCard,
-    accentClass: 'bg-purple-50 text-purple-600',
-  },
-  {
-    category: 'customer_ledgers',
-    title: 'Customer Running Ledgers',
-    description: 'Multi-sheet Excel workbook with Ledger Summary and chronological Debit/Credit entries.',
-    icon: BookOpen,
-    accentClass: 'bg-indigo-50 text-indigo-600',
-  },
-  {
-    category: 'outstanding_balances',
-    title: 'Outstanding Balances',
-    description: 'Customer-wise pending invoice balances plus any unreconciled closing balances.',
-    icon: Scale,
-    accentClass: 'bg-amber-50 text-amber-600',
-  },
-  {
-    category: 'overdue_invoices',
-    title: 'Overdue Invoices Report',
-    description: 'Past-due bills with exact overdue days and aging bucket classifications.',
-    icon: AlertTriangle,
-    accentClass: 'bg-rose-50 text-rose-600',
-  },
-  {
-    category: 'receivables_aging',
-    title: 'Receivables Aging Matrix',
-    description: 'Bucketized Current, 1-30, 31-60, 61-90, and 90+ days overdue breakdown.',
-    icon: Clock,
-    accentClass: 'bg-orange-50 text-orange-600',
-  },
-  {
-    category: 'collection_reports',
-    title: 'Monthly Collection Report',
-    description: 'Month-by-month collections split across UPI, Bank Transfer, Cash, and Cheque.',
-    icon: TrendingUp,
-    accentClass: 'bg-teal-50 text-teal-600',
-  },
-];
-
-const TEMPLATE_CARDS: Array<{
-  type: SupportedImportType;
-  title: string;
-  description: string;
-}> = [
-  {
-    type: 'customers',
-    title: 'Customers Master Template',
-    description: 'Columns for Name, Company, Phone, Email, Address, GSTIN, Credit Limit, and Payment Terms.',
-  },
-  {
-    type: 'invoices',
-    title: 'Sales Invoices Template',
-    description: 'Columns for Invoice #, Customer Match (Phone/GSTIN/Name), Dates, Subtotal, Tax, and Total.',
-  },
-  {
-    type: 'payments',
-    title: 'Payments / Receipts Template',
-    description: 'Supports bill-allocated payments (with Invoice #) and unallocated on-account receipts.',
-  },
-  {
-    type: 'opening_balances',
-    title: 'Opening Balances Template',
-    description: 'Import brought-forward Debit or Credit customer balances with effective FY date.',
-  },
-  {
-    type: 'outstanding_balances',
-    title: 'Customer Outstanding Template',
-    description: 'Import customer-level closing balances marked clearly as unreconciled.',
-  },
-];
+import { Button } from '@/components/ui/button';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Badge } from '@/components/ui/badge';
+import { toast } from 'sonner';
+import { format } from 'date-fns';
 
 export const CsvImportExport: React.FC = () => {
   const { currentBusiness } = useAuth();
-  const [searchParams, setSearchParams] = useSearchParams();
 
-  const initialTab = searchParams.get('tab') || 'import';
-  const initialSource = (searchParams.get('source') === 'tally_file' ? 'tally_file' : 'excel') as
-    | 'excel'
-    | 'tally_file';
-  const initialType = (searchParams.get('type') as SupportedImportType) || 'customers';
+  // Import State
+  const [importType, setImportType] = useState<'customers' | 'invoices'>('customers');
+  const [csvData, setCsvData] = useState<any[]>([]);
+  const [csvColumns, setCsvColumns] = useState<string[]>([]);
+  const [parsedRows, setParsedRows] = useState<any[]>([]);
+  const [validationErrors, setValidationErrors] = useState<string[]>([]);
+  const [importing, setImporting] = useState(false);
+  const [fileName, setFileName] = useState('');
 
-  const [activeTab, setActiveTab] = useState<string>(initialTab);
-  const [exportingCategory, setExportingCategory] = useState<string | null>(null);
-  const [batches, setBatches] = useState<ImportBatch[]>([]);
-  const [loadingBatches, setLoadingBatches] = useState(false);
-  const [selectedBatch, setSelectedBatch] = useState<ImportBatch | null>(null);
+  // Handle CSV file select
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setFileName(file.name);
 
-  useEffect(() => {
-    const tabParam = searchParams.get('tab');
-    if (tabParam && ['import', 'export', 'templates', 'history'].includes(tabParam)) {
-      setActiveTab(tabParam);
-    }
-  }, [searchParams]);
+    Papa.parse(file, {
+      header: true,
+      skipEmptyLines: true,
+      complete: (results) => {
+        if (results.errors.length > 0) {
+          toast.error(`CSV parsing error: ${results.errors[0].message}`);
+          return;
+        }
 
-  const fetchImportHistory = useCallback(async () => {
-    if (!currentBusiness) return;
-    setLoadingBatches(true);
-    try {
-      const { data, error } = await supabase
-        .from('import_batches')
-        .select('*')
-        .eq('business_id', currentBusiness.id)
-        .order('created_at', { ascending: false })
-        .limit(50);
+        const data = results.data as any[];
+        setCsvData(data);
+        setCsvColumns(results.meta.fields || []);
+        validateRows(data, importType);
+      },
+    });
+  };
 
-      if (!error && data) {
-        setBatches(data as ImportBatch[]);
+  const validateRows = (rows: any[], type: 'customers' | 'invoices') => {
+    const errors: string[] = [];
+    const valid: any[] = [];
+
+    rows.forEach((row, index) => {
+      const rowNum = index + 2; // header is row 1
+      if (type === 'customers') {
+        const name = row['Name'] || row['Customer Name'] || row['customer_name'] || row['name'];
+        const phone = row['Phone'] || row['Mobile'] || row['phone'];
+
+        if (!name) {
+          errors.push(`Row ${rowNum}: Customer Name is missing.`);
+        }
+        if (!phone) {
+          errors.push(`Row ${rowNum}: Phone number is missing.`);
+        }
+
+        if (name && phone) {
+          valid.push({
+            name: String(name).trim(),
+            company_name: row['Company'] || row['Company Name'] || null,
+            phone: String(phone).replace(/\D/g, '').trim(),
+            email: row['Email'] || null,
+            billing_address: row['Address'] || row['Billing Address'] || null,
+            gstin: row['GSTIN'] ? String(row['GSTIN']).trim().toUpperCase() : null,
+            credit_limit: parseFloat(row['Credit Limit'] || '0') || 0,
+            payment_terms_days: parseInt(row['Payment Terms'] || '30', 10) || 30,
+          });
+        }
+      } else {
+        // Invoices
+        const invNum = row['Invoice Number'] || row['Invoice No'] || row['invoice_number'];
+        const custPhone = row['Customer Phone'] || row['Phone'] || row['phone'];
+        const amount = parseFloat(row['Total Amount'] || row['Amount'] || '0');
+        const dueDate = row['Due Date'] || row['due_date'];
+
+        if (!invNum) errors.push(`Row ${rowNum}: Invoice Number missing.`);
+        if (!custPhone) errors.push(`Row ${rowNum}: Customer Phone missing for invoice match.`);
+        if (!amount || amount <= 0) errors.push(`Row ${rowNum}: Valid invoice amount missing.`);
+        if (!dueDate) errors.push(`Row ${rowNum}: Due date missing (format YYYY-MM-DD).`);
+
+        if (invNum && custPhone && amount > 0 && dueDate) {
+          valid.push({
+            invoice_number: String(invNum).trim(),
+            customer_phone: String(custPhone).replace(/\D/g, '').trim(),
+            amount,
+            due_date: String(dueDate).trim(),
+            invoice_date: row['Invoice Date'] || format(new Date(), 'yyyy-MM-dd'),
+            description: row['Description'] || 'Imported invoice balance',
+          });
+        }
       }
-    } catch (err) {
-      console.error('Failed to load import history:', err);
-    } finally {
-      setLoadingBatches(false);
-    }
-  }, [currentBusiness]);
+    });
 
-  useEffect(() => {
-    fetchImportHistory();
-  }, [fetchImportHistory]);
+    setParsedRows(valid);
+    setValidationErrors(errors);
+  };
 
-  const handleExport = async (category: ExportCategory, fmt: ExportFormat) => {
+  const handleExecuteImport = async () => {
     if (!currentBusiness) return;
-    setExportingCategory(`${category}-${fmt}`);
+    if (parsedRows.length === 0) {
+      toast.error('No valid records to import');
+      return;
+    }
+
+    setImporting(true);
     try {
-      const [custRes, invRes, payRes, opRes] = await Promise.all([
-        supabase.from('customers').select('*').eq('business_id', currentBusiness.id).order('name'),
-        supabase
-          .from('invoices')
-          .select('*, customer:customers(*)')
-          .eq('business_id', currentBusiness.id)
-          .order('invoice_date', { ascending: false }),
-        supabase
-          .from('payments')
-          .select('*, customer:customers(*), invoice:invoices(*)')
-          .eq('business_id', currentBusiness.id)
-          .order('payment_date', { ascending: false }),
-        supabase.from('customer_opening_balances').select('*').eq('business_id', currentBusiness.id),
-      ]);
+      if (importType === 'customers') {
+        const payload = parsedRows.map((r) => ({
+          business_id: currentBusiness.id,
+          name: r.name,
+          company_name: r.company_name,
+          phone: r.phone,
+          email: r.email,
+          billing_address: r.billing_address,
+          gstin: r.gstin,
+          credit_limit: r.credit_limit,
+          payment_terms_days: r.payment_terms_days,
+        }));
 
-      const sheets = buildExportSheets(category, {
-        businessName: currentBusiness.name,
-        customers: (custRes.data || []) as Customer[],
-        invoices: (invRes.data || []) as Invoice[],
-        payments: (payRes.data || []) as Payment[],
-        openingBalances: (opRes.error ? [] : opRes.data || []) as CustomerOpeningBalance[],
-      });
+        const { error } = await supabase.from('customers').insert(payload);
+        if (error) throw error;
 
-      exportSheetsToFile(sheets, `recoverflow_${category}`, fmt);
-      toast.success(`Exported ${category.replace('_', ' ')} as .${fmt.toUpperCase()}`);
+        toast.success(`Successfully imported ${parsedRows.length} customers!`);
+      } else {
+        // First fetch existing customers for phone matching
+        const { data: existingCusts } = await supabase
+          .from('customers')
+          .select('id, phone')
+          .eq('business_id', currentBusiness.id);
+
+        const phoneMap = new Map<string, string>();
+        existingCusts?.forEach((c) => phoneMap.set(c.phone, c.id));
+
+        const invoicesToInsert: any[] = [];
+        let skippedCount = 0;
+
+        for (const row of parsedRows) {
+          const customerId = phoneMap.get(row.customer_phone);
+          if (!customerId) {
+            skippedCount++;
+            continue;
+          }
+
+          invoicesToInsert.push({
+            business_id: currentBusiness.id,
+            customer_id: customerId,
+            invoice_number: row.invoice_number,
+            invoice_date: row.invoice_date,
+            due_date: row.due_date,
+            description: row.description,
+            subtotal: row.amount,
+            total_amount: row.amount,
+            paid_amount: 0,
+            status: row.due_date < format(new Date(), 'yyyy-MM-dd') ? 'overdue' : 'unpaid',
+          });
+        }
+
+        if (invoicesToInsert.length > 0) {
+          const { error } = await supabase.from('invoices').insert(invoicesToInsert);
+          if (error) throw error;
+        }
+
+        toast.success(
+          `Imported ${invoicesToInsert.length} invoices! ${
+            skippedCount > 0 ? `(${skippedCount} skipped: matching customer phone not found)` : ''
+          }`
+        );
+      }
+
+      // Reset
+      setCsvData([]);
+      setParsedRows([]);
+      setValidationErrors([]);
+      setFileName('');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Export failed';
+      const msg = err instanceof Error ? err.message : 'Import failed';
       toast.error(msg);
     } finally {
-      setExportingCategory(null);
+      setImporting(false);
     }
+  };
+
+  // Download Sample CSV Templates
+  const handleDownloadSample = (type: 'customers' | 'invoices') => {
+    let headers: string[] = [];
+    let rows: string[][] = [];
+
+    if (type === 'customers') {
+      headers = ['Name', 'Company', 'Phone', 'Email', 'Address', 'GSTIN', 'Credit Limit', 'Payment Terms'];
+      rows = [
+        ['Rajesh Sharma', 'Sharma Electricals', '9820123456', 'rajesh@sharma.in', 'APMC Market, Mumbai', '27AABCS1429B1Z8', '200000', '30'],
+        ['Anita Patel', 'Patel Polymers', '9879123456', 'anita@patelpoly.in', 'GIDC Vatva, Ahmedabad', '24AAACP4920E1ZP', '150000', '45'],
+      ];
+    } else {
+      headers = ['Invoice Number', 'Customer Phone', 'Invoice Date', 'Due Date', 'Total Amount', 'Description'];
+      rows = [
+        ['INV-1008', '9820123456', '2025-01-15', '2025-02-15', '45000', 'Batch supply of copper wire rolls'],
+        ['INV-1009', '9879123456', '2025-02-01', '2025-02-28', '82000', 'Packaging materials shipment'],
+      ];
+    }
+
+    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement('a');
+    link.setAttribute('href', encodedUri);
+    link.setAttribute('download', `recoverflow_sample_${type}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  // Exports
+  const handleExportData = async (exportCategory: 'customers' | 'invoices' | 'payments' | 'receivables') => {
+    if (!currentBusiness) return;
+    toast.info(`Preparing ${exportCategory} export...`);
+
+    try {
+      if (exportCategory === 'customers') {
+        const { data } = await supabase.from('customers').select('*').eq('business_id', currentBusiness.id);
+        const headers = ['Name', 'Company', 'Phone', 'Email', 'Address', 'GSTIN', 'Credit Limit', 'Payment Terms'];
+        const rows = (data || []).map((c) => [
+          `"${c.name}"`,
+          `"${c.company_name || ''}"`,
+          `"${c.phone}"`,
+          `"${c.email || ''}"`,
+          `"${c.billing_address || ''}"`,
+          `"${c.gstin || ''}"`,
+          c.credit_limit,
+          c.payment_terms_days,
+        ]);
+        triggerDownload(headers, rows, 'customers');
+      } else if (exportCategory === 'invoices') {
+        const { data } = await supabase.from('invoices').select('*, customer:customers(*)').eq('business_id', currentBusiness.id);
+        const headers = ['Invoice Number', 'Customer', 'Phone', 'Date', 'Due Date', 'Total', 'Paid', 'Status'];
+        const rows = (data || []).map((i) => [
+          `"${i.invoice_number}"`,
+          `"${i.customer?.name || ''}"`,
+          `"${i.customer?.phone || ''}"`,
+          i.invoice_date,
+          i.due_date,
+          i.total_amount,
+          i.paid_amount,
+          i.status,
+        ]);
+        triggerDownload(headers, rows, 'invoices');
+      } else if (exportCategory === 'payments') {
+        const { data } = await supabase.from('payments').select('*, customer:customers(*), invoice:invoices(*)').eq('business_id', currentBusiness.id);
+        const headers = ['Date', 'Customer', 'Invoice #', 'Amount', 'Method', 'UTR / Ref', 'Notes'];
+        const rows = (data || []).map((p) => [
+          p.payment_date,
+          `"${p.customer?.name || ''}"`,
+          `"${p.invoice?.invoice_number || ''}"`,
+          p.amount,
+          p.payment_method,
+          `"${p.transaction_reference || ''}"`,
+          `"${p.notes || ''}"`,
+        ]);
+        triggerDownload(headers, rows, 'payments');
+      } else {
+        // Receivables Aging
+        const { data } = await supabase.from('invoices').select('*, customer:customers(*)').eq('business_id', currentBusiness.id).neq('status', 'paid');
+        const headers = ['Invoice #', 'Customer', 'Phone', 'Due Date', 'Outstanding Balance', 'Status'];
+        const rows = (data || []).map((i) => [
+          `"${i.invoice_number}"`,
+          `"${i.customer?.name || ''}"`,
+          `"${i.customer?.phone || ''}"`,
+          i.due_date,
+          Number(i.total_amount) - Number(i.paid_amount),
+          i.status,
+        ]);
+        triggerDownload(headers, rows, 'outstanding_receivables');
+      }
+    } catch (err: unknown) {
+      toast.error('Export error');
+    }
+  };
+
+  const triggerDownload = (headers: string[], rows: any[][], name: string) => {
+    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement('a');
+    link.setAttribute('href', encodedUri);
+    link.setAttribute('download', `recoverflow_${name}_${format(new Date(), 'yyyyMMdd')}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    toast.success(`${name} exported to CSV!`);
   };
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            Excel &amp; CSV Import / Export Hub
-          </h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Import multi-sheet Excel workbooks, CSVs, and TallyPrime exports with guided validation, templates, and audit history
-          </p>
-        </div>
+      {/* Top Header */}
+      <div>
+        <h2 className="text-2xl font-bold tracking-tight text-slate-900">
+          Excel / CSV Import & Export
+        </h2>
+        <p className="text-sm text-slate-500 mt-1">
+          Seamlessly migrate your existing spreadsheet ledgers into RecoverFlow.
+        </p>
       </div>
 
-      <Tabs
-        value={activeTab}
-        onValueChange={(v) => {
-          setActiveTab(v);
-          setSearchParams({ tab: v });
-        }}
-        className="w-full"
-      >
-        <TabsList className="bg-slate-100 p-1 rounded-2xl flex flex-wrap h-auto gap-1">
-          <TabsTrigger value="import" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
-            <Upload className="w-3.5 h-3.5" />
-            Import Excel / CSV
+      <Tabs defaultValue="import" className="w-full">
+        <TabsList className="bg-slate-100 p-1 rounded-xl mb-4">
+          <TabsTrigger value="import" className="text-xs sm:text-sm font-medium rounded-lg gap-2">
+            <Upload className="w-4 h-4" />
+            Import from CSV
           </TabsTrigger>
-          <TabsTrigger value="export" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
-            <Download className="w-3.5 h-3.5" />
-            Export Excel / CSV
-          </TabsTrigger>
-          <TabsTrigger value="templates" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
-            <FileDown className="w-3.5 h-3.5" />
-            Download Templates
-          </TabsTrigger>
-          <TabsTrigger value="history" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
-            <History className="w-3.5 h-3.5" />
-            Import History ({batches.length})
+          <TabsTrigger value="export" className="text-xs sm:text-sm font-medium rounded-lg gap-2">
+            <Download className="w-4 h-4" />
+            Export Data Ledgers
           </TabsTrigger>
         </TabsList>
 
-        {/* Tab 1: Guided Import Wizard */}
-        <TabsContent value="import" className="pt-4">
-          <Card className="bg-white border-slate-200 shadow-sm rounded-2xl">
-            <CardHeader className="border-b border-slate-100 pb-3">
-              <CardTitle className="text-base font-bold text-slate-900 flex items-center gap-2">
-                <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
-                Guided Spreadsheet &amp; Tally File Importer
-              </CardTitle>
-              <CardDescription className="text-xs text-slate-500">
-                Upload .xlsx, .xls, or .csv files — supports Indian dates (DD/MM/YYYY), Excel serial dates, and INR amounts
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="pt-5">
-              <GuidedImportWizard
-                defaultImportType={initialType}
-                defaultSource={initialSource}
-                onComplete={fetchImportHistory}
-              />
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        {/* Tab 2: Export Excel & CSV */}
-        <TabsContent value="export" className="pt-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {EXPORT_CARDS.map((card) => {
-              const Icon = card.icon;
-              return (
-                <Card
-                  key={card.category}
-                  className="bg-white border-slate-200/80 shadow-sm rounded-2xl flex flex-col justify-between"
-                >
-                  <CardContent className="p-5 flex flex-col justify-between h-full">
-                    <div>
-                      <div className={`w-10 h-10 rounded-xl flex items-center justify-center mb-3 ${card.accentClass}`}>
-                        <Icon className="w-5 h-5" />
-                      </div>
-                      <h3 className="text-sm font-bold text-slate-900">{card.title}</h3>
-                      <p className="text-xs text-slate-500 mt-1">{card.description}</p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 mt-5 pt-3 border-t border-slate-100">
-                      <Button
-                        size="sm"
-                        disabled={!!exportingCategory}
-                        onClick={() => handleExport(card.category, 'xlsx')}
-                        className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs h-8 gap-1.5"
-                      >
-                        <FileSpreadsheet className="w-3.5 h-3.5" />
-                        {exportingCategory === `${card.category}-xlsx` ? 'Exporting...' : 'Export Excel (.xlsx)'}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={!!exportingCategory}
-                        onClick={() => handleExport(card.category, 'csv')}
-                        className="text-xs h-8 gap-1.5 border-slate-200"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        {exportingCategory === `${card.category}-csv` ? 'Exporting...' : 'Export CSV'}
-                      </Button>
-                    </div>
-                  </CardContent>
-                </Card>
-              );
-            })}
-          </div>
-        </TabsContent>
-
-        {/* Tab 3: Downloadable Templates */}
-        <TabsContent value="templates" className="pt-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {TEMPLATE_CARDS.map((tpl) => (
-              <Card key={tpl.type} className="bg-white border-slate-200/80 shadow-sm rounded-2xl">
-                <CardContent className="p-5 space-y-4">
-                  <div>
-                    <h3 className="text-sm font-bold text-slate-900">{tpl.title}</h3>
-                    <p className="text-xs text-slate-500 mt-1">{tpl.description}</p>
-                    <p className="text-[11px] text-emerald-700 mt-2 font-medium">
-                      Excel templates include a Data worksheet (with samples) and an Instructions worksheet.
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
-                    <Button
-                      size="sm"
-                      onClick={() => downloadImportTemplate(tpl.type, 'xlsx')}
-                      className="bg-blue-600 hover:bg-blue-700 text-white text-xs h-8 gap-1.5"
-                    >
-                      <FileSpreadsheet className="w-3.5 h-3.5" />
-                      Download .xlsx
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => downloadImportTemplate(tpl.type, 'csv')}
-                      className="text-xs h-8 gap-1.5"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Download .csv
-                    </Button>
-                  </div>
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        </TabsContent>
-
-        {/* Tab 4: Import History */}
-        <TabsContent value="history" className="pt-4">
-          <Card className="bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
-            <CardHeader className="border-b border-slate-100 pb-3 flex flex-row items-center justify-between">
+        {/* Tab 1: Import */}
+        <TabsContent value="import" className="space-y-6">
+          <div className="bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm space-y-6">
+            {/* Step 1: Select Type & Download Template */}
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-6 border-b border-slate-100">
               <div>
-                <CardTitle className="text-base font-bold text-slate-900">Import Audit History</CardTitle>
-                <CardDescription className="text-xs text-slate-500">
-                  Track Excel, CSV, and Tally import batches for {currentBusiness?.name}
-                </CardDescription>
+                <h3 className="text-base font-bold text-slate-900">1. Select Record Type to Import</h3>
+                <p className="text-xs text-slate-500 mt-0.5">Choose whether to import Customer accounts or Invoices</p>
               </div>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={fetchImportHistory}
-                disabled={loadingBatches}
-                className="text-xs h-8 gap-1.5"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${loadingBatches ? 'animate-spin' : ''}`} />
-                Refresh
-              </Button>
-            </CardHeader>
-            <CardContent className="p-0">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
-                    <tr>
-                      <th className="py-3 px-4">Timestamp</th>
-                      <th className="py-3 px-4">File / Worksheet</th>
-                      <th className="py-3 px-4">Source</th>
-                      <th className="py-3 px-4">Type</th>
-                      <th className="py-3 px-4 text-right">Total</th>
-                      <th className="py-3 px-4 text-right">Imported</th>
-                      <th className="py-3 px-4 text-right">Failed</th>
-                      <th className="py-3 px-4 text-center">Status</th>
-                      <th className="py-3 px-4 text-right">Details</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {batches.length === 0 ? (
-                      <tr>
-                        <td colSpan={9} className="text-center py-12 text-slate-400">
-                          No import batches recorded yet.
-                        </td>
-                      </tr>
-                    ) : (
-                      batches.map((b) => (
-                        <tr key={b.id} className="hover:bg-slate-50/80">
-                          <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
-                            {formatDateTime(b.created_at)}
-                          </td>
-                          <td className="py-3 px-4">
-                            <div className="font-semibold text-slate-900">{b.file_name}</div>
-                            {b.worksheet_name && (
-                              <div className="text-[10px] text-slate-400">Sheet: {b.worksheet_name}</div>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 uppercase text-[10px] font-semibold text-slate-700">
-                            {b.source.replace('_', ' ')} ({b.file_type})
-                          </td>
-                          <td className="py-3 px-4 capitalize text-slate-700">
-                            {b.import_type.replace('_', ' ')}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono">{b.total_records}</td>
-                          <td className="py-3 px-4 text-right font-mono font-bold text-emerald-600">
-                            {b.successful_records}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono font-bold text-rose-600">
-                            {b.failed_records}
-                          </td>
-                          <td className="py-3 px-4 text-center">
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                                b.status === 'completed'
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : b.status === 'partial'
-                                    ? 'bg-amber-100 text-amber-800'
-                                    : b.status === 'failed'
-                                      ? 'bg-rose-100 text-rose-800'
-                                      : 'bg-slate-100 text-slate-700'
-                              }`}
-                            >
-                              {b.status}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-right">
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => setSelectedBatch(b)}
-                              className="h-7 px-2 text-xs text-blue-600 hover:bg-blue-50 gap-1"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              Inspect
-                            </Button>
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-      </Tabs>
 
-      {/* Batch Detail Modal */}
-      <Dialog open={!!selectedBatch} onOpenChange={() => setSelectedBatch(null)}>
-        <DialogContent className="max-w-lg bg-white rounded-2xl p-6 border-slate-200">
-          {selectedBatch && (
-            <>
-              <DialogHeader className="border-b border-slate-100 pb-3">
-                <DialogTitle className="text-base font-bold text-slate-900">
-                  Import Batch Details
-                </DialogTitle>
-                <DialogDescription className="text-xs text-slate-500">
-                  {selectedBatch.file_name} • {formatDateTime(selectedBatch.created_at)}
-                </DialogDescription>
-              </DialogHeader>
-              <div className="space-y-3 text-xs pt-2">
-                <div className="grid grid-cols-3 gap-2 p-3 bg-slate-50 rounded-xl border border-slate-200">
-                  <div>
-                    <span className="text-slate-500 block">Total</span>
-                    <span className="font-bold text-slate-900">{selectedBatch.total_records}</span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block">Succeeded</span>
-                    <span className="font-bold text-emerald-700">{selectedBatch.successful_records}</span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block">Failed / Skipped</span>
-                    <span className="font-bold text-rose-700">
-                      {selectedBatch.failed_records} / {selectedBatch.skipped_records}
-                    </span>
-                  </div>
+              <div className="flex items-center gap-2">
+                <div className="flex items-center bg-slate-100 p-1 rounded-lg text-xs">
+                  <button
+                    onClick={() => {
+                      setImportType('customers');
+                      setCsvData([]);
+                      setParsedRows([]);
+                    }}
+                    className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                      importType === 'customers' ? 'bg-white shadow text-slate-900' : 'text-slate-600'
+                    }`}
+                  >
+                    Customers
+                  </button>
+                  <button
+                    onClick={() => {
+                      setImportType('invoices');
+                      setCsvData([]);
+                      setParsedRows([]);
+                    }}
+                    className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                      importType === 'invoices' ? 'bg-white shadow text-slate-900' : 'text-slate-600'
+                    }`}
+                  >
+                    Invoices
+                  </button>
                 </div>
 
-                {Array.isArray(selectedBatch.error_report) && selectedBatch.error_report.length > 0 ? (
-                  <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl max-h-56 overflow-y-auto space-y-1 font-mono text-[11px] text-rose-800">
-                    {selectedBatch.error_report.map((err, i) => (
-                      <div key={i}>
-                        Row {err.rowNumber}
-                        {err.reference ? ` (${err.reference})` : ''}: {err.message}
-                      </div>
-                    ))}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => handleDownloadSample(importType)}
+                  className="text-xs h-8 gap-1.5 border-slate-200"
+                >
+                  <FileDown className="w-3.5 h-3.5 text-blue-600" />
+                  <span>Download Sample CSV</span>
+                </Button>
+              </div>
+            </div>
+
+            {/* Step 2: Upload CSV */}
+            <div>
+              <h3 className="text-base font-bold text-slate-900 mb-1">2. Upload your CSV Spreadsheet</h3>
+              <p className="text-xs text-slate-500 mb-3">Ensure column headers match our template or standard naming</p>
+
+              <div className="border-2 border-dashed border-slate-200 rounded-xl p-8 text-center hover:bg-slate-50/50 transition-colors">
+                <Upload className="w-8 h-8 text-slate-400 mx-auto mb-3" />
+                <p className="text-sm font-semibold text-slate-800">
+                  {fileName ? fileName : 'Click to select CSV file from your computer'}
+                </p>
+                <p className="text-xs text-slate-400 mt-1">Accepts standard .csv format (max 5,000 rows)</p>
+                <input
+                  type="file"
+                  accept=".csv"
+                  onChange={handleFileChange}
+                  className="mt-4 text-xs mx-auto block file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer"
+                />
+              </div>
+            </div>
+
+            {/* Step 3: Validation & Preview */}
+            {csvData.length > 0 && (
+              <div className="space-y-4 pt-4 border-t border-slate-100">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">3. Verification & Live Preview</h3>
+                    <p className="text-xs text-slate-500">
+                      Found {csvData.length} total rows: {parsedRows.length} valid ready to import,{' '}
+                      {validationErrors.length} errors
+                    </p>
                   </div>
-                ) : (
-                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800">
-                    All processed rows completed without errors.
+
+                  <Button
+                    onClick={handleExecuteImport}
+                    disabled={importing || parsedRows.length === 0}
+                    className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs h-9 gap-1.5 shadow-sm"
+                  >
+                    <CheckCircle className="w-4 h-4" />
+                    <span>{importing ? 'Importing...' : `Import ${parsedRows.length} Valid Records`}</span>
+                  </Button>
+                </div>
+
+                {validationErrors.length > 0 && (
+                  <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 text-xs text-rose-800 space-y-1 max-h-36 overflow-y-auto">
+                    <p className="font-bold flex items-center gap-1.5 text-rose-900">
+                      <AlertTriangle className="w-4 h-4 text-rose-600" />
+                      Row Validation Warnings ({validationErrors.length})
+                    </p>
+                    {validationErrors.slice(0, 10).map((err, idx) => (
+                      <p key={idx} className="font-mono text-[11px]">{err}</p>
+                    ))}
+                    {validationErrors.length > 10 && (
+                      <p className="italic text-[11px]">...and {validationErrors.length - 10} more errors.</p>
+                    )}
                   </div>
                 )}
+
+                {/* Preview Table */}
+                <div className="border border-slate-200 rounded-xl overflow-x-auto text-xs max-h-64">
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold sticky top-0">
+                      <tr>
+                        {csvColumns.map((col) => (
+                          <th key={col} className="py-2.5 px-3 whitespace-nowrap">
+                            {col}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {csvData.slice(0, 10).map((row, i) => (
+                        <tr key={i} className="hover:bg-slate-50">
+                          {csvColumns.map((col) => (
+                            <td key={col} className="py-2 px-3 whitespace-nowrap text-slate-700">
+                              {row[col] || '-'}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
+            )}
+          </div>
+        </TabsContent>
+
+        {/* Tab 2: Export Data */}
+        <TabsContent value="export">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
+              <div>
+                <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center mb-3">
+                  <Users className="w-5 h-5" />
+                </div>
+                <h4 className="text-base font-bold text-slate-900">Customer Directory CSV</h4>
+                <p className="text-xs text-slate-500 mt-1">
+                  Export all customer master profiles, GSTINs, contact numbers, addresses, and credit limits.
+                </p>
+              </div>
+              <Button
+                onClick={() => handleExportData('customers')}
+                className="mt-6 bg-slate-900 hover:bg-slate-800 text-white text-xs h-9 gap-1.5 self-start"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Customers</span>
+              </Button>
+            </div>
+
+            <div className="bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
+              <div>
+                <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center mb-3">
+                  <Receipt className="w-5 h-5" />
+                </div>
+                <h4 className="text-base font-bold text-slate-900">Invoices & Receivables CSV</h4>
+                <p className="text-xs text-slate-500 mt-1">
+                  Export full invoice register including issue date, due date, amounts, paid status, and buyer information.
+                </p>
+              </div>
+              <Button
+                onClick={() => handleExportData('invoices')}
+                className="mt-6 bg-slate-900 hover:bg-slate-800 text-white text-xs h-9 gap-1.5 self-start"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Invoices</span>
+              </Button>
+            </div>
+
+            <div className="bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col justify-between">
+              <div>
+                <div className="w-10 h-10 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center mb-3">
+                  <FileSpreadsheet className="w-5 h-5" />
+                </div>
+                <h4 className="text-base font-bold text-slate-900">Payment Collections Ledger</h4>
+                <p className="text-xs text-slate-500 mt-1">
+                  Export complete cashbook of all receipts, bank transfer UTRs, UPI transactions, and dates.
+                </p>
+              </div>
+              <Button
+                onClick={() => handleExportData('payments')}
+                className="mt-6 bg-slate-900 hover:bg-slate-800 text-white text-xs h-9 gap-1.5 self-start"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Payments</span>
+              </Button>
+            </div>
+
+            <div className="bg-white p-6 rounded-2xl border border-rose-100 shadow-sm flex flex-col justify-between">
+              <div>
+                <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center mb-3">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <h4 className="text-base font-bold text-slate-900">Overdue & Aging Receivables</h4>
+                <p className="text-xs text-slate-500 mt-1">
+                  Export dedicated report of unsettled balances and days overdue for follow-up and audit.
+                </p>
+              </div>
+              <Button
+                onClick={() => handleExportData('receivables')}
+                className="mt-6 bg-rose-600 hover:bg-rose-700 text-white text-xs h-9 gap-1.5 self-start"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Overdue Report</span>
+              </Button>
+            </div>
+          </div>
+        </TabsContent>
+      </Tabs>
     </div>
   );
 };

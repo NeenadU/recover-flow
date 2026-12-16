@@ -14,7 +14,6 @@ import { PaymentsPage } from "@/pages/Payments";
 import { FollowUpsPage } from "@/pages/FollowUps";
 import { ReportsPage } from "@/pages/Reports";
 import { SettingsPage } from "@/pages/Settings";
-import { CsvImportExport } from "@/pages/CsvImportExport";
 import { Logo } from "@/components/brand/Logo";
 
 const queryClient = new QueryClient();
@@ -51,7 +50,6 @@ const AuthenticatedApp: React.FC = () => {
         <Route path="/payments" element={<PaymentsPage />} />
         <Route path="/follow-ups" element={<FollowUpsPage />} />
         <Route path="/reports" element={<ReportsPage />} />
-        <Route path="/import-export" element={<CsvImportExport />} />
         <Route path="/settings" element={<SettingsPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

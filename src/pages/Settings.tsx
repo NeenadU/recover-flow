@@ -1,8 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { useSearchParams } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
-import { IntegrationsTab } from '@/components/settings/IntegrationsTab';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -18,13 +16,10 @@ import {
   ShieldCheck,
   CreditCard,
   UserCheck,
-  Plug,
 } from 'lucide-react';
 
 export const SettingsPage: React.FC = () => {
   const { currentBusiness, settings, updateSettings, refreshBusiness, loadDemoData, user } = useAuth();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab = searchParams.get('tab') || 'profile';
 
   // Business profile form
   const [bizName, setBizName] = useState('');
@@ -158,11 +153,7 @@ Thank you,
         </p>
       </div>
 
-      <Tabs
-        value={activeTab}
-        onValueChange={(val) => setSearchParams({ tab: val })}
-        className="w-full"
-      >
+      <Tabs defaultValue="profile" className="w-full">
         <TabsList className="bg-slate-100 p-1 rounded-2xl flex flex-wrap h-auto gap-1">
           <TabsTrigger value="profile" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
             <Building2 className="w-3.5 h-3.5" />
@@ -175,10 +166,6 @@ Thank you,
           <TabsTrigger value="reminders" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
             <MessageSquare className="w-3.5 h-3.5" />
             WhatsApp Message Template
-          </TabsTrigger>
-          <TabsTrigger value="integrations" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
-            <Plug className="w-3.5 h-3.5" />
-            Integrations
           </TabsTrigger>
           <TabsTrigger value="account" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
             <UserCheck className="w-3.5 h-3.5" />
@@ -359,12 +346,7 @@ Thank you,
           </Card>
         </TabsContent>
 
-        {/* Tab 4: Integrations (Excel/CSV & TallyPrime) */}
-        <TabsContent value="integrations" className="pt-4">
-          <IntegrationsTab />
-        </TabsContent>
-
-        {/* Tab 5: Account & Security */}
+        {/* Tab 4: Account & Security */}
         <TabsContent value="account" className="pt-4 space-y-4">
           <Card className="bg-white border-slate-200 shadow-sm rounded-2xl">
             <CardHeader className="border-b border-slate-100 pb-3">

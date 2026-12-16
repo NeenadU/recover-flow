@@ -18,7 +18,6 @@ import {
   CreditCard,
   MessageSquareWarning,
   BarChart3,
-  FileSpreadsheet,
   Settings,
   LogOut,
   Building2,
@@ -43,7 +42,6 @@ export const AppLayout: React.FC = () => {
     { name: 'Payments', to: '/payments', icon: CreditCard },
     { name: 'Follow-ups', to: '/follow-ups', icon: MessageSquareWarning, highlight: true },
     { name: 'Reports', to: '/reports', icon: BarChart3 },
-    { name: 'Import / Export', to: '/import-export', icon: FileSpreadsheet },
     { name: 'Settings', to: '/settings', icon: Settings },
   ];
 
