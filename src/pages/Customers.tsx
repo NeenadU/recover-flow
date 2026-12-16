@@ -2,8 +2,9 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
-import { Customer, Invoice, Payment, FollowUp } from '@/types/database';
-import { formatCurrency, formatDate, formatDateTime } from '@/lib/formatters';
+import { Customer, CustomerOpeningBalance, Invoice, Payment, FollowUp } from '@/types/database';
+import { formatCurrency, formatDate, formatDateTime, hasReliableDueDate } from '@/lib/formatters';
+import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
 import { CsvImportModal } from '@/components/modals/CsvImportModal';
 import { Button } from '@/components/ui/button';
@@ -52,6 +53,7 @@ export const CustomersPage: React.FC = () => {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [payments, setPayments] = useState<Payment[]>([]);
+  const [openingBalances, setOpeningBalances] = useState<CustomerOpeningBalance[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'outstanding' | 'overdue'>('all');
@@ -108,6 +110,16 @@ export const CustomersPage: React.FC = () => {
       setInvoices((invData || []) as Invoice[]);
       setPayments((payData || []) as Payment[]);
 
+      const { data: opData, error: opErr } = await supabase
+        .from('customer_opening_balances')
+        .select('*')
+        .eq('business_id', currentBusiness.id);
+      if (!opErr && opData) {
+        setOpeningBalances(opData as CustomerOpeningBalance[]);
+      } else {
+        setOpeningBalances([]);
+      }
+
       // Compute live balances per customer from ledger
       const todayStr = new Date().toISOString().split('T')[0];
       const computedList = ((custData || []) as Customer[]).map((c) => {
@@ -120,7 +132,7 @@ export const CustomersPage: React.FC = () => {
             totalInv += Number(inv.total_amount);
             totalPaid += Number(inv.paid_amount);
             const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-            if (remaining > 0 && inv.due_date < todayStr) {
+            if (remaining > 0 && hasReliableDueDate(inv) && inv.due_date! < todayStr) {
               overdueAmt += remaining;
             }
           }
@@ -199,23 +211,51 @@ export const CustomersPage: React.FC = () => {
 
     try {
       if (editingCustomer) {
+        const nextCore = {
+          name: formData.name.trim(),
+          company_name: formData.company_name.trim() || null,
+          phone: formData.phone.trim(),
+          email: formData.email.trim() || null,
+          billing_address: formData.billing_address.trim() || null,
+          gstin: formData.gstin.trim().toUpperCase() || null,
+          credit_limit: Number(formData.credit_limit) || 0,
+          payment_terms_days: Number(formData.payment_terms_days) || 30,
+          notes: formData.notes.trim() || null,
+          updated_at: new Date().toISOString(),
+        };
+
+        const trackedFields = ['name', 'company_name', 'phone', 'email', 'billing_address', 'gstin', 'notes'] as const;
+        const nextSources = { ...(editingCustomer.field_sources || {}) };
+        const nextEdited = new Set<string>(editingCustomer.manually_edited_fields || []);
+        trackedFields.forEach((f) => {
+          const prevVal = editingCustomer[f] ?? null;
+          const nextVal = nextCore[f] ?? null;
+          if (prevVal !== nextVal) {
+            nextSources[f] = 'manual';
+            nextEdited.add(f);
+          }
+        });
+
         const { error } = await supabase
           .from('customers')
           .update({
-            name: formData.name.trim(),
-            company_name: formData.company_name.trim() || null,
-            phone: formData.phone.trim(),
-            email: formData.email.trim() || null,
-            billing_address: formData.billing_address.trim() || null,
-            gstin: formData.gstin.trim().toUpperCase() || null,
-            credit_limit: Number(formData.credit_limit) || 0,
-            payment_terms_days: Number(formData.payment_terms_days) || 30,
-            notes: formData.notes.trim() || null,
-            updated_at: new Date().toISOString(),
+            ...nextCore,
+            field_sources: nextSources,
+            manually_edited_fields: Array.from(nextEdited),
           })
           .eq('id', editingCustomer.id);
 
-        if (error) throw error;
+        if (error) {
+          if (error.code === 'PGRST204' || error.message?.includes('Could not find')) {
+            const { error: fallbackErr } = await supabase
+              .from('customers')
+              .update(nextCore)
+              .eq('id', editingCustomer.id);
+            if (fallbackErr) throw fallbackErr;
+          } else {
+            throw error;
+          }
+        }
         toast.success('Customer details updated');
       } else {
         const { error } = await supabase.from('customers').insert({
@@ -309,7 +349,7 @@ export const CustomersPage: React.FC = () => {
     type LedgerEntry = {
       id: string;
       date: string;
-      type: 'INVOICE' | 'PAYMENT';
+      type: 'OPENING' | 'INVOICE' | 'PAYMENT';
       reference: string;
       description: string;
       debit: number;
@@ -318,6 +358,21 @@ export const CustomersPage: React.FC = () => {
     };
 
     const entries: LedgerEntry[] = [];
+
+    openingBalances
+      .filter((o) => o.customer_id === viewCustomer.id)
+      .forEach((op) => {
+        entries.push({
+          id: op.id,
+          date: op.effective_date,
+          type: 'OPENING',
+          reference: 'Opening Balance',
+          description: op.description || 'Brought forward opening balance',
+          debit: op.direction === 'debit' ? Number(op.amount) : 0,
+          credit: op.direction === 'credit' ? Number(op.amount) : 0,
+          balance: 0,
+        });
+      });
 
     invoices
       .filter((i) => i.customer_id === viewCustomer.id && i.status !== 'cancelled')
@@ -335,7 +390,7 @@ export const CustomersPage: React.FC = () => {
       });
 
     payments
-      .filter((p) => p.customer_id === viewCustomer.id)
+      .filter((p) => p.customer_id === viewCustomer.id && !p.is_cancelled)
       .forEach((pay) => {
         entries.push({
           id: pay.id,
@@ -360,7 +415,7 @@ export const CustomersPage: React.FC = () => {
     });
 
     return entries.reverse(); // Newest first for visual display
-  }, [viewCustomer, invoices, payments]);
+  }, [viewCustomer, invoices, payments, openingBalances]);
 
   return (
     <div className="space-y-6">
@@ -384,33 +439,20 @@ export const CustomersPage: React.FC = () => {
                 toast.info('No customers to export');
                 return;
               }
-              const headers = ['Customer Name', 'Firm Name', 'Phone', 'Email', 'GSTIN', 'Credit Limit', 'Total Invoiced', 'Total Paid', 'Outstanding', 'Overdue'];
-              const rows = customers.map((c) => [
-                `"${c.name}"`,
-                `"${c.company_name || ''}"`,
-                `"${c.phone}"`,
-                `"${c.email || ''}"`,
-                `"${c.gstin || ''}"`,
-                c.credit_limit,
-                c.total_invoiced || 0,
-                c.total_paid || 0,
-                c.outstanding_balance || 0,
-                c.overdue_amount || 0,
-              ]);
-              const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-              const encodedUri = encodeURI(csvContent);
-              const link = document.createElement('a');
-              link.setAttribute('href', encodedUri);
-              link.setAttribute('download', `RecoverFlow_Customers_${new Date().toISOString().split('T')[0]}.csv`);
-              document.body.appendChild(link);
-              link.click();
-              document.body.removeChild(link);
-              toast.success('Customers exported to CSV');
+              const sheets = buildExportSheets('customers', {
+                businessName: currentBusiness?.name || 'RecoverFlow',
+                customers,
+                invoices,
+                payments,
+                openingBalances,
+              });
+              exportSheetsToFile(sheets, 'RecoverFlow_Customers', 'xlsx');
+              toast.success('Customers exported to Excel (.xlsx)');
             }}
             className="text-xs h-9 rounded-lg border-slate-200"
           >
             <Download className="w-3.5 h-3.5 mr-1.5" />
-            Export CSV
+            Export Excel
           </Button>
 
           <Button
@@ -420,7 +462,7 @@ export const CustomersPage: React.FC = () => {
             className="text-xs h-9 rounded-lg border-slate-200"
           >
             <Upload className="w-3.5 h-3.5 mr-1.5 text-blue-600" />
-            Import CSV
+            Import Excel / CSV
           </Button>
 
           <Button
@@ -542,7 +584,12 @@ export const CustomersPage: React.FC = () => {
                         </td>
 
                         <td className="py-3 px-4 text-right font-bold text-slate-900">
-                          {formatCurrency(outstanding)}
+                          <div>{formatCurrency(outstanding)}</div>
+                          {cust.is_unreconciled && Number(cust.unreconciled_outstanding || 0) > 0 && (
+                            <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[9px] font-semibold bg-amber-100 text-amber-800">
+                              Unreconciled: {formatCurrency(Number(cust.unreconciled_outstanding))}
+                            </span>
+                          )}
                         </td>
 
                         <td className="py-3 px-4 text-right font-bold text-rose-600">
@@ -833,6 +880,11 @@ export const CustomersPage: React.FC = () => {
                   <span className="text-sm font-bold text-amber-900 block mt-0.5">
                     {formatCurrency(viewCustomer.outstanding_balance)}
                   </span>
+                  {viewCustomer.is_unreconciled && Number(viewCustomer.unreconciled_outstanding || 0) > 0 && (
+                    <span className="text-[10px] font-semibold text-amber-700 block mt-0.5">
+                      + Unreconciled: {formatCurrency(Number(viewCustomer.unreconciled_outstanding))}
+                    </span>
+                  )}
                 </div>
                 <div className="p-3 bg-rose-50/60 border border-rose-100 rounded-xl">
                   <span className="text-[10px] text-rose-800 uppercase tracking-wider block">Overdue Amount</span>
@@ -884,7 +936,11 @@ export const CustomersPage: React.FC = () => {
                                 {formatDate(row.date)}
                               </td>
                               <td className="py-2.5 px-3">
-                                {row.type === 'INVOICE' ? (
+                                {row.type === 'OPENING' ? (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800">
+                                    OPN
+                                  </span>
+                                ) : row.type === 'INVOICE' ? (
                                   <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-100 text-blue-700">
                                     INV
                                   </span>

@@ -29,3 +29,21 @@ dist-ssr
 /playwright/.cache/
 .last-run.json
 .dyad/
+
+# Environment and staging secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Tally sync agent local config, encrypted credentials, and SQLite state
+tally-sync-agent/config.json
+tally-sync-agent/config.*.json
+!tally-sync-agent/config.example.json
+tally-sync-agent/.credentials*.dat
+tally-sync-agent/*.db
+tally-sync-agent/__pycache__/
+tally-sync-agent/**/__pycache__/
+
+
+__pycache__/
+*.py[cod]

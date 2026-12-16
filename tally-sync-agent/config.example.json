@@ -1,0 +1,22 @@
+{
+  "environment": "staging",
+  "api_base_url": "https://your-project-ref.supabase.co/functions/v1",
+  "supabase_anon_key": "your-supabase-anon-key",
+  "tally_host": "localhost",
+  "tally_port": 9000,
+  "tally_protocol": "xml",
+  "tally_timeout_seconds": 30,
+  "customer_ledger_groups": ["Sundry Debtors"],
+  "agent_name": "Windows TallyPrime Agent",
+  "sync_interval_seconds": 300,
+  "heartbeat_interval_seconds": 60,
+  "batch_size": 50,
+  "overlap_days": 7,
+  "max_retries": 4,
+  "retry_base_delay_seconds": 2.0,
+  "state_db_path": "agent_state.db",
+  "credentials_path": ".credentials.dat",
+  "log_file_path": "tally_agent.log",
+  "bound_company_id": "",
+  "bound_company_name": ""
+}

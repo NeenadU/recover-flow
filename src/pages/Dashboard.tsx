@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Customer, Invoice, Payment } from '@/types/database';
-import { formatCurrency, formatDate, getOverdueDays } from '@/lib/formatters';
+import { formatCurrency, formatDate, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '@/lib/formatters';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -105,17 +105,17 @@ export const DashboardPage: React.FC = () => {
       if (unpaid > 0) {
         totalOutstanding += unpaid;
         pendingInvoiceCount++;
-        // Check if overdue
-        if (inv.due_date < todayStr) {
+        // Only classify as overdue when due date is reliably known
+        if (hasReliableDueDate(inv) && inv.due_date! < todayStr) {
           totalOverdue += unpaid;
         }
       }
     });
 
-    // Payments collected this month
+    // Payments collected this month (exclude cancelled Tally receipts)
     let collectedThisMonth = 0;
     payments.forEach((pay) => {
-      if (pay.payment_date && pay.payment_date.startsWith(currentMonthPrefix)) {
+      if (!pay.is_cancelled && pay.payment_date && pay.payment_date.startsWith(currentMonthPrefix)) {
         collectedThisMonth += Number(pay.amount);
       }
     });
@@ -138,10 +138,11 @@ export const DashboardPage: React.FC = () => {
 
     invoices.forEach((inv) => {
       if (inv.status === 'cancelled') return;
+      if (!hasReliableDueDate(inv)) return;
       const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
       if (unpaid <= 0) return;
 
-      const days = getOverdueDays(inv.due_date);
+      const days = getInvoiceOverdueDays(inv);
       if (days <= 30) {
         b0to30 += unpaid;
       } else if (days <= 60) {
@@ -176,7 +177,7 @@ export const DashboardPage: React.FC = () => {
     }
 
     payments.forEach((p) => {
-      if (p.payment_date && map.has(p.payment_date)) {
+      if (!p.is_cancelled && p.payment_date && map.has(p.payment_date)) {
         map.set(p.payment_date, (map.get(p.payment_date) || 0) + Number(p.amount));
       }
     });
@@ -187,17 +188,18 @@ export const DashboardPage: React.FC = () => {
     }));
   }, [payments, timeframe]);
 
-  // Follow-up Queue: Overdue or due today invoices
+  // Follow-up Queue: Overdue or due today invoices (only reliable due dates)
   const followUpQueue = useMemo(() => {
     return invoices
       .filter((inv) => {
         if (inv.status === 'cancelled' || inv.status === 'paid') return false;
+        if (!hasReliableDueDate(inv)) return false;
         const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
         return unpaid > 0;
       })
       .map((inv) => ({
         ...inv,
-        overdueDays: getOverdueDays(inv.due_date),
+        overdueDays: getInvoiceOverdueDays(inv),
         unpaid: Number(inv.total_amount) - Number(inv.paid_amount),
       }))
       .sort((a, b) => b.overdueDays - a.overdueDays)

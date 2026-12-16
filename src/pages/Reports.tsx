@@ -2,7 +2,8 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Customer, Invoice, Payment } from '@/types/database';
-import { formatCurrency, formatDate, getOverdueDays } from '@/lib/formatters';
+import { formatCurrency, formatDate, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '@/lib/formatters';
+import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -92,7 +93,7 @@ export const ReportsPage: React.FC = () => {
         const rem = Number(inv.total_amount) - Number(inv.paid_amount);
         if (rem > 0) {
           entry.outstanding += rem;
-          if (inv.due_date < todayStr) {
+          if (hasReliableDueDate(inv) && inv.due_date! < todayStr) {
             entry.overdue += rem;
           }
         }
@@ -111,13 +112,19 @@ export const ReportsPage: React.FC = () => {
     let b31to60 = 0;
     let b61to90 = 0;
     let b90plus = 0;
+    let missingDueDate = 0;
 
     invoices.forEach((inv) => {
       if (inv.status === 'cancelled' || inv.status === 'paid') return;
       const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
       if (unpaid <= 0) return;
 
-      const days = getOverdueDays(inv.due_date);
+      if (!hasReliableDueDate(inv)) {
+        missingDueDate += unpaid;
+        return;
+      }
+
+      const days = getInvoiceOverdueDays(inv);
       if (days <= 0) {
         currentAmt += unpaid;
       } else if (days <= 30) {
@@ -137,7 +144,8 @@ export const ReportsPage: React.FC = () => {
       b31to60,
       b61to90,
       b90plus,
-      totalOutstanding: currentAmt + b1to30 + b31to60 + b61to90 + b90plus,
+      missingDueDate,
+      totalOutstanding: currentAmt + b1to30 + b31to60 + b61to90 + b90plus + missingDueDate,
     };
   }, [invoices]);
 
@@ -146,7 +154,7 @@ export const ReportsPage: React.FC = () => {
     const map = new Map<string, number>();
 
     payments.forEach((p) => {
-      if (p.payment_date) {
+      if (!p.is_cancelled && p.payment_date) {
         const monthKey = p.payment_date.substring(0, 7); // YYYY-MM
         map.set(monthKey, (map.get(monthKey) || 0) + Number(p.amount));
       }
@@ -235,6 +243,15 @@ export const ReportsPage: React.FC = () => {
             </div>
           </div>
 
+          {agingSummary.missingDueDate > 0 && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-center justify-between">
+              <span>
+                <strong>Unscheduled / Missing Due Date:</strong> Invoices without a reliable due date are excluded from overdue buckets until reviewed.
+              </span>
+              <span className="font-bold font-mono">{formatCurrency(agingSummary.missingDueDate)}</span>
+            </div>
+          )}
+
           <Card className="bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
             <CardHeader className="p-4 border-b border-slate-100 flex flex-row items-center justify-between">
               <div>
@@ -246,34 +263,54 @@ export const ReportsPage: React.FC = () => {
                 </CardDescription>
               </div>
 
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  const headers = ['Invoice #', 'Customer', 'Invoice Date', 'Due Date', 'Total', 'Paid', 'Outstanding', 'Days Overdue', 'Aging Bracket'];
-                  const rows = invoices
-                    .filter((i) => Number(i.total_amount) - Number(i.paid_amount) > 0)
-                    .map((i) => {
-                      const days = getOverdueDays(i.due_date);
-                      const bracket = days <= 0 ? 'Not Due' : days <= 30 ? '1-30 Days' : days <= 60 ? '31-60 Days' : days <= 90 ? '61-90 Days' : '90+ Days';
-                      return [
-                        i.invoice_number,
-                        i.customer?.name || '',
-                        i.invoice_date,
-                        i.due_date,
-                        i.total_amount,
-                        i.paid_amount,
-                        Number(i.total_amount) - Number(i.paid_amount),
-                        days,
-                        bracket,
-                      ];
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    const sheets = buildExportSheets('receivables_aging', {
+                      businessName: currentBusiness?.name || 'RecoverFlow',
+                      customers,
+                      invoices,
+                      payments,
                     });
-                  exportTableToCsv('Aging_Receivables_Report', headers, rows);
-                }}
-                className="text-xs h-8"
-              >
-                <Download className="w-3.5 h-3.5 mr-1.5" /> Export CSV
-              </Button>
+                    exportSheetsToFile(sheets, 'Aging_Receivables_Report', 'xlsx');
+                    toast.success('Aging report exported to Excel (.xlsx)');
+                  }}
+                  className="text-xs h-8"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 mr-1.5 text-emerald-600" /> Export Excel
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    const headers = ['Invoice #', 'Customer', 'Invoice Date', 'Due Date', 'Total', 'Paid', 'Outstanding', 'Days Overdue', 'Aging Bracket'];
+                    const rows = invoices
+                      .filter((i) => i.status !== 'cancelled' && Number(i.total_amount) - Number(i.paid_amount) > 0)
+                      .map((i) => {
+                        const reliable = hasReliableDueDate(i);
+                        const days = reliable ? getOverdueDays(i.due_date) : 0;
+                        const bracket = !reliable ? (i.due_date_status === 'unknown' ? 'Unverified Due Date' : 'Missing Due Date') : days <= 0 ? 'Not Due' : days <= 30 ? '1-30 Days' : days <= 60 ? '31-60 Days' : days <= 90 ? '61-90 Days' : '90+ Days';
+                        return [
+                          i.invoice_number,
+                          i.customer?.name || '',
+                          i.invoice_date,
+                          reliable ? i.due_date : i.due_date_status === 'unknown' ? 'Unverified' : 'Missing',
+                          i.total_amount,
+                          i.paid_amount,
+                          Number(i.total_amount) - Number(i.paid_amount),
+                          days,
+                          bracket,
+                        ];
+                      });
+                    exportTableToCsv('Aging_Receivables_Report', headers, rows);
+                  }}
+                  className="text-xs h-8"
+                >
+                  <Download className="w-3.5 h-3.5 mr-1.5" /> Export CSV
+                </Button>
+              </div>
             </CardHeader>
 
             <CardContent className="p-0">
@@ -292,26 +329,37 @@ export const ReportsPage: React.FC = () => {
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {invoices
-                      .filter((i) => Number(i.total_amount) - Number(i.paid_amount) > 0)
+                      .filter((i) => i.status !== 'cancelled' && Number(i.total_amount) - Number(i.paid_amount) > 0)
                       .map((inv) => {
                         const rem = Number(inv.total_amount) - Number(inv.paid_amount);
-                        const days = getOverdueDays(inv.due_date);
+                        const reliable = hasReliableDueDate(inv);
+                        const days = reliable ? getOverdueDays(inv.due_date) : 0;
                         return (
                           <tr key={inv.id} className="hover:bg-slate-50/70">
                             <td className="py-2.5 px-4 font-mono font-bold text-blue-600">
                               {inv.invoice_number}
                             </td>
                             <td className="py-2.5 px-4 font-medium text-slate-900">{inv.customer?.name}</td>
-                            <td className="py-2.5 px-4 text-slate-600">{formatDate(inv.due_date)}</td>
+                            <td className="py-2.5 px-4 text-slate-600">
+                              {reliable ? formatDate(inv.due_date) : (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800">
+                                  {inv.due_date_status === 'unknown' ? 'Unverified' : 'Missing'}
+                                </span>
+                              )}
+                            </td>
                             <td className="py-2.5 px-4 text-right">{formatCurrency(inv.total_amount)}</td>
                             <td className="py-2.5 px-4 text-right font-bold text-rose-600">
                               {formatCurrency(rem)}
                             </td>
                             <td className="py-2.5 px-4 text-right font-mono font-medium">
-                              {days > 0 ? `${days}d` : '0d'}
+                              {!reliable ? '-' : days > 0 ? `${days}d` : '0d'}
                             </td>
                             <td className="py-2.5 px-4 text-center">
-                              {days <= 0 ? (
+                              {!reliable ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800">
+                                  Missing Date
+                                </span>
+                              ) : days <= 0 ? (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-slate-100 text-slate-700">
                                   Current
                                 </span>

@@ -3,8 +3,10 @@ import { useSearchParams } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Customer, Invoice, InvoiceItem, InvoiceStatus } from '@/types/database';
-import { formatCurrency, formatDate, getOverdueDays } from '@/lib/formatters';
+import { formatCurrency, formatDate, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '@/lib/formatters';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
+import { CsvImportModal } from '@/components/modals/CsvImportModal';
+import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -42,6 +44,8 @@ import {
   CheckCircle2,
   Calendar,
   Layers,
+  Upload,
+  Edit,
 } from 'lucide-react';
 
 export const InvoicesPage: React.FC = () => {
@@ -85,6 +89,15 @@ export const InvoicesPage: React.FC = () => {
   const [reminderTarget, setReminderTarget] = useState<Invoice | null>(null);
   const [reminderInitialIds, setReminderInitialIds] = useState<string[] | undefined>(undefined);
   const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<string[]>([]);
+  const [isImportOpen, setIsImportOpen] = useState(false);
+
+  // Edit Invoice Modal (with manual-edit tracking for Tally-imported invoices)
+  const [editInvoice, setEditInvoice] = useState<Invoice | null>(null);
+  const [editDueDate, setEditDueDate] = useState('');
+  const [editTotalAmount, setEditTotalAmount] = useState<number>(0);
+  const [editDescription, setEditDescription] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+  const [isUpdatingInv, setIsUpdatingInv] = useState(false);
 
   const fetchInvoices = useCallback(async () => {
     if (!currentBusiness) return;
@@ -116,7 +129,7 @@ export const InvoicesPage: React.FC = () => {
         if (inv.status !== 'cancelled') {
           if (remaining <= 0) {
             derivedStatus = 'paid';
-          } else if (inv.due_date < todayStr) {
+          } else if (hasReliableDueDate(inv) && inv.due_date! < todayStr) {
             derivedStatus = 'overdue';
           } else if (Number(inv.paid_amount) > 0) {
             derivedStatus = 'partially_paid';
@@ -260,9 +273,10 @@ export const InvoicesPage: React.FC = () => {
       const { error: itemsError } = await supabase.from('invoice_items').insert(lineItemsPayload);
       if (itemsError) throw itemsError;
 
-      // 3. Increment next invoice number in settings
+      // 3. Increment next invoice number in settings (never decrease existing serial)
       const numericPart = parseInt(invoiceNumber.replace(/\D/g, ''), 10);
-      if (!isNaN(numericPart)) {
+      const currentNext = Number(settings?.next_invoice_number ?? 0);
+      if (!isNaN(numericPart) && numericPart + 1 > currentNext) {
         await supabase
           .from('business_settings')
           .update({ next_invoice_number: numericPart + 1 })
@@ -339,17 +353,148 @@ export const InvoicesPage: React.FC = () => {
     }
 
     try {
+      const nextEdited = Array.from(new Set([...(inv.manually_edited_fields || []), 'status']));
+      const nextSources = { ...(inv.field_sources || {}), status: 'manual' };
       const { error } = await supabase
         .from('invoices')
-        .update({ status: 'cancelled', updated_at: new Date().toISOString() })
+        .update({
+          status: 'cancelled',
+          manually_edited_after_sync: inv.source === 'tally' ? true : inv.manually_edited_after_sync,
+          manually_edited_fields: nextEdited,
+          field_sources: nextSources,
+          updated_at: new Date().toISOString(),
+        })
         .eq('id', inv.id);
 
-      if (error) throw error;
+      if (error) {
+        if (error.code === 'PGRST204' || error.message?.includes('Could not find')) {
+          const { error: fallbackErr } = await supabase
+            .from('invoices')
+            .update({ status: 'cancelled', updated_at: new Date().toISOString() })
+            .eq('id', inv.id);
+          if (fallbackErr) throw fallbackErr;
+        } else {
+          throw error;
+        }
+      }
       toast.success(`Invoice ${inv.invoice_number} cancelled.`);
       fetchInvoices();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to cancel invoice';
       toast.error(msg);
+    }
+  };
+
+  const handleOpenEditInvoice = (inv: Invoice) => {
+    setEditInvoice(inv);
+    setEditDueDate(inv.due_date || '');
+    setEditTotalAmount(Number(inv.total_amount));
+    setEditDescription(inv.description || '');
+    setEditNotes(inv.notes || '');
+  };
+
+  const handleSaveEditedInvoice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editInvoice || !currentBusiness) return;
+
+    const paid = Number(editInvoice.paid_amount || 0);
+    if (editTotalAmount <= 0 || editTotalAmount < paid) {
+      toast.error(`Invoice total must be at least ${formatCurrency(paid)} (already paid).`);
+      return;
+    }
+
+    setIsUpdatingInv(true);
+    try {
+      const nextDueDate = editDueDate.trim() || null;
+      const nextDesc = editDescription.trim() || null;
+      const nextNotes = editNotes.trim() || null;
+
+      const nextSources = { ...(editInvoice.field_sources || {}) };
+      const nextEdited = new Set<string>(editInvoice.manually_edited_fields || []);
+      let changedProtected = false;
+
+      if ((editInvoice.due_date || null) !== nextDueDate) {
+        nextSources.due_date = 'manual';
+        nextEdited.add('due_date');
+        changedProtected = true;
+      }
+      if (Number(editInvoice.total_amount) !== Number(editTotalAmount)) {
+        nextSources.total_amount = 'manual';
+        nextEdited.add('total_amount');
+        changedProtected = true;
+      }
+      if ((editInvoice.description || null) !== nextDesc) {
+        nextSources.description = 'manual';
+        nextEdited.add('description');
+        changedProtected = true;
+      }
+      if ((editInvoice.notes || null) !== nextNotes) {
+        nextSources.notes = 'manual';
+        nextEdited.add('notes');
+        changedProtected = true;
+      }
+
+      const todayStr = new Date().toISOString().split('T')[0];
+      const nextDueStatus = nextDueDate ? 'actual' : 'missing';
+      const nextStatus: InvoiceStatus =
+        editInvoice.status === 'cancelled'
+          ? 'cancelled'
+          : paid >= editTotalAmount
+            ? 'paid'
+            : nextDueDate && nextDueDate < todayStr
+              ? 'overdue'
+              : paid > 0
+                ? 'partially_paid'
+                : 'unpaid';
+
+      const baseUpdate: Record<string, unknown> = {
+        due_date: nextDueDate,
+        total_amount: editTotalAmount,
+        description: nextDesc,
+        notes: nextNotes,
+        status: nextStatus,
+        updated_at: new Date().toISOString(),
+      };
+
+      const extendedUpdate: Record<string, unknown> = {
+        ...baseUpdate,
+        due_date_status: nextDueStatus,
+        due_date_source: nextDueDate ? 'manual' : 'missing',
+        manually_edited_after_sync:
+          editInvoice.source === 'tally' && changedProtected
+            ? true
+            : editInvoice.manually_edited_after_sync,
+        manually_edited_fields: Array.from(nextEdited),
+        field_sources: nextSources,
+      };
+
+      const { error } = await supabase
+        .from('invoices')
+        .update(extendedUpdate)
+        .eq('id', editInvoice.id)
+        .eq('business_id', currentBusiness.id);
+
+      if (error) {
+        if (error.code === 'PGRST204' || error.message?.includes('Could not find')) {
+          const { error: fbErr } = await supabase
+            .from('invoices')
+            .update(baseUpdate)
+            .eq('id', editInvoice.id)
+            .eq('business_id', currentBusiness.id);
+          if (fbErr) throw fbErr;
+        } else {
+          throw error;
+        }
+      }
+
+      toast.success(`Invoice ${editInvoice.invoice_number} updated.`);
+      setEditInvoice(null);
+      fetchInvoices();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to update invoice';
+      toast.error(msg);
+    } finally {
+      setIsUpdatingInv(false);
     }
   };
 
@@ -596,7 +741,30 @@ export const InvoicesPage: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              if (invoices.length === 0) {
+                toast.info('No invoices to export');
+                return;
+              }
+              const sheets = buildExportSheets('invoices', {
+                businessName: currentBusiness?.name || 'RecoverFlow',
+                customers,
+                invoices,
+                payments: [],
+              });
+              exportSheetsToFile(sheets, 'RecoverFlow_Invoices', 'xlsx');
+              toast.success('Invoices exported to Excel (.xlsx)');
+            }}
+            className="text-xs h-9 rounded-lg border-slate-200"
+          >
+            <Download className="w-3.5 h-3.5 mr-1.5" />
+            Export Excel
+          </Button>
+
           <Button
             variant="outline"
             size="sm"
@@ -630,6 +798,16 @@ export const InvoicesPage: React.FC = () => {
           >
             <Download className="w-3.5 h-3.5 mr-1.5" />
             Export CSV
+          </Button>
+
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setIsImportOpen(true)}
+            className="text-xs h-9 rounded-lg border-slate-200"
+          >
+            <Upload className="w-3.5 h-3.5 mr-1.5 text-blue-600" />
+            Import Excel / CSV
           </Button>
 
           <Button
@@ -761,7 +939,8 @@ export const InvoicesPage: React.FC = () => {
                 ) : (
                   filteredInvoices.map((inv) => {
                     const remaining = Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount));
-                    const days = getOverdueDays(inv.due_date);
+                    const days = getInvoiceOverdueDays(inv);
+                    const reliableDue = hasReliableDueDate(inv);
                     const isSelectable = remaining > 0 && inv.status !== 'cancelled';
                     const isSelected = selectedInvoiceIds.includes(inv.id);
 
@@ -797,8 +976,35 @@ export const InvoicesPage: React.FC = () => {
                         <td className="py-3 px-4 text-slate-600">{formatDate(inv.invoice_date)}</td>
 
                         <td className="py-3 px-4">
-                          <div className="text-slate-800">{formatDate(inv.due_date)}</div>
-                          {remaining > 0 && days > 0 && (
+                          {reliableDue ? (
+                            <div className="flex items-center gap-1 text-slate-800">
+                              <span>{formatDate(inv.due_date)}</span>
+                              {inv.due_date_status === 'estimated' && (
+                                <span
+                                  title="Estimated from Tally credit period"
+                                  className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-blue-50 text-blue-700 border border-blue-200"
+                                >
+                                  Est.
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span
+                              title={
+                                inv.due_date_status === 'unknown'
+                                  ? 'Historical Tally due date provenance could not be verified'
+                                  : 'No bill due date available from Tally'
+                              }
+                              className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800"
+                            >
+                              {inv.due_date_status === 'unknown'
+                                ? inv.due_date
+                                  ? `Unverified (${formatDate(inv.due_date)})`
+                                  : 'Unverified Date'
+                                : 'Missing Due Date'}
+                            </span>
+                          )}
+                          {remaining > 0 && reliableDue && days > 0 && (
                             <span className="text-[10px] text-rose-600 font-semibold block">
                               {days}d overdue
                             </span>
@@ -895,6 +1101,12 @@ export const InvoicesPage: React.FC = () => {
                                   <Eye className="w-3.5 h-3.5 mr-2" />
                                   Preview Invoice Details
                                 </DropdownMenuItem>
+                                {inv.status !== 'cancelled' && (
+                                  <DropdownMenuItem onClick={() => handleOpenEditInvoice(inv)}>
+                                    <Edit className="w-3.5 h-3.5 mr-2" />
+                                    Edit Invoice Details
+                                  </DropdownMenuItem>
+                                )}
                                 <DropdownMenuItem onClick={() => generateInvoicePDF(inv)}>
                                   <Download className="w-3.5 h-3.5 mr-2" />
                                   Download PDF File
@@ -1249,6 +1461,89 @@ export const InvoicesPage: React.FC = () => {
           fetchInvoices();
         }}
       />
+
+      {/* Guided Excel / CSV Import Modal */}
+      <CsvImportModal
+        isOpen={isImportOpen}
+        onClose={() => setIsImportOpen(false)}
+        type="invoices"
+        onSuccess={fetchInvoices}
+      />
+
+      {/* Edit Invoice Dialog */}
+      <Dialog open={!!editInvoice} onOpenChange={() => setEditInvoice(null)}>
+        <DialogContent className="max-w-md bg-white rounded-2xl p-6 border-slate-200">
+          {editInvoice && (
+            <>
+              <DialogHeader className="border-b border-slate-100 pb-3">
+                <DialogTitle className="text-base font-bold text-slate-900">
+                  Edit Invoice {editInvoice.invoice_number}
+                </DialogTitle>
+                <DialogDescription className="text-xs text-slate-500">
+                  {editInvoice.source === 'tally'
+                    ? 'Manual changes on Tally-synced invoices are protected from silent overwrites.'
+                    : 'Update due date, amount, or notes.'}
+                </DialogDescription>
+              </DialogHeader>
+
+              <form onSubmit={handleSaveEditedInvoice} className="space-y-3 pt-2 text-xs">
+                <div className="space-y-1">
+                  <Label className="text-xs font-semibold text-slate-700">Due Date</Label>
+                  <Input
+                    type="date"
+                    value={editDueDate}
+                    onChange={(e) => setEditDueDate(e.target.value)}
+                    className="text-xs h-9 rounded-lg"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-xs font-semibold text-slate-700">Total Amount (INR)</Label>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    value={editTotalAmount}
+                    onChange={(e) => setEditTotalAmount(Number(e.target.value))}
+                    className="text-xs h-9 rounded-lg font-mono"
+                    required
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-xs font-semibold text-slate-700">Description</Label>
+                  <Input
+                    value={editDescription}
+                    onChange={(e) => setEditDescription(e.target.value)}
+                    className="text-xs h-9 rounded-lg"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-xs font-semibold text-slate-700">Notes</Label>
+                  <Input
+                    value={editNotes}
+                    onChange={(e) => setEditNotes(e.target.value)}
+                    className="text-xs h-9 rounded-lg"
+                  />
+                </div>
+
+                <DialogFooter className="pt-3 border-t border-slate-100">
+                  <Button type="button" variant="outline" size="sm" onClick={() => setEditInvoice(null)} className="text-xs">
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    disabled={isUpdatingInv}
+                    className="bg-blue-600 hover:bg-blue-700 text-white text-xs"
+                  >
+                    {isUpdatingInv ? 'Saving...' : 'Save Changes'}
+                  </Button>
+                </DialogFooter>
+              </form>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

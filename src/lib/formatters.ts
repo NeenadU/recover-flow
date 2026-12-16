@@ -53,9 +53,18 @@ export function formatDateTime(dateString: string | null | undefined): string {
  * 0 = due today
  * Negative number = days remaining until due
  */
-export function getOverdueDays(dueDateString: string): number {
+export function hasReliableDueDate(inv: {
+  due_date?: string | null;
+  due_date_status?: string | null;
+}): boolean {
+  return Boolean(inv?.due_date) && inv?.due_date_status !== 'missing' && inv?.due_date_status !== 'unknown';
+}
+
+export function getOverdueDays(dueDateString: string | null | undefined): number {
+  if (!dueDateString) return 0;
   try {
     const dueDate = parseISO(dueDateString);
+    if (!isValid(dueDate)) return 0;
     const today = new Date();
     // differenceInCalendarDays(today, dueDate): if today is 20th and due is 15th, returns 5 (5 days overdue)
     return differenceInCalendarDays(today, dueDate);
@@ -64,12 +73,21 @@ export function getOverdueDays(dueDateString: string): number {
   }
 }
 
+export function getInvoiceOverdueDays(inv: {
+  due_date?: string | null;
+  due_date_status?: string | null;
+}): number {
+  if (!hasReliableDueDate(inv)) return 0;
+  return getOverdueDays(inv.due_date);
+}
+
 /**
  * Aging bucket for accounts receivable analysis
  */
 export type AgingBucket = 'current' | '1-30' | '31-60' | '61-90' | '90+';
 
-export function getAgingBucket(dueDateString: string): AgingBucket {
+export function getAgingBucket(dueDateString: string | null | undefined): AgingBucket {
+  if (!dueDateString) return 'current';
   const days = getOverdueDays(dueDateString);
   if (days <= 0) return 'current';
   if (days <= 30) return '1-30';

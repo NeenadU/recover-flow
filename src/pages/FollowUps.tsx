@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Customer, Invoice, FollowUp } from '@/types/database';
-import { formatCurrency, formatDate, getOverdueDays } from '@/lib/formatters';
+import { formatCurrency, formatDate, getOverdueDays, hasReliableDueDate } from '@/lib/formatters';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -29,7 +29,7 @@ export const FollowUpsPage: React.FC = () => {
   const [followUps, setFollowUps] = useState<FollowUp[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeTab, setActiveTab] = useState<'overdue30' | 'overdue8to30' | 'overdue1to7' | 'dueToday' | 'dueSoon' | 'history'>('overdue1to7');
+  const [activeTab, setActiveTab] = useState<'overdue30' | 'overdue8to30' | 'overdue1to7' | 'dueToday' | 'dueSoon' | 'missingDueDate' | 'history'>('overdue1to7');
 
   // WhatsApp modal state
   const [reminderCustomer, setReminderCustomer] = useState<Customer | null>(null);
@@ -75,17 +75,23 @@ export const FollowUpsPage: React.FC = () => {
     fetchData();
   }, [fetchData]);
 
-  // Compute categories
+  // Compute categories (never classify missing due date as overdue)
   const categorized = useMemo(() => {
     const dueToday: Invoice[] = [];
     const dueSoon: Invoice[] = []; // Due in next 1-7 days
     const overdue1to7: Invoice[] = [];
     const overdue8to30: Invoice[] = [];
     const overdue30plus: Invoice[] = [];
+    const missingDueDate: Invoice[] = [];
 
     invoices.forEach((inv) => {
       const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
       if (remaining <= 0) return;
+
+      if (!hasReliableDueDate(inv)) {
+        missingDueDate.push(inv);
+        return;
+      }
 
       const days = getOverdueDays(inv.due_date);
 
@@ -108,6 +114,7 @@ export const FollowUpsPage: React.FC = () => {
       overdue1to7,
       overdue8to30,
       overdue30plus,
+      missingDueDate,
     };
   }, [invoices]);
 
@@ -168,7 +175,15 @@ export const FollowUpsPage: React.FC = () => {
                     <span className="text-xs text-slate-500">({inv.customer.company_name})</span>
                   )}
                   <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${badgeColor}`}>
-                    {days > 0 ? `${days} Days Overdue` : days === 0 ? 'Due Today' : `Due in ${Math.abs(days)} days`}
+                    {!hasReliableDueDate(inv)
+                      ? inv.due_date_status === 'unknown'
+                        ? 'Unverified Due Date'
+                        : 'Missing Due Date'
+                      : days > 0
+                        ? `${days} Days Overdue`
+                        : days === 0
+                          ? 'Due Today'
+                          : `Due in ${Math.abs(days)} days`}
                   </span>
                   {sameDueCount > 1 ? (
                     <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
@@ -189,7 +204,14 @@ export const FollowUpsPage: React.FC = () => {
                     {inv.customer?.phone || 'No phone'}
                   </span>
                   <span>•</span>
-                  <span>Due Date: {formatDate(inv.due_date)}</span>
+                  <span>
+                    Due Date:{' '}
+                    {hasReliableDueDate(inv)
+                      ? formatDate(inv.due_date)
+                      : inv.due_date_status === 'unknown' && inv.due_date
+                        ? `Unverified (${formatDate(inv.due_date)})`
+                        : 'Missing (Needs Review)'}
+                  </span>
                 </div>
 
                 {lastFollowUp && (
@@ -294,6 +316,15 @@ export const FollowUpsPage: React.FC = () => {
             </span>
           </TabsTrigger>
 
+          {categorized.missingDueDate.length > 0 && (
+            <TabsTrigger value="missingDueDate" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5">
+              <span>Missing Due Date</span>
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900">
+                {categorized.missingDueDate.length}
+              </span>
+            </TabsTrigger>
+          )}
+
           <TabsTrigger value="history" className="text-xs rounded-xl py-1.5 flex items-center gap-1.5 ml-auto">
             <History className="w-3.5 h-3.5 mr-1" />
             <span>Activity Log ({followUps.length})</span>
@@ -341,6 +372,15 @@ export const FollowUpsPage: React.FC = () => {
           <Card className="bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
             <CardContent className="p-0">
               {renderInvoiceList(categorized.dueSoon, 'bg-blue-100 text-blue-800')}
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        {/* Tab 5b: Missing Due Date */}
+        <TabsContent value="missingDueDate" className="pt-4">
+          <Card className="bg-white border-slate-200 shadow-sm rounded-2xl overflow-hidden">
+            <CardContent className="p-0">
+              {renderInvoiceList(categorized.missingDueDate, 'bg-amber-100 text-amber-900')}
             </CardContent>
           </Card>
         </TabsContent>
