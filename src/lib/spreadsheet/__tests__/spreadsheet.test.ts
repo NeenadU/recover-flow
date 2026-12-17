@@ -331,3 +331,50 @@ test('regression: large 2000-row customer spreadsheet parses and validates clean
   assert.equal(summary.validCount, 2000);
   assert.equal(summary.invalidCount, 0);
 });
+
+test('regression: invoice import validation rejects financial mismatches, discount > subtotal, and tax > total + discount', () => {
+  const existingCustomers = [
+    {
+      id: 'cust-1',
+      business_id: 'biz-1',
+      name: 'Aditya',
+      company_name: 'Uttarwar',
+      phone: '9820123456',
+      email: null,
+      billing_address: null,
+      gstin: '27AABCA1111B1Z2',
+      credit_limit: 0,
+      payment_terms_days: 30,
+      notes: null,
+      is_active: true,
+      created_at: '2026-01-01',
+      updated_at: '2026-01-01',
+    },
+  ];
+
+  const invMap = autoMapColumns(
+    ['Voucher No', 'Party Name', 'Date', 'Due Date', 'Subtotal', 'Discount', 'Tax Amount', 'Amount'],
+    'invoices'
+  );
+  const res = validateImportRows(
+    [
+      // Valid: 10000 - 1000 + 1800 = 10800
+      { 'Voucher No': 'INV-2001', 'Party Name': 'Aditya', Date: '14/12/2026', 'Due Date': '13/01/2027', Subtotal: 10000, Discount: 1000, 'Tax Amount': 1800, Amount: 10800 },
+      // Mismatch: 10000 - 1000 + 1800 = 10800 != 12000
+      { 'Voucher No': 'INV-2002', 'Party Name': 'Aditya', Date: '14/12/2026', 'Due Date': '13/01/2027', Subtotal: 10000, Discount: 1000, 'Tax Amount': 1800, Amount: 12000 },
+      // Discount > Subtotal: 12000 > 10000
+      { 'Voucher No': 'INV-2003', 'Party Name': 'Aditya', Date: '14/12/2026', 'Due Date': '13/01/2027', Subtotal: 10000, Discount: 12000, 'Tax Amount': 1800, Amount: 1800 },
+      // Implicit subtotal negative: tax (5000) > total (2000) + discount (0)
+      { 'Voucher No': 'INV-2004', 'Party Name': 'Aditya', Date: '14/12/2026', 'Due Date': '13/01/2027', Subtotal: '', Discount: 0, 'Tax Amount': 5000, Amount: 2000 },
+    ],
+    'invoices',
+    invMap,
+    { existingCustomers, existingInvoices: [], existingPayments: [], existingOpeningBalances: [] }
+  );
+
+  assert.equal(res.validCount, 1);
+  assert.equal(res.invalidCount, 3);
+  assert.match(res.rows[1].errors[0], /financial mismatch/i);
+  assert.match(res.rows[2].errors.join(' '), /cannot exceed Subtotal/i);
+  assert.match(res.rows[3].errors[0], /Tax Amount cannot exceed Total Amount plus Discount/i);
+});

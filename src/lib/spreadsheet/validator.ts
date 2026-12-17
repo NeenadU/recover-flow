@@ -276,14 +276,51 @@ export function validateImportRows(
         errors.push('Due Date cannot be earlier than Invoice Date');
       }
 
+      const round2Val = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+      const MAX_FIN_AMOUNT = 999999999999.99;
+
       if (totalParsed.amount === null || totalParsed.amount <= 0) {
         errors.push('Total Amount must be greater than zero');
       } else if (totalParsed.isNegative) {
         errors.push('Total Amount cannot be negative');
+      } else if (totalParsed.amount > MAX_FIN_AMOUNT) {
+        errors.push('Total Amount exceeds maximum allowed numeric value');
       }
 
       if (subtotalParsed.isNegative || discountParsed.isNegative || taxParsed.isNegative) {
         errors.push('Subtotal, Discount, and Tax cannot be negative');
+      }
+
+      const totalAmount = round2Val(totalParsed.amount ?? 0);
+      const discount = round2Val(discountParsed.amount ?? 0);
+      const taxAmount = round2Val(taxParsed.amount ?? 0);
+
+      if (discount > MAX_FIN_AMOUNT || taxAmount > MAX_FIN_AMOUNT || (subtotalParsed.amount ?? 0) > MAX_FIN_AMOUNT) {
+        errors.push('Financial amounts exceed maximum allowed numeric precision');
+      }
+
+      let subtotal = 0;
+      if (subtotalParsed.amount !== null) {
+        subtotal = round2Val(subtotalParsed.amount);
+        if (discount > subtotal) {
+          errors.push(`Discount (${discount}) cannot exceed Subtotal (${subtotal})`);
+        }
+        const expectedTotal = round2Val(subtotal - discount + taxAmount);
+        if (totalParsed.amount !== null && !totalParsed.isNegative && Math.abs(expectedTotal - totalAmount) > 0.01) {
+          errors.push(
+            `Invoice financial mismatch: Subtotal (${subtotal}) - Discount (${discount}) + Tax (${taxAmount}) = ${expectedTotal}, which does not match Total Amount (${totalAmount})`
+          );
+        }
+      } else {
+        const impliedSubtotal = round2Val(totalAmount - taxAmount + discount);
+        if (impliedSubtotal < 0) {
+          errors.push('Tax Amount cannot exceed Total Amount plus Discount without an explicit Subtotal');
+        } else {
+          subtotal = impliedSubtotal;
+          if (discount > subtotal) {
+            errors.push(`Discount (${discount}) cannot exceed implied Subtotal (${subtotal})`);
+          }
+        }
       }
 
       let duplicateOfId: string | undefined;
@@ -302,11 +339,6 @@ export function validateImportRows(
         }
         seenInvoiceNumbers.add(invKey);
       }
-
-      const totalAmount = totalParsed.amount ?? 0;
-      const discount = discountParsed.amount ?? 0;
-      const taxAmount = taxParsed.amount ?? 0;
-      const subtotal = subtotalParsed.amount ?? Math.max(0, Math.round((totalAmount - taxAmount + discount) * 100) / 100);
 
       results.push({
         rowNumber,

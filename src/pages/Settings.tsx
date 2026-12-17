@@ -282,6 +282,8 @@ Thank you,
                     <Label className="text-xs font-semibold text-slate-700">Next Invoice Serial Number</Label>
                     <Input
                       type="number"
+                      min={1}
+                      required
                       value={nextInvoiceNum}
                       onChange={(e) => setNextInvoiceNum(Number(e.target.value))}
                       className="text-xs h-9 rounded-lg font-mono"
@@ -294,6 +296,9 @@ Thank you,
                     <Label className="text-xs font-semibold text-slate-700">Default Credit Terms (Days)</Label>
                     <Input
                       type="number"
+                      min={0}
+                      max={365}
+                      required
                       value={defaultTerms}
                       onChange={(e) => setDefaultTerms(Number(e.target.value))}
                       className="text-xs h-9 rounded-lg font-mono"
@@ -303,7 +308,10 @@ Thank you,
                     <Label className="text-xs font-semibold text-slate-700">Standard GST Tax Rate (%)</Label>
                     <Input
                       type="number"
+                      min={0}
+                      max={100}
                       step="0.01"
+                      required
                       value={defaultTaxRate}
                       onChange={(e) => setDefaultTaxRate(Number(e.target.value))}
                       className="text-xs h-9 rounded-lg font-mono"

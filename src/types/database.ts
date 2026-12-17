@@ -24,11 +24,23 @@ export interface Business {
   updated_at: string;
 }
 
+export type BusinessRole = 'owner' | 'admin' | 'member' | 'viewer';
+
+export interface Profile {
+  id: string;
+  first_name: string | null;
+  last_name: string | null;
+  email: string | null;
+  phone: string | null;
+  avatar_url: string | null;
+  updated_at: string;
+}
+
 export interface BusinessMember {
   id: string;
   business_id: string;
   user_id: string;
-  role: 'owner' | 'admin' | 'member' | 'viewer';
+  role: BusinessRole;
   created_at: string;
 }
 
@@ -135,6 +147,8 @@ export interface Payment {
   external_id?: string | null;
   import_batch_id?: string | null;
   source_hash?: string | null;
+  connection_id?: string | null;
+  external_company_id?: string | null;
   is_cancelled?: boolean;
   cancelled_at?: string | null;
   cancel_reason?: string | null;

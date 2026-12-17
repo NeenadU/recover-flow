@@ -35,7 +35,7 @@ export interface ImportExecutionResult {
 }
 
 function getSourceTag(source: ImportSource): string {
-  if (source === 'tally_file') return 'tally';
+  // Never emit 'tally' from client-side file imports; reserve 'tally' for server-side TallyPrime sync.
   return source;
 }
 
@@ -116,6 +116,7 @@ export async function executeValidatedImport(
     reference: string;
   };
   const pendingBulkInserts: PendingInsertItem[] = [];
+  const pendingInvoiceBatch: ValidatedRow[] = [];
 
   const flushBulkInserts = async (tableName: 'customers' | 'invoices') => {
     const CHUNK_SIZE = 100;
@@ -234,113 +235,40 @@ export async function executeValidatedImport(
           });
         }
       } else if (importType === 'invoices') {
-        const invDate = norm.invoice_date as string;
-        const dueDate = norm.due_date as string;
-        const invCore = {
-          business_id: businessId,
-          customer_id: norm.customer_id as string,
-          invoice_number: norm.invoice_number as string,
-          invoice_date: invDate,
-          due_date: dueDate,
-          description: (norm.description as string | null) ?? 'Imported invoice',
-          subtotal: Number(norm.subtotal || 0),
-          discount: Number(norm.discount || 0),
-          tax_amount: Number(norm.tax_amount || 0),
-          total_amount: Number(norm.total_amount || 0),
-          notes: (norm.notes as string | null) ?? null,
-        };
+        pendingInvoiceBatch.push(row);
+      } else if (importType === 'payments') {
+        const allocations = norm.invoice_id
+          ? [
+              {
+                invoice_id: norm.invoice_id as string,
+                amount: Number(norm.amount),
+              },
+            ]
+          : [];
 
-        if (row.status === 'duplicate' && duplicateStrategy === 'update' && row.duplicateOfId) {
-          const { data: existingInv, error: fetchInvErr } = await supabase
-            .from('invoices')
-            .select('paid_amount')
-            .eq('id', row.duplicateOfId)
-            .eq('business_id', businessId)
-            .single();
-          if (fetchInvErr) throw fetchInvErr;
-
-          const existingPaid = Number(existingInv?.paid_amount || 0);
-          if (invCore.total_amount < existingPaid) {
+        const { error } = await supabase.rpc('record_payment_with_allocations', {
+          p_business_id: businessId,
+          p_customer_id: norm.customer_id as string,
+          p_amount: Number(norm.amount),
+          p_payment_date: norm.payment_date as string,
+          p_payment_method: norm.payment_method as string,
+          p_transaction_reference: (norm.transaction_reference as string | null) ?? null,
+          p_notes:
+            (norm.notes as string | null) ??
+            (norm.invoice_id ? null : 'Unallocated receipt'),
+          p_source: sourceTag,
+          p_external_id: (norm.external_id as string | null) ?? null,
+          p_import_batch_id: batchId,
+          p_source_hash: null,
+          p_allocations: allocations,
+        });
+        if (error) {
+          if (isMissingSchemaError(error)) {
             throw new Error(
-              `Cannot update ${invCore.invoice_number} total (${invCore.total_amount}) below already paid amount (${existingPaid})`
+              'Payment import with batch and allocation tracking requires applying the Supabase financial migrations.'
             );
           }
-
-          const nextStatus =
-            existingPaid >= invCore.total_amount
-              ? 'paid'
-              : dueDate < todayStr
-                ? 'overdue'
-                : existingPaid > 0
-                  ? 'partially_paid'
-                  : 'unpaid';
-
-          const { error } = await supabase
-            .from('invoices')
-            .update({
-              ...invCore,
-              status: nextStatus,
-              updated_at: new Date().toISOString(),
-            })
-            .eq('id', row.duplicateOfId)
-            .eq('business_id', businessId);
-          if (error) throw error;
-          successfulCount++;
-        } else {
-          const coreInsert = {
-            ...invCore,
-            paid_amount: 0,
-            status: dueDate < todayStr ? 'overdue' : 'unpaid',
-          };
-          const extendedInsert = {
-            ...coreInsert,
-            source: sourceTag,
-            external_id: (norm.external_id as string | null) ?? null,
-            import_batch_id: batchId,
-          };
-          pendingBulkInserts.push({
-            row,
-            extended: extendedInsert,
-            core: coreInsert,
-            reference: String(norm.invoice_number || ''),
-          });
-        }
-      } else if (importType === 'payments') {
-        if (norm.invoice_id) {
-          // Reuse existing atomic payment recording RPC
-          const { error } = await supabase.rpc('record_invoice_payment', {
-            p_invoice_id: norm.invoice_id as string,
-            p_amount: Number(norm.amount),
-            p_payment_date: norm.payment_date as string,
-            p_payment_method: norm.payment_method as string,
-            p_transaction_reference: (norm.transaction_reference as string | null) ?? null,
-            p_notes: (norm.notes as string | null) ?? null,
-          });
-          if (error) throw error;
-        } else {
-          // Unallocated receipt via transactional RPC (never invents an invoice)
-          const { error } = await supabase.rpc('record_payment_with_allocations', {
-            p_business_id: businessId,
-            p_customer_id: norm.customer_id as string,
-            p_amount: Number(norm.amount),
-            p_payment_date: norm.payment_date as string,
-            p_payment_method: norm.payment_method as string,
-            p_transaction_reference: (norm.transaction_reference as string | null) ?? null,
-            p_notes: (norm.notes as string | null) ?? 'Unallocated receipt',
-            p_source: sourceTag,
-            p_external_id: (norm.external_id as string | null) ?? null,
-            p_import_batch_id: batchId,
-            p_source_hash: null,
-            p_allocations: [],
-          });
-          if (error) {
-            if (isMissingSchemaError(error)) {
-              throw new Error(
-                'Unallocated receipts require applying migration 20261215000001_data_portability_and_tally.sql to Supabase.'
-              );
-            }
-            throw error;
-          }
+          throw error;
         }
         successfulCount++;
       } else if (importType === 'opening_balances') {
@@ -413,8 +341,60 @@ export async function executeValidatedImport(
     }
   }
 
-  if (pendingBulkInserts.length > 0 && (importType === 'customers' || importType === 'invoices')) {
-    await flushBulkInserts(importType);
+  if (pendingInvoiceBatch.length > 0 && importType === 'invoices') {
+    const rpcRows = pendingInvoiceBatch.map((r) => {
+      const n = r.normalized!;
+      return {
+        customer_id: n.customer_id as string,
+        invoice_number: n.invoice_number as string,
+        invoice_date: n.invoice_date as string,
+        due_date: n.due_date as string,
+        description: (n.description as string | null) ?? 'Imported invoice',
+        subtotal: Number(n.subtotal || 0),
+        discount: Number(n.discount || 0),
+        tax_amount: Number(n.tax_amount || 0),
+        total_amount: Number(n.total_amount || 0),
+        notes: (n.notes as string | null) ?? null,
+        external_id: (n.external_id as string | null) ?? null,
+      };
+    });
+
+    const { data: batchResult, error: batchRpcErr } = await supabase.rpc('import_invoices_batch', {
+      p_business_id: businessId,
+      p_batch_id: batchId,
+      p_source: sourceTag,
+      p_duplicate_strategy: duplicateStrategy,
+      p_rows: rpcRows,
+    });
+
+    if (batchRpcErr) {
+      const errMsg = batchRpcErr.message || 'Transactional invoice import failed and was rolled back';
+      if (isMissingSchemaError(batchRpcErr)) {
+        migrationWarning =
+          'Transactional invoice import requires applying Migration 007 to Supabase.';
+      }
+      for (const r of pendingInvoiceBatch) {
+        failedCount++;
+        errors.push({
+          rowNumber: r.rowNumber,
+          reference: String(r.normalized?.invoice_number || ''),
+          message: errMsg,
+        });
+        failedRawRows.push(r.rawRow);
+      }
+    } else {
+      const stats = (batchResult || {}) as {
+        successful_count?: number;
+        skipped_count?: number;
+        duplicate_count?: number;
+      };
+      successfulCount += Number(stats.successful_count || 0);
+      // Skip count already tracked when row.status === 'duplicate' && duplicateStrategy === 'skip'
+    }
+  }
+
+  if (pendingBulkInserts.length > 0 && importType === 'customers') {
+    await flushBulkInserts('customers');
   }
 
   // Finalize import batch log

@@ -1,5 +1,15 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { supabase } from '@/integrations/supabase/client';
+import { useAuth } from '@/contexts/AuthContext';
+import {
+  classifyAuthError,
+  classifySignUpOutcome,
+  CooldownAction,
+  DEFAULT_EMAIL_ACTION_COOLDOWN_SECONDS,
+  formatCooldownDuration,
+  getRemainingCooldownSeconds,
+  setAuthCooldown,
+} from '@/lib/auth/onboardingRouting';
 import { Logo } from '@/components/brand/Logo';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -7,85 +17,282 @@ import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { toast } from 'sonner';
-import { CheckCircle2, ArrowRight, ShieldCheck, TrendingUp, Users, Clock } from 'lucide-react';
+import { CheckCircle2, ArrowRight, ShieldCheck, TrendingUp, Clock, MailCheck, RefreshCw } from 'lucide-react';
 
-type AuthMode = 'login' | 'signup' | 'forgot_password';
+export type AuthMode = 'login' | 'signup' | 'forgot_password' | 'update_password';
 
-export const AuthPage: React.FC = () => {
-  const [mode, setMode] = useState<AuthMode>('login');
+interface AuthPageProps {
+  initialMode?: AuthMode;
+}
+
+export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login' }) => {
+  const { authCallbackError, clearAuthCallbackError, clearPasswordRecovery, refreshBusiness, signOut } = useAuth();
+
+  const [mode, setMode] = useState<AuthMode>(initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [loading, setLoading] = useState(false);
+  const [resendingConfirmation, setResendingConfirmation] = useState(false);
+  const [showResendConfirmation, setShowResendConfirmation] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [submitCooldownSeconds, setSubmitCooldownSeconds] = useState(0);
+  const [resendCooldownSeconds, setResendCooldownSeconds] = useState(0);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    setMode(initialMode);
+  }, [initialMode]);
+
+  useEffect(() => {
+    if (authCallbackError) {
+      setErrorMsg(authCallbackError);
+    }
+  }, [authCallbackError]);
+
+  useEffect(() => {
+    const syncCooldowns = () => {
+      const normalized = email.trim().toLowerCase();
+      const action: CooldownAction | null =
+        mode === 'signup' ? 'signup' : mode === 'forgot_password' ? 'forgot_password' : null;
+      setSubmitCooldownSeconds(action ? getRemainingCooldownSeconds(action, normalized) : 0);
+      setResendCooldownSeconds(getRemainingCooldownSeconds('resend', normalized));
+    };
+
+    syncCooldowns();
+    const timer = window.setInterval(syncCooldowns, 1000);
+    return () => window.clearInterval(timer);
+  }, [email, mode]);
+
+  const switchMode = (nextMode: AuthMode) => {
+    setMode(nextMode);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setShowResendConfirmation(false);
+    clearAuthCallbackError();
+  };
+
+  const handleResendConfirmation = async () => {
+    if (submittingRef.current || resendingConfirmation) return;
+
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail) {
+      setErrorMsg('Please enter your registered email address first.');
+      return;
+    }
+
+    const activeCooldown = getRemainingCooldownSeconds('resend', normalizedEmail);
+    if (activeCooldown > 0) {
+      setResendCooldownSeconds(activeCooldown);
+      setErrorMsg(`Please wait ${formatCooldownDuration(activeCooldown)} before requesting another verification email.`);
+      return;
+    }
+
+    submittingRef.current = true;
+    setResendingConfirmation(true);
+    try {
+      const callbackUrl = new URL('/', window.location.origin).href;
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email: normalizedEmail,
+        options: { emailRedirectTo: callbackUrl },
+      });
+
+      if (error) throw error;
+      const cooldown = setAuthCooldown('resend', normalizedEmail, DEFAULT_EMAIL_ACTION_COOLDOWN_SECONDS);
+      setResendCooldownSeconds(cooldown);
+      setErrorMsg(null);
+      setShowResendConfirmation(false);
+      setSuccessMsg(`A fresh verification link has been sent to ${normalizedEmail}. Please check your inbox.`);
+      toast.success('Verification email resent');
+    } catch (err: unknown) {
+      const classified = classifyAuthError(err);
+      if (classified.retryAfterSeconds) {
+        const cooldown = setAuthCooldown('resend', normalizedEmail, classified.retryAfterSeconds);
+        setResendCooldownSeconds(cooldown);
+      }
+      setErrorMsg(classified.message);
+      toast.error(classified.message);
+    } finally {
+      submittingRef.current = false;
+      setResendingConfirmation(false);
+    }
+  };
 
   const handleAuth = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+
     setErrorMsg(null);
     setSuccessMsg(null);
+    setShowResendConfirmation(false);
+    clearAuthCallbackError();
+
+    const normalizedEmail = email.trim().toLowerCase();
+    if (mode === 'signup' || mode === 'forgot_password') {
+      const cooldownAction: CooldownAction = mode === 'signup' ? 'signup' : 'forgot_password';
+      const remaining = getRemainingCooldownSeconds(cooldownAction, normalizedEmail);
+      if (remaining > 0) {
+        setSubmitCooldownSeconds(remaining);
+        const msg = `Please wait ${formatCooldownDuration(remaining)} before sending another email request.`;
+        setErrorMsg(msg);
+        return;
+      }
+    }
+
+    submittingRef.current = true;
     setLoading(true);
 
     try {
       const callbackUrl = new URL('/', window.location.origin).href;
 
       if (mode === 'signup') {
-        if (!email || !password || !firstName) {
-          setErrorMsg('Please fill in your name, email, and password.');
-          setLoading(false);
+        if (!normalizedEmail || !password || !firstName.trim()) {
+          setErrorMsg('Please fill in your first name, business email, and password.');
+          return;
+        }
+        if (password.length < 6) {
+          setErrorMsg('Password must be at least 6 characters long.');
           return;
         }
 
         const { data, error } = await supabase.auth.signUp({
-          email,
+          email: normalizedEmail,
           password,
           options: {
             emailRedirectTo: callbackUrl,
             data: {
-              first_name: firstName,
-              last_name: lastName,
+              first_name: firstName.trim(),
+              last_name: lastName.trim(),
             },
           },
         });
 
-        if (error) throw error;
+        const outcome = classifySignUpOutcome({
+          email: normalizedEmail,
+          user: data?.user,
+          session: data?.session,
+          error,
+        });
 
-        // Auto-create profile record if session returned immediately
-        if (data.user) {
-          await supabase.from('profiles').upsert({
-            id: data.user.id,
-            first_name: firstName,
-            last_name: lastName,
-            email: email,
-          });
+        if (outcome.status === 'error') {
+          if (outcome.retryAfterSeconds) {
+            const cooldown = setAuthCooldown('signup', normalizedEmail, outcome.retryAfterSeconds);
+            setSubmitCooldownSeconds(cooldown);
+          }
+          setErrorMsg(outcome.message);
+          toast.error(outcome.message);
+          return;
         }
 
-        toast.success('Account created successfully! Welcome to RecoverFlow.');
-        setSuccessMsg('Account registered! Redirecting to setup your business...');
+        if (outcome.status === 'authenticated' && data.user && data.session) {
+          const { error: profileError } = await supabase.from('profiles').upsert({
+            id: data.user.id,
+            first_name: firstName.trim(),
+            last_name: lastName.trim() || null,
+            email: normalizedEmail,
+            updated_at: new Date().toISOString(),
+          });
+          if (profileError) {
+            console.warn('Non-blocking profile upsert notice:', profileError.message);
+          }
+
+          setPassword('');
+          toast.success('Account created! Let us set up your business.');
+          setSuccessMsg(outcome.message);
+          return;
+        }
+
+        // Verification required (either new unconfirmed account or obfuscated duplicate email)
+        const cooldown = setAuthCooldown('signup', normalizedEmail, DEFAULT_EMAIL_ACTION_COOLDOWN_SECONDS);
+        setSubmitCooldownSeconds(cooldown);
+        setPassword('');
+        setSuccessMsg(outcome.message);
+        toast.info('Please check your email for verification instructions.');
       } else if (mode === 'login') {
+        if (!normalizedEmail || !password) {
+          setErrorMsg('Please enter both your email address and password.');
+          return;
+        }
+
         const { error } = await supabase.auth.signInWithPassword({
-          email,
+          email: normalizedEmail,
           password,
         });
 
-        if (error) throw error;
+        if (error) {
+          const classified = classifyAuthError(error);
+          setErrorMsg(classified.message);
+          setShowResendConfirmation(classified.isUnconfirmedEmail);
+          toast.error(classified.message);
+          return;
+        }
+
         toast.success('Welcome back!');
       } else if (mode === 'forgot_password') {
-        const resetUrl = new URL('/', window.location.origin).href;
-        const { error } = await supabase.auth.resetPasswordForEmail(email, {
-          redirectTo: resetUrl,
+        if (!normalizedEmail) {
+          setErrorMsg('Please enter your registered email address.');
+          return;
+        }
+
+        const { error } = await supabase.auth.resetPasswordForEmail(normalizedEmail, {
+          redirectTo: callbackUrl,
         });
 
-        if (error) throw error;
-        setSuccessMsg('Password reset link sent to your email. Please check your inbox.');
-        toast.success('Password reset email sent');
+        if (error) {
+          const classified = classifyAuthError(error);
+          if (classified.retryAfterSeconds) {
+            const cooldown = setAuthCooldown('forgot_password', normalizedEmail, classified.retryAfterSeconds);
+            setSubmitCooldownSeconds(cooldown);
+          }
+          setErrorMsg(classified.message);
+          toast.error(classified.message);
+          return;
+        }
+
+        const cooldown = setAuthCooldown('forgot_password', normalizedEmail, DEFAULT_EMAIL_ACTION_COOLDOWN_SECONDS);
+        setSubmitCooldownSeconds(cooldown);
+        setSuccessMsg(
+          `If ${normalizedEmail} is registered in RecoverFlow, a password reset link has been sent to your inbox.`
+        );
+        toast.success('Password reset instructions sent');
+      } else if (mode === 'update_password') {
+        if (password.length < 6) {
+          setErrorMsg('New password must be at least 6 characters long.');
+          return;
+        }
+        if (password !== confirmPassword) {
+          setErrorMsg('Passwords do not match. Please re-enter them.');
+          return;
+        }
+
+        const { error } = await supabase.auth.updateUser({ password });
+        if (error) {
+          const classified = classifyAuthError(error);
+          setErrorMsg(classified.message);
+          toast.error(classified.message);
+          return;
+        }
+
+        setPassword('');
+        setConfirmPassword('');
+        clearPasswordRecovery();
+        await refreshBusiness();
+        toast.success('Password updated successfully!');
       }
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'An error occurred during authentication';
-      setErrorMsg(message);
-      toast.error(message);
+      const classified = classifyAuthError(err);
+      if (classified.retryAfterSeconds && (mode === 'signup' || mode === 'forgot_password')) {
+        const cooldown = setAuthCooldown(mode, normalizedEmail, classified.retryAfterSeconds);
+        setSubmitCooldownSeconds(cooldown);
+      }
+      setErrorMsg(classified.message);
+      toast.error(classified.message);
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   };
@@ -95,10 +302,10 @@ export const AuthPage: React.FC = () => {
       {/* Left Branding / Value Proposition Column */}
       <div className="hidden lg:flex lg:w-1/2 bg-slate-900 text-white p-12 flex-col justify-between relative overflow-hidden">
         <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top_right,_var(--tw-gradient-stops))] from-blue-900/40 via-slate-900 to-slate-950 -z-10" />
-        
+
         <div>
           <Logo light size="lg" showTagline />
-          
+
           <div className="mt-16 max-w-lg space-y-6">
             <h1 className="text-4xl font-extrabold tracking-tight leading-tight text-white">
               Stop chasing payments manually. <span className="text-blue-400">Collect 3x faster</span> with automated aging workflows.
@@ -160,27 +367,54 @@ export const AuthPage: React.FC = () => {
             <CardHeader className="space-y-1 pb-4">
               <CardTitle className="text-2xl font-bold text-slate-900">
                 {mode === 'login' && 'Sign in to RecoverFlow'}
-                {mode === 'signup' && 'Create your business account'}
+                {mode === 'signup' && 'Create your RecoverFlow account'}
                 {mode === 'forgot_password' && 'Reset your password'}
+                {mode === 'update_password' && 'Set a new password'}
               </CardTitle>
               <CardDescription className="text-slate-500">
                 {mode === 'login' && 'Enter your registered credentials to access your receivable ledger.'}
-                {mode === 'signup' && 'Start managing credit receivables and collecting faster today.'}
-                {mode === 'forgot_password' && 'Enter your email to receive recovery instructions.'}
+                {mode === 'signup' && 'Register your account first, then configure your business workspace.'}
+                {mode === 'forgot_password' && 'Enter your email to receive password recovery instructions.'}
+                {mode === 'update_password' && 'Choose a new password for your RecoverFlow account.'}
               </CardDescription>
             </CardHeader>
 
             <CardContent>
               {errorMsg && (
                 <Alert variant="destructive" className="mb-4">
-                  <AlertDescription>{errorMsg}</AlertDescription>
+                  <AlertDescription className="space-y-2">
+                    <p>{errorMsg}</p>
+                    {showResendConfirmation && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={resendingConfirmation || resendCooldownSeconds > 0}
+                        onClick={handleResendConfirmation}
+                        className="mt-2 h-8 text-xs bg-white text-slate-900 border-slate-300 hover:bg-slate-50"
+                      >
+                        {resendingConfirmation ? (
+                          <span className="flex items-center gap-1.5">
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            Sending...
+                          </span>
+                        ) : resendCooldownSeconds > 0 ? (
+                          `Resend available in ${formatCooldownDuration(resendCooldownSeconds)}`
+                        ) : (
+                          'Resend confirmation email'
+                        )}
+                      </Button>
+                    )}
+                  </AlertDescription>
                 </Alert>
               )}
 
               {successMsg && (
-                <Alert className="mb-4 bg-emerald-50 border-emerald-200 text-emerald-800">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                  <AlertDescription>{successMsg}</AlertDescription>
+                <Alert className="mb-4 bg-emerald-50 border-emerald-200 text-emerald-900">
+                  <MailCheck className="h-4 w-4 text-emerald-600" />
+                  <AlertDescription className="text-xs sm:text-sm leading-relaxed">
+                    {successMsg}
+                  </AlertDescription>
                 </Alert>
               )}
 
@@ -211,30 +445,30 @@ export const AuthPage: React.FC = () => {
                   </div>
                 )}
 
-                <div className="space-y-1.5">
-                  <Label htmlFor="email" className="text-xs font-semibold text-slate-700">Business Email Address *</Label>
-                  <Input
-                    id="email"
-                    type="email"
-                    required
-                    placeholder="name@company.in"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    className="rounded-lg border-slate-200 focus-visible:ring-blue-600"
-                  />
-                </div>
+                {mode !== 'update_password' && (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="email" className="text-xs font-semibold text-slate-700">Business Email Address *</Label>
+                    <Input
+                      id="email"
+                      type="email"
+                      required
+                      autoComplete="email"
+                      placeholder="name@company.in"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      className="rounded-lg border-slate-200 focus-visible:ring-blue-600"
+                    />
+                  </div>
+                )}
 
-                {mode !== 'forgot_password' && (
+                {(mode === 'login' || mode === 'signup') && (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
                       <Label htmlFor="password" className="text-xs font-semibold text-slate-700">Password *</Label>
                       {mode === 'login' && (
                         <button
                           type="button"
-                          onClick={() => {
-                            setMode('forgot_password');
-                            setErrorMsg(null);
-                          }}
+                          onClick={() => switchMode('forgot_password')}
                           className="text-xs font-medium text-blue-600 hover:text-blue-700 hover:underline"
                         >
                           Forgot password?
@@ -245,6 +479,8 @@ export const AuthPage: React.FC = () => {
                       id="password"
                       type="password"
                       required
+                      minLength={6}
+                      autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
                       placeholder="••••••••"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
@@ -253,9 +489,45 @@ export const AuthPage: React.FC = () => {
                   </div>
                 )}
 
+                {mode === 'update_password' && (
+                  <>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="newPassword" className="text-xs font-semibold text-slate-700">New Password *</Label>
+                      <Input
+                        id="newPassword"
+                        type="password"
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        placeholder="Minimum 6 characters"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        className="rounded-lg border-slate-200 focus-visible:ring-blue-600"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="confirmPassword" className="text-xs font-semibold text-slate-700">Confirm New Password *</Label>
+                      <Input
+                        id="confirmPassword"
+                        type="password"
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        placeholder="Re-enter new password"
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        className="rounded-lg border-slate-200 focus-visible:ring-blue-600"
+                      />
+                    </div>
+                  </>
+                )}
+
                 <Button
                   type="submit"
-                  disabled={loading}
+                  disabled={
+                    loading ||
+                    ((mode === 'signup' || mode === 'forgot_password') && submitCooldownSeconds > 0)
+                  }
                   className="w-full bg-blue-600 hover:bg-blue-700 text-white font-medium py-2.5 rounded-lg shadow-sm transition-all"
                 >
                   {loading ? (
@@ -263,11 +535,16 @@ export const AuthPage: React.FC = () => {
                       <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                       Processing...
                     </span>
+                  ) : (mode === 'signup' || mode === 'forgot_password') && submitCooldownSeconds > 0 ? (
+                    <span className="flex items-center justify-center gap-2">
+                      Wait {formatCooldownDuration(submitCooldownSeconds)} before retrying
+                    </span>
                   ) : (
                     <span className="flex items-center justify-center gap-2">
                       {mode === 'login' && 'Sign In to Workspace'}
-                      {mode === 'signup' && 'Create Business Workspace'}
+                      {mode === 'signup' && 'Create Account'}
                       {mode === 'forgot_password' && 'Send Password Reset Email'}
+                      {mode === 'update_password' && 'Update Password & Continue'}
                       <ArrowRight className="w-4 h-4" />
                     </span>
                   )}
@@ -281,13 +558,10 @@ export const AuthPage: React.FC = () => {
                   Don&apos;t have a workspace yet?{' '}
                   <button
                     type="button"
-                    onClick={() => {
-                      setMode('signup');
-                      setErrorMsg(null);
-                    }}
+                    onClick={() => switchMode('signup')}
                     className="font-semibold text-blue-600 hover:text-blue-700 hover:underline"
                   >
-                    Register Business
+                    Create Account
                   </button>
                 </p>
               )}
@@ -297,10 +571,7 @@ export const AuthPage: React.FC = () => {
                   Already have an account?{' '}
                   <button
                     type="button"
-                    onClick={() => {
-                      setMode('login');
-                      setErrorMsg(null);
-                    }}
+                    onClick={() => switchMode('login')}
                     className="font-semibold text-blue-600 hover:text-blue-700 hover:underline"
                   >
                     Sign In
@@ -311,13 +582,23 @@ export const AuthPage: React.FC = () => {
               {mode === 'forgot_password' && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setMode('login');
-                    setErrorMsg(null);
-                  }}
+                  onClick={() => switchMode('login')}
                   className="font-semibold text-blue-600 hover:text-blue-700 hover:underline text-xs"
                 >
                   Back to Sign In
+                </button>
+              )}
+
+              {mode === 'update_password' && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    clearPasswordRecovery();
+                    await signOut();
+                  }}
+                  className="font-semibold text-slate-500 hover:text-slate-700 hover:underline text-xs"
+                >
+                  Cancel and Sign Out
                 </button>
               )}
             </CardFooter>

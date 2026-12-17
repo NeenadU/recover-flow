@@ -1325,6 +1325,8 @@ Deno.serve(async (req: Request) => {
                 p_is_cancelled: !!rec.is_cancelled,
                 p_source_hash: rec.source_hash,
                 p_allocations: resolved,
+                p_connection_id: connectionId,
+                p_external_company_id: companyId,
               });
 
               if (rpcErr) throw rpcErr;
@@ -1409,21 +1411,29 @@ Deno.serve(async (req: Request) => {
                   p_import_batch_id: null,
                   p_source_hash: rec.source_hash,
                   p_allocations: resolved,
+                  p_connection_id: connectionId,
+                  p_external_company_id: companyId,
                 }
               );
 
               if (payErr || !paymentId) throw payErr || new Error('Payment RPC failed');
 
-              await supabaseAdmin.from('source_mappings').insert({
-                business_id: businessId,
-                connection_id: connectionId,
-                entity_type: 'payment',
-                external_company_id: companyId,
-                external_id: rec.external_id,
-                external_reference: rec.voucher_number,
-                internal_record_id: paymentId,
-                source_hash: rec.source_hash,
-              });
+              await supabaseAdmin.from('source_mappings').upsert(
+                {
+                  business_id: businessId,
+                  connection_id: connectionId,
+                  entity_type: 'payment',
+                  external_company_id: companyId,
+                  external_id: rec.external_id,
+                  external_reference: rec.voucher_number,
+                  internal_record_id: paymentId,
+                  source_hash: rec.source_hash,
+                  last_synced_at: new Date().toISOString(),
+                },
+                {
+                  onConflict: 'business_id,connection_id,external_company_id,entity_type,external_id',
+                }
+              );
 
               if (resolved.length === 0 || remainingToAllocate > 0 || skippedCount > 0) {
                 await upsertOpenIssue(supabaseAdmin, {

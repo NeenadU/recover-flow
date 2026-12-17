@@ -251,8 +251,8 @@ Thank you,
     const breakdown =
       targets.length <= 4
         ? ` (${targets
-            .map((inv) => formatCurrency(Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount))))
-            .join(' + ')})`
+          .map((inv) => formatCurrency(Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount))))
+          .join(' + ')})`
         : '';
 
     const introLine = allSameDueDate
@@ -364,9 +364,9 @@ ${bizName}`;
   const remainingTotal =
     selectedInvoices.length > 0
       ? selectedInvoices.reduce(
-          (sum, inv) => sum + Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount)),
-          0
-        )
+        (sum, inv) => sum + Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount)),
+        0
+      )
       : invoice
         ? Math.max(0, Number(invoice.total_amount) - Number(invoice.paid_amount))
         : (customer.outstanding_balance || 0);
@@ -451,11 +451,10 @@ ${bizName}`;
                 <button
                   type="button"
                   onClick={() => handleModeChange('combined')}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors flex items-center gap-1 ${
-                    mode === 'combined'
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors flex items-center gap-1 ${mode === 'combined'
                       ? 'bg-blue-600 text-white shadow-xs'
                       : 'text-slate-600 hover:bg-slate-100'
-                  }`}
+                    }`}
                 >
                   <Layers className="w-3 h-3" />
                   Combined
@@ -463,11 +462,10 @@ ${bizName}`;
                 <button
                   type="button"
                   onClick={() => handleModeChange('single')}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors flex items-center gap-1 ${
-                    mode === 'single'
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors flex items-center gap-1 ${mode === 'single'
                       ? 'bg-slate-900 text-white shadow-xs'
                       : 'text-slate-600 hover:bg-slate-100'
-                  }`}
+                    }`}
                 >
                   <FileText className="w-3 h-3" />
                   {invoice ? 'Single Only' : 'One Invoice'}
@@ -519,11 +517,10 @@ ${bizName}`;
                     return (
                       <label
                         key={inv.id}
-                        className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
-                          isChecked
+                        className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${isChecked
                             ? 'bg-white border-blue-300 shadow-2xs'
                             : 'bg-white/60 border-slate-200/70 hover:bg-white'
-                        }`}
+                          }`}
                       >
                         <div className="flex items-center gap-2 min-w-0">
                           <Checkbox

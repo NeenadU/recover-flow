@@ -1,8 +1,10 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
-import { Customer, Invoice, InvoiceItem, InvoiceStatus } from '@/types/database';
+import { BusinessSettings, Customer, Invoice, InvoiceItem, InvoiceStatus } from '@/types/database';
+import { extractErrorMessage } from '@/lib/auth/onboardingRouting';
+import { buildInvoiceFormDefaults, calculateEditedInvoiceTotals, calculateInvoiceTotals, resolveCreateInvoiceNumberPayload } from '@/lib/invoiceNumbering';
 import { formatCurrency, formatDate, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '@/lib/formatters';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
 import { CsvImportModal } from '@/components/modals/CsvImportModal';
@@ -49,7 +51,7 @@ import {
 } from 'lucide-react';
 
 export const InvoicesPage: React.FC = () => {
-  const { currentBusiness, settings } = useAuth();
+  const { currentBusiness, settings, refreshBusiness } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [invoices, setInvoices] = useState<Invoice[]>([]);
@@ -61,7 +63,9 @@ export const InvoicesPage: React.FC = () => {
   // Invoice Create/Edit Dialog state
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const createSubmittingRef = useRef(false);
   const [customerId, setCustomerId] = useState('');
+  const [suggestedInvoiceNumber, setSuggestedInvoiceNumber] = useState('');
   const [invoiceNumber, setInvoiceNumber] = useState('');
   const [invoiceDate, setInvoiceDate] = useState(new Date().toISOString().split('T')[0]);
   const [dueDate, setDueDate] = useState('');
@@ -94,10 +98,23 @@ export const InvoicesPage: React.FC = () => {
   // Edit Invoice Modal (with manual-edit tracking for Tally-imported invoices)
   const [editInvoice, setEditInvoice] = useState<Invoice | null>(null);
   const [editDueDate, setEditDueDate] = useState('');
-  const [editTotalAmount, setEditTotalAmount] = useState<number>(0);
+  const [editSubtotal, setEditSubtotal] = useState<number>(0);
+  const [editDiscount, setEditDiscount] = useState<number>(0);
+  const [editTaxAmount, setEditTaxAmount] = useState<number>(0);
   const [editDescription, setEditDescription] = useState('');
   const [editNotes, setEditNotes] = useState('');
   const [isUpdatingInv, setIsUpdatingInv] = useState(false);
+
+  const editComputedTotals = useMemo(
+    () =>
+      calculateEditedInvoiceTotals({
+        subtotal: editSubtotal,
+        discount: editDiscount,
+        tax_amount: editTaxAmount,
+        paid_amount: Number(editInvoice?.paid_amount || 0),
+      }),
+    [editSubtotal, editDiscount, editTaxAmount, editInvoice]
+  );
 
   const fetchInvoices = useCallback(async () => {
     if (!currentBusiness) return;
@@ -162,52 +179,55 @@ export const InvoicesPage: React.FC = () => {
     }
   }, [searchParams, setSearchParams]);
 
-  const handleOpenCreate = () => {
-    const nextNum = settings?.next_invoice_number || 1001;
-    const prefix = settings?.invoice_prefix || 'INV-';
-    setInvoiceNumber(`${prefix}${nextNum}`);
+  const handleOpenCreate = async () => {
+    let activeSettings = settings;
+    if (!activeSettings && currentBusiness) {
+      const { data: ensured } = await supabase.rpc('ensure_business_settings', {
+        p_business_id: currentBusiness.id,
+      });
+      if (ensured) {
+        activeSettings = ensured as BusinessSettings;
+      }
+    }
+
+    const defaults = buildInvoiceFormDefaults(activeSettings);
+    setSuggestedInvoiceNumber(defaults.suggestedInvoiceNumber);
+    setInvoiceNumber(defaults.suggestedInvoiceNumber);
 
     const today = new Date();
     const todayStr = today.toISOString().split('T')[0];
     setInvoiceDate(todayStr);
 
     const due = new Date();
-    due.setDate(today.getDate() + (settings?.default_payment_terms_days || 30));
+    due.setDate(today.getDate() + defaults.defaultPaymentTermsDays);
     setDueDate(due.toISOString().split('T')[0]);
 
     setCustomerId(customers[0]?.id || '');
     setDiscount(0);
     setNotes('Payment is requested within the due date via UPI / NEFT.');
     setItems([
-      { description: 'Industrial Products / Goods', quantity: 10, unit_price: 2500, tax_rate: 18 },
+      {
+        description: 'Industrial Products / Goods',
+        quantity: 10,
+        unit_price: 2500,
+        tax_rate: defaults.defaultTaxRate,
+      },
     ]);
     setIsFormOpen(true);
   };
 
-  // Line items math
-  const calculatedTotals = useMemo(() => {
-    let subtotal = 0;
-    let totalTax = 0;
-
-    items.forEach((item) => {
-      const lineSub = Number(item.quantity) * Number(item.unit_price);
-      const lineTax = (lineSub * Number(item.tax_rate)) / 100;
-      subtotal += lineSub;
-      totalTax += lineTax;
-    });
-
-    const disc = Number(discount) || 0;
-    const grandTotal = Math.max(0, subtotal - disc + totalTax);
-
-    return {
-      subtotal,
-      tax_amount: totalTax,
-      total_amount: grandTotal,
-    };
-  }, [items, discount]);
+  // Line items math (pre-discount per-line GST, post-tax invoice cash discount <= subtotal)
+  const calculatedTotals = useMemo(
+    () => calculateInvoiceTotals(items, discount),
+    [items, discount]
+  );
 
   const handleAddItem = () => {
-    setItems([...items, { description: '', quantity: 1, unit_price: 0, tax_rate: 18 }]);
+    const defaultTaxRate = Number(settings?.default_tax_rate ?? 18);
+    setItems([
+      ...items,
+      { description: '', quantity: 1, unit_price: 0, tax_rate: Number.isFinite(defaultTaxRate) ? defaultTaxRate : 18 },
+    ]);
   };
 
   const handleRemoveItem = (index: number) => {
@@ -223,7 +243,7 @@ export const InvoicesPage: React.FC = () => {
 
   const handleCreateInvoice = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentBusiness) return;
+    if (!currentBusiness || createSubmittingRef.current) return;
 
     if (!customerId) {
       toast.error('Please select a customer');
@@ -235,61 +255,47 @@ export const InvoicesPage: React.FC = () => {
       return;
     }
 
+    if (calculatedTotals.error) {
+      toast.error(calculatedTotals.error);
+      return;
+    }
+
+    createSubmittingRef.current = true;
     setIsSaving(true);
     try {
-      // 1. Insert Invoice
-      const { data: invData, error: invError } = await supabase
-        .from('invoices')
-        .insert({
-          business_id: currentBusiness.id,
-          customer_id: customerId,
-          invoice_number: invoiceNumber.trim(),
-          invoice_date: invoiceDate,
-          due_date: dueDate,
-          description: items[0]?.description || 'Invoice',
-          subtotal: calculatedTotals.subtotal,
-          discount: Number(discount) || 0,
-          tax_amount: calculatedTotals.tax_amount,
-          total_amount: calculatedTotals.total_amount,
-          paid_amount: 0,
-          status: 'unpaid',
-          notes: notes.trim() || null,
-        })
-        .select()
-        .single();
-
-      if (invError) throw invError;
-
-      // 2. Insert line items
+      const explicitNumber = resolveCreateInvoiceNumberPayload(invoiceNumber, suggestedInvoiceNumber);
       const lineItemsPayload = items.map((it) => ({
-        invoice_id: invData.id,
-        description: it.description || 'Item',
-        quantity: Number(it.quantity) || 1,
-        unit_price: Number(it.unit_price) || 0,
+        description: it.description?.trim() || 'Item',
+        quantity: Number(it.quantity),
+        unit_price: Number(it.unit_price),
         tax_rate: Number(it.tax_rate) || 0,
-        amount: Number(it.quantity) * Number(it.unit_price),
       }));
 
-      const { error: itemsError } = await supabase.from('invoice_items').insert(lineItemsPayload);
-      if (itemsError) throw itemsError;
+      const { data: rpcResult, error: rpcError } = await supabase.rpc('create_invoice_with_items', {
+        p_business_id: currentBusiness.id,
+        p_customer_id: customerId,
+        p_invoice_number: explicitNumber,
+        p_invoice_date: invoiceDate,
+        p_due_date: dueDate || null,
+        p_discount: calculatedTotals.discount,
+        p_notes: notes.trim() || null,
+        p_items: lineItemsPayload,
+      });
 
-      // 3. Increment next invoice number in settings (never decrease existing serial)
-      const numericPart = parseInt(invoiceNumber.replace(/\D/g, ''), 10);
-      const currentNext = Number(settings?.next_invoice_number ?? 0);
-      if (!isNaN(numericPart) && numericPart + 1 > currentNext) {
-        await supabase
-          .from('business_settings')
-          .update({ next_invoice_number: numericPart + 1 })
-          .eq('business_id', currentBusiness.id);
-      }
+      if (rpcError) throw rpcError;
 
-      toast.success(`Invoice ${invoiceNumber} generated successfully!`);
+      const createdNumber =
+        (rpcResult as { invoice?: { invoice_number?: string } } | null)?.invoice?.invoice_number ||
+        invoiceNumber.trim();
+
+      toast.success(`Invoice ${createdNumber} generated successfully!`);
       setIsFormOpen(false);
-      fetchInvoices();
+      await Promise.all([refreshBusiness(), fetchInvoices()]);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to create invoice';
+      const msg = extractErrorMessage(err, 'Failed to create invoice');
       toast.error(msg);
     } finally {
+      createSubmittingRef.current = false;
       setIsSaving(false);
     }
   };
@@ -353,34 +359,15 @@ export const InvoicesPage: React.FC = () => {
     }
 
     try {
-      const nextEdited = Array.from(new Set([...(inv.manually_edited_fields || []), 'status']));
-      const nextSources = { ...(inv.field_sources || {}), status: 'manual' };
-      const { error } = await supabase
-        .from('invoices')
-        .update({
-          status: 'cancelled',
-          manually_edited_after_sync: inv.source === 'tally' ? true : inv.manually_edited_after_sync,
-          manually_edited_fields: nextEdited,
-          field_sources: nextSources,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', inv.id);
+      const { error } = await supabase.rpc('cancel_invoice', {
+        p_invoice_id: inv.id,
+      });
+      if (error) throw error;
 
-      if (error) {
-        if (error.code === 'PGRST204' || error.message?.includes('Could not find')) {
-          const { error: fallbackErr } = await supabase
-            .from('invoices')
-            .update({ status: 'cancelled', updated_at: new Date().toISOString() })
-            .eq('id', inv.id);
-          if (fallbackErr) throw fallbackErr;
-        } else {
-          throw error;
-        }
-      }
       toast.success(`Invoice ${inv.invoice_number} cancelled.`);
       fetchInvoices();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to cancel invoice';
+      const msg = extractErrorMessage(err, 'Failed to cancel invoice');
       toast.error(msg);
     }
   };
@@ -388,7 +375,16 @@ export const InvoicesPage: React.FC = () => {
   const handleOpenEditInvoice = (inv: Invoice) => {
     setEditInvoice(inv);
     setEditDueDate(inv.due_date || '');
-    setEditTotalAmount(Number(inv.total_amount));
+    const rawTotal = Number(inv.total_amount || 0);
+    const rawSub = Number(inv.subtotal || 0);
+    const rawDisc = Number(inv.discount || 0);
+    const rawTax = Number(inv.tax_amount || 0);
+    // For legacy total-only rows missing subtotal breakdown, initialize subtotal cleanly so total stays aligned
+    const normalizedSub =
+      rawSub === 0 && rawDisc === 0 && rawTax === 0 && rawTotal > 0 ? rawTotal : rawSub;
+    setEditSubtotal(normalizedSub);
+    setEditDiscount(rawDisc);
+    setEditTaxAmount(rawTax);
     setEditDescription(inv.description || '');
     setEditNotes(inv.notes || '');
   };
@@ -397,9 +393,13 @@ export const InvoicesPage: React.FC = () => {
     e.preventDefault();
     if (!editInvoice || !currentBusiness) return;
 
-    const paid = Number(editInvoice.paid_amount || 0);
-    if (editTotalAmount <= 0 || editTotalAmount < paid) {
-      toast.error(`Invoice total must be at least ${formatCurrency(paid)} (already paid).`);
+    if (editInvoice.status === 'cancelled') {
+      toast.error('Cancelled invoices cannot be edited.');
+      return;
+    }
+
+    if (editComputedTotals.error) {
+      toast.error(editComputedTotals.error);
       return;
     }
 
@@ -409,89 +409,23 @@ export const InvoicesPage: React.FC = () => {
       const nextDesc = editDescription.trim() || null;
       const nextNotes = editNotes.trim() || null;
 
-      const nextSources = { ...(editInvoice.field_sources || {}) };
-      const nextEdited = new Set<string>(editInvoice.manually_edited_fields || []);
-      let changedProtected = false;
+      const { error } = await supabase.rpc('update_invoice_details', {
+        p_invoice_id: editInvoice.id,
+        p_due_date: nextDueDate,
+        p_subtotal: editComputedTotals.subtotal,
+        p_discount: editComputedTotals.discount,
+        p_tax_amount: editComputedTotals.tax_amount,
+        p_description: nextDesc,
+        p_notes: nextNotes,
+      });
 
-      if ((editInvoice.due_date || null) !== nextDueDate) {
-        nextSources.due_date = 'manual';
-        nextEdited.add('due_date');
-        changedProtected = true;
-      }
-      if (Number(editInvoice.total_amount) !== Number(editTotalAmount)) {
-        nextSources.total_amount = 'manual';
-        nextEdited.add('total_amount');
-        changedProtected = true;
-      }
-      if ((editInvoice.description || null) !== nextDesc) {
-        nextSources.description = 'manual';
-        nextEdited.add('description');
-        changedProtected = true;
-      }
-      if ((editInvoice.notes || null) !== nextNotes) {
-        nextSources.notes = 'manual';
-        nextEdited.add('notes');
-        changedProtected = true;
-      }
-
-      const todayStr = new Date().toISOString().split('T')[0];
-      const nextDueStatus = nextDueDate ? 'actual' : 'missing';
-      const nextStatus: InvoiceStatus =
-        editInvoice.status === 'cancelled'
-          ? 'cancelled'
-          : paid >= editTotalAmount
-            ? 'paid'
-            : nextDueDate && nextDueDate < todayStr
-              ? 'overdue'
-              : paid > 0
-                ? 'partially_paid'
-                : 'unpaid';
-
-      const baseUpdate: Record<string, unknown> = {
-        due_date: nextDueDate,
-        total_amount: editTotalAmount,
-        description: nextDesc,
-        notes: nextNotes,
-        status: nextStatus,
-        updated_at: new Date().toISOString(),
-      };
-
-      const extendedUpdate: Record<string, unknown> = {
-        ...baseUpdate,
-        due_date_status: nextDueStatus,
-        due_date_source: nextDueDate ? 'manual' : 'missing',
-        manually_edited_after_sync:
-          editInvoice.source === 'tally' && changedProtected
-            ? true
-            : editInvoice.manually_edited_after_sync,
-        manually_edited_fields: Array.from(nextEdited),
-        field_sources: nextSources,
-      };
-
-      const { error } = await supabase
-        .from('invoices')
-        .update(extendedUpdate)
-        .eq('id', editInvoice.id)
-        .eq('business_id', currentBusiness.id);
-
-      if (error) {
-        if (error.code === 'PGRST204' || error.message?.includes('Could not find')) {
-          const { error: fbErr } = await supabase
-            .from('invoices')
-            .update(baseUpdate)
-            .eq('id', editInvoice.id)
-            .eq('business_id', currentBusiness.id);
-          if (fbErr) throw fbErr;
-        } else {
-          throw error;
-        }
-      }
+      if (error) throw error;
 
       toast.success(`Invoice ${editInvoice.invoice_number} updated.`);
       setEditInvoice(null);
       fetchInvoices();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to update invoice';
+      const msg = extractErrorMessage(err, 'Failed to update invoice');
       toast.error(msg);
     } finally {
       setIsUpdatingInv(false);
@@ -1215,6 +1149,8 @@ export const InvoicesPage: React.FC = () => {
                   id="discount"
                   type="number"
                   min="0"
+                  max={calculatedTotals.subtotal}
+                  step="0.01"
                   value={discount}
                   onChange={(e) => setDiscount(Number(e.target.value))}
                   className="text-xs h-9 rounded-lg font-mono"
@@ -1497,17 +1433,52 @@ export const InvoicesPage: React.FC = () => {
                   />
                 </div>
 
-                <div className="space-y-1">
-                  <Label className="text-xs font-semibold text-slate-700">Total Amount (INR)</Label>
-                  <Input
-                    type="number"
-                    step="0.01"
-                    value={editTotalAmount}
-                    onChange={(e) => setEditTotalAmount(Number(e.target.value))}
-                    className="text-xs h-9 rounded-lg font-mono"
-                    required
-                  />
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="space-y-1">
+                    <Label className="text-xs font-semibold text-slate-700">Subtotal (₹)</Label>
+                    <Input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={editSubtotal}
+                      onChange={(e) => setEditSubtotal(Number(e.target.value))}
+                      className="text-xs h-9 rounded-lg font-mono"
+                      required
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs font-semibold text-slate-700">Discount (₹)</Label>
+                    <Input
+                      type="number"
+                      min="0"
+                      max={editSubtotal}
+                      step="0.01"
+                      value={editDiscount}
+                      onChange={(e) => setEditDiscount(Number(e.target.value))}
+                      className="text-xs h-9 rounded-lg font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs font-semibold text-slate-700">GST Tax (₹)</Label>
+                    <Input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={editTaxAmount}
+                      onChange={(e) => setEditTaxAmount(Number(e.target.value))}
+                      className="text-xs h-9 rounded-lg font-mono"
+                    />
+                  </div>
                 </div>
+
+                <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+                  <span className="font-semibold text-slate-700">Computed Total (Subtotal - Discount + Tax)</span>
+                  <span className="font-mono font-bold text-blue-600">{formatCurrency(editComputedTotals.total_amount)}</span>
+                </div>
+
+                {editComputedTotals.error && (
+                  <p className="text-[11px] font-medium text-rose-600">{editComputedTotals.error}</p>
+                )}
 
                 <div className="space-y-1">
                   <Label className="text-xs font-semibold text-slate-700">Description</Label>

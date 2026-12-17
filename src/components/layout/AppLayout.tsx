@@ -31,13 +31,17 @@ import {
 } from 'lucide-react';
 
 export const AppLayout: React.FC = () => {
-  const { currentBusiness, businesses, switchBusiness, user, signOut, loadDemoData } = useAuth();
+  const { currentBusiness, currentRole, businesses, switchBusiness, user, signOut, loadDemoData } = useAuth();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [loadingDemo, setLoadingDemo] = useState(false);
   const navigate = useNavigate();
 
+  const roleLabel = currentRole
+    ? `${currentRole.charAt(0).toUpperCase()}${currentRole.slice(1)} Access`
+    : 'Member Access';
+
   const navItems = [
-    { name: 'Overview', to: '/', icon: LayoutDashboard },
+    { name: 'Overview', to: '/dashboard', icon: LayoutDashboard },
     { name: 'Customers', to: '/customers', icon: Users },
     { name: 'Invoices', to: '/invoices', icon: FileText },
     { name: 'Payments', to: '/payments', icon: CreditCard },
@@ -117,7 +121,7 @@ export const AppLayout: React.FC = () => {
                 <NavLink
                   key={item.to}
                   to={item.to}
-                  end={item.to === '/'}
+                  end={item.to === '/dashboard'}
                   className={({ isActive }) =>
                     `flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-medium transition-all ${
                       isActive
@@ -165,7 +169,7 @@ export const AppLayout: React.FC = () => {
                 <p className="text-xs font-medium text-slate-800 truncate">{user?.email}</p>
                 <p className="text-[10px] text-emerald-600 font-medium flex items-center gap-1">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  Owner Access
+                  {roleLabel}
                 </p>
               </div>
             </div>
@@ -262,7 +266,7 @@ export const AppLayout: React.FC = () => {
                   <NavLink
                     key={item.to}
                     to={item.to}
-                    end={item.to === '/'}
+                    end={item.to === '/dashboard'}
                     onClick={() => setMobileMenuOpen(false)}
                     className={({ isActive }) =>
                       `flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium ${
