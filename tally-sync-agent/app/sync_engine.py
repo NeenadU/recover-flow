@@ -9,6 +9,8 @@ from .data_extractor import TallyDataExtractor
 from .data_transformer import TallyDataTransformer, normalize_tally_date
 from .retry_manager import NonRetryableError, RetryManager
 
+SAFE_SYNC_FAILED_MESSAGE = "Tally sync failed. Check local agent logs for details."
+
 
 class SyncEngine:
     """Orchestrates initial & incremental TallyPrime -> RecoverFlow sync with checkpoints and retries."""
@@ -191,24 +193,57 @@ class SyncEngine:
             ]
 
             today_ymd = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            is_full_reconcile = sync_type in ("initial", "reconciliation")
             ledger_stats = self._push_with_retry_and_recovery(sync_log_id, company.id, "ledgers", ledgers, today_ymd)
-            sales_stats = self._push_with_retry_and_recovery(sync_log_id, company.id, "sales_vouchers", sales, today_ymd)
-            receipt_stats = self._push_with_retry_and_recovery(sync_log_id, company.id, "receipt_vouchers", receipts, today_ymd)
+            sales_stats = self._push_with_retry_and_recovery(
+                sync_log_id,
+                company.id,
+                "sales_vouchers",
+                sales,
+                None if is_full_reconcile else today_ymd,
+            )
+            receipt_stats = self._push_with_retry_and_recovery(
+                sync_log_id,
+                company.id,
+                "receipt_vouchers",
+                receipts,
+                None if is_full_reconcile else today_ymd,
+            )
 
+            reconciliation_failed = False
             # On full initial/reconciliation scans, check for previously synced vouchers missing from Tally
-            if sync_type in ("initial", "reconciliation") and sales_stats["failed"] == 0 and receipt_stats["failed"] == 0:
-                try:
-                    self.api_client.reconcile_missing(
-                        sync_log_id, company.id, "invoice", [s["external_id"] for s in sales]
+            # and advance voucher checkpoints only after full reconciliation succeeds.
+            if is_full_reconcile:
+                if sales_stats["failed"] == 0 and receipt_stats["failed"] == 0:
+                    try:
+                        # Single combined server-side reconciliation processes both invoices and payments
+                        # and persists both backend checkpoints atomically only after both succeed.
+                        rec_resp = self.api_client.reconcile_missing(
+                            sync_log_id,
+                            company.id,
+                            [s["external_id"] for s in sales],
+                            [r["external_id"] for r in receipts],
+                            checkpoint=today_ymd,
+                            scan_complete=True,
+                        )
+                        if isinstance(rec_resp, dict) and rec_resp.get("ok") is False:
+                            raise ApiClientError("Combined missing-voucher reconciliation reported failure")
+
+                        self.checkpoints.set_checkpoint(company.id, "sales_vouchers", today_ymd)
+                        self.checkpoints.set_checkpoint(company.id, "receipt_vouchers", today_ymd)
+                    except NonRetryableError:
+                        raise
+                    except Exception as rec_exc:
+                        reconciliation_failed = True
+                        self.logger.error(f"Missing-voucher reconciliation failed: {rec_exc}")
+                else:
+                    reconciliation_failed = True
+                    self.logger.error(
+                        "Skipping missing-voucher reconciliation and withholding voucher checkpoints because batch failures occurred"
                     )
-                    self.api_client.reconcile_missing(
-                        sync_log_id, company.id, "payment", [r["external_id"] for r in receipts]
-                    )
-                except Exception as rec_exc:
-                    self.logger.warning(f"Missing-voucher reconciliation check skipped: {rec_exc}")
 
             total_failed = ledger_stats["failed"] + sales_stats["failed"] + receipt_stats["failed"]
-            final_status = "completed" if total_failed == 0 else "partial"
+            final_status = "completed" if (total_failed == 0 and not reconciliation_failed) else "partial"
 
             self.api_client.complete_sync_run(sync_log_id, status=final_status)
             return {
@@ -218,10 +253,15 @@ class SyncEngine:
                 "ledgers": ledger_stats,
                 "sales_vouchers": sales_stats,
                 "receipt_vouchers": receipt_stats,
+                "reconciliation_failed": reconciliation_failed,
             }
-        except Exception as exc:
+        except Exception:
             try:
-                self.api_client.complete_sync_run(sync_log_id, status="failed", error_message=str(exc))
+                self.api_client.complete_sync_run(
+                    sync_log_id,
+                    status="failed",
+                    error_message=SAFE_SYNC_FAILED_MESSAGE,
+                )
             except Exception:
                 pass
             raise

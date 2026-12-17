@@ -411,11 +411,12 @@ class TestTallySyncAgent(unittest.TestCase):
         self.assertEqual(op_credit["opening_balance"], 5000.0)
         self.assertEqual(op_credit["opening_direction"], "credit")
 
-        # Verify initial sync invokes reconcile_missing for invoices and payments
-        actions_seen = []
+        # Verify initial sync invokes single combined reconcile_missing with both seen invoice and payment IDs
+        reconcile_calls = []
 
         def mock_post(url, headers, payload, timeout):
-            actions_seen.append((payload.get("action"), payload.get("entity_type")))
+            if payload.get("action") == "reconcile_missing":
+                reconcile_calls.append(payload)
             if payload.get("action") == "start_run":
                 return {"sync_log_id": "log-99", "checkpoints": []}
             if payload.get("action") == "push_batch":
@@ -430,8 +431,11 @@ class TestTallySyncAgent(unittest.TestCase):
             engine = SyncEngine(cfg, tally_client, api_client, ckpt_mgr, logging.getLogger("test_missing"))
             res = engine.run_sync("initial")
             self.assertEqual(res["status"], "completed")
-            self.assertIn(("reconcile_missing", "invoice"), actions_seen)
-            self.assertIn(("reconcile_missing", "payment"), actions_seen)
+            self.assertEqual(len(reconcile_calls), 1)
+            self.assertIsInstance(reconcile_calls[0].get("seen_invoice_external_ids"), list)
+            self.assertIsInstance(reconcile_calls[0].get("seen_payment_external_ids"), list)
+            self.assertIs(reconcile_calls[0].get("scan_complete"), True)
+            self.assertTrue(reconcile_calls[0].get("checkpoint"))
 
     def test_regression_opening_date_change_updates_source_hash_and_company_checkpoints_isolate(self):
         l_apr = TallyDataTransformer.transform_ledger(
@@ -485,6 +489,164 @@ class TestTallySyncAgent(unittest.TestCase):
             self.assertIn("stg-ref", stg.api_base_url)
             self.assertEqual(prd.environment, "production")
             self.assertIn("prod-ref", prd.api_base_url)
+
+    def test_regression_failed_sync_never_transmits_raw_exception_details(self):
+        complete_calls = []
+
+        def mock_post(url, headers, payload, timeout):
+            action = payload.get("action")
+            if action == "start_run":
+                return {"sync_log_id": "log-fail-1", "checkpoints": []}
+            if action == "complete_run":
+                complete_calls.append(payload)
+                return {"ok": True}
+            return {"ok": True}
+
+        secret_exc_msg = (
+            "Fatal crash Bearer tok_secret999 while hitting "
+            "postgresql://postgres:SuperSecretPw@db.internal:5432/postgres with rfa_abc123456"
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AgentConfig(state_db_path=str(Path(tmpdir) / "state.db"), bound_company_id="comp-guid-001")
+            tally_client = TallyClient(transport_fn=self._mock_tally_transport)
+            api_client = RecoverFlowApiClient("https://example.com/functions/v1", "anon", "rfa_test", http_post_fn=mock_post)
+            ckpt_mgr = CheckpointManager(cfg.state_db_path)
+            engine = SyncEngine(cfg, tally_client, api_client, ckpt_mgr, logging.getLogger("test_err"))
+
+            def explode_ledgers(_company_name):
+                raise RuntimeError(secret_exc_msg)
+
+            engine.extractor.fetch_ledgers = explode_ledgers
+
+            with self.assertRaises(RuntimeError) as ctx:
+                engine.run_sync("incremental")
+            self.assertIn("Fatal crash", str(ctx.exception))
+
+        self.assertEqual(len(complete_calls), 1)
+        payload = complete_calls[0]
+        self.assertEqual(payload["action"], "complete_run")
+        self.assertEqual(payload["sync_log_id"], "log-fail-1")
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["error_message"], "Tally sync failed. Check local agent logs for details.")
+        serialized = json.dumps(payload)
+        for leaked in ("Bearer", "tok_secret999", "postgresql://", "SuperSecretPw", "rfa_abc123456"):
+            self.assertNotIn(leaked, serialized)
+
+    def test_regression_reconciliation_failure_and_retry_checkpoint_ordering(self):
+        push_payloads = []
+        reconcile_payloads = []
+        complete_calls = []
+        fail_combined_rec = {"flag": True}
+
+        def mock_post(url, headers, payload, timeout):
+            action = payload.get("action")
+            if action == "start_run":
+                return {"sync_log_id": "log-rec-retry", "checkpoints": []}
+            if action == "push_batch":
+                push_payloads.append(payload)
+                return {
+                    "ok": True,
+                    "processed": len(payload["records"]),
+                    "created": len(payload["records"]),
+                    "updated": 0,
+                    "failed": 0,
+                }
+            if action == "reconcile_missing":
+                reconcile_payloads.append(payload)
+                if fail_combined_rec["flag"]:
+                    raise ApiClientError("HTTP 500: Failed to load mapped records")
+                return {"ok": True, "missing_flagged": 0}
+            if action == "complete_run":
+                complete_calls.append(payload)
+                return {"ok": True}
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AgentConfig(state_db_path=str(Path(tmpdir) / "state.db"), bound_company_id="comp-guid-001")
+            tally_client = TallyClient(transport_fn=self._mock_tally_transport)
+            api_client = RecoverFlowApiClient("https://example.com/functions/v1", "anon", "rfa_test", http_post_fn=mock_post)
+            ckpt_mgr = CheckpointManager(cfg.state_db_path)
+            ckpt_mgr.set_checkpoint("comp-guid-001", "sales_vouchers", "2026-12-01")
+            ckpt_mgr.set_checkpoint("comp-guid-001", "receipt_vouchers", "2026-12-01")
+            engine = SyncEngine(cfg, tally_client, api_client, ckpt_mgr, logging.getLogger("test_rec_fail"))
+
+            # Combined reconciliation fails -> status='partial', NEITHER SQLite checkpoint advances
+            res1 = engine.run_sync("reconciliation")
+            self.assertEqual(res1["status"], "partial")
+            self.assertTrue(res1["reconciliation_failed"])
+            self.assertEqual(ckpt_mgr.get_checkpoint("comp-guid-001", "sales_vouchers"), "2026-12-01")
+            self.assertEqual(ckpt_mgr.get_checkpoint("comp-guid-001", "receipt_vouchers"), "2026-12-01")
+            self.assertEqual(complete_calls[-1]["status"], "partial")
+
+            # Retry succeeds -> single combined reconcile_missing advances BOTH SQLite checkpoints
+            fail_combined_rec["flag"] = False
+            res2 = engine.run_sync("reconciliation")
+            self.assertEqual(res2["status"], "completed")
+            self.assertFalse(res2["reconciliation_failed"])
+            self.assertNotEqual(ckpt_mgr.get_checkpoint("comp-guid-001", "sales_vouchers"), "2026-12-01")
+            self.assertNotEqual(ckpt_mgr.get_checkpoint("comp-guid-001", "receipt_vouchers"), "2026-12-01")
+            self.assertEqual(complete_calls[-1]["status"], "completed")
+
+        # Initial/reconciliation push_batch payloads for vouchers must never carry checkpoints prematurely
+        for p in push_payloads:
+            if p.get("entity_type") in ("sales_vouchers", "receipt_vouchers"):
+                self.assertIsNone(p.get("checkpoint"))
+        # Combined reconcile_missing payload must carry both ID lists, checkpoint, and scan_complete=True
+        self.assertEqual(len(reconcile_payloads), 2)
+        for rp in reconcile_payloads:
+            self.assertIs(rp.get("scan_complete"), True)
+            self.assertIsInstance(rp.get("seen_invoice_external_ids"), list)
+            self.assertIsInstance(rp.get("seen_payment_external_ids"), list)
+            self.assertTrue(rp.get("checkpoint"))
+            self.assertNotIn("entity_type", rp)
+
+    def test_regression_reconciliation_success_advances_checkpoints_and_sends_scan_complete(self):
+        reconcile_payloads = []
+        complete_calls = []
+
+        def mock_post(url, headers, payload, timeout):
+            action = payload.get("action")
+            if action == "start_run":
+                return {"sync_log_id": "log-rec-ok", "checkpoints": []}
+            if action == "push_batch":
+                return {
+                    "ok": True,
+                    "processed": len(payload["records"]),
+                    "created": len(payload["records"]),
+                    "updated": 0,
+                    "failed": 0,
+                }
+            if action == "reconcile_missing":
+                reconcile_payloads.append(payload)
+                return {"ok": True, "missing_flagged": 0}
+            if action == "complete_run":
+                complete_calls.append(payload)
+                return {"ok": True}
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AgentConfig(state_db_path=str(Path(tmpdir) / "state.db"), bound_company_id="comp-guid-001")
+            tally_client = TallyClient(transport_fn=self._mock_tally_transport)
+            api_client = RecoverFlowApiClient("https://example.com/functions/v1", "anon", "rfa_test", http_post_fn=mock_post)
+            ckpt_mgr = CheckpointManager(cfg.state_db_path)
+            engine = SyncEngine(cfg, tally_client, api_client, ckpt_mgr, logging.getLogger("test_rec_ok"))
+
+            res = engine.run_sync("reconciliation")
+
+            self.assertEqual(res["status"], "completed")
+            self.assertFalse(res["reconciliation_failed"])
+            self.assertIsNotNone(ckpt_mgr.get_checkpoint("comp-guid-001", "sales_vouchers"))
+            self.assertIsNotNone(ckpt_mgr.get_checkpoint("comp-guid-001", "receipt_vouchers"))
+            self.assertFalse(hasattr(api_client, "finalize_reconciliation"))
+
+        self.assertEqual(len(reconcile_payloads), 1)
+        rp = reconcile_payloads[0]
+        self.assertIs(rp.get("scan_complete"), True)
+        self.assertTrue(rp.get("checkpoint"))
+        self.assertGreater(len(rp.get("seen_invoice_external_ids", [])), 0)
+        self.assertGreater(len(rp.get("seen_payment_external_ids", [])), 0)
+        self.assertEqual(complete_calls[-1]["status"], "completed")
 
 
 if __name__ == "__main__":

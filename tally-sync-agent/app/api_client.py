@@ -152,8 +152,10 @@ class RecoverFlowApiClient:
         self,
         sync_log_id: str,
         external_company_id: str,
-        entity_type: str,
-        seen_external_ids: List[str],
+        seen_invoice_external_ids: List[str],
+        seen_payment_external_ids: List[str],
+        checkpoint: str,
+        scan_complete: bool = True,
     ) -> Dict[str, Any]:
         return self._post(
             "tally-sync",
@@ -161,7 +163,9 @@ class RecoverFlowApiClient:
                 "action": "reconcile_missing",
                 "sync_log_id": sync_log_id,
                 "external_company_id": external_company_id,
-                "entity_type": entity_type,
-                "seen_external_ids": seen_external_ids,
+                "seen_invoice_external_ids": seen_invoice_external_ids,
+                "seen_payment_external_ids": seen_payment_external_ids,
+                "checkpoint": checkpoint,
+                "scan_complete": bool(scan_complete),
             },
         )

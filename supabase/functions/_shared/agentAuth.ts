@@ -10,6 +10,20 @@ export const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
+export const DEFAULT_MAX_JSON_BODY_BYTES = 1_048_576; // 1 MiB
+export const AGENT_TOKEN_REGEX = /^rfa_[0-9a-f]{64}$/;
+export const AGENT_TOKEN_LENGTH = 68;
+
+export const ALLOWED_AGENT_STATUSES = new Set<string>(['active']);
+export const ALLOWED_CONNECTION_STATUSES = new Set<string>([
+  'connected',
+  'syncing',
+  'sync_failed',
+  'reconciliation_required',
+]);
+
+const MAX_RATE_BUCKETS = 5_000;
+
 export function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -17,9 +31,80 @@ export function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-export async function parseJsonBody(req: Request): Promise<Record<string, unknown> | Response> {
+export function isValidAgentTokenFormat(token: string): boolean {
+  return typeof token === 'string' && token.length === AGENT_TOKEN_LENGTH && AGENT_TOKEN_REGEX.test(token);
+}
+
+async function readRequestBytesBounded(req: Request, maxBytes: number): Promise<Uint8Array | null> {
+  if (!req.body) {
+    const text = await req.text();
+    const encoded = new TextEncoder().encode(text);
+    return encoded.byteLength > maxBytes ? null : encoded;
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
   try {
-    const parsed = await req.json();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if stream already closed/cancelled
+    }
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+export async function parseJsonBody(
+  req: Request,
+  maxBytes = DEFAULT_MAX_JSON_BODY_BYTES,
+): Promise<Record<string, unknown> | Response> {
+  const effectiveMaxBytes = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : DEFAULT_MAX_JSON_BODY_BYTES;
+
+  const rawContentLength = req.headers.get('content-length');
+  if (rawContentLength !== null) {
+    const trimmedLength = rawContentLength.trim();
+    if (/^\d+$/.test(trimmedLength)) {
+      const declaredBytes = Number(trimmedLength);
+      if (Number.isFinite(declaredBytes) && declaredBytes > effectiveMaxBytes) {
+        return jsonResponse({ error: 'Request body too large' }, 413);
+      }
+    }
+  }
+
+  try {
+    const bytes = await readRequestBytesBounded(req, effectiveMaxBytes);
+    if (bytes === null) {
+      return jsonResponse({ error: 'Request body too large' }, 413);
+    }
+
+    const rawText = new TextDecoder().decode(bytes);
+    if (!rawText.trim()) {
+      return jsonResponse({ error: 'Invalid JSON request body' }, 400);
+    }
+
+    const parsed = JSON.parse(rawText);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return jsonResponse({ error: 'Request body must be a JSON object' }, 400);
     }
@@ -49,20 +134,52 @@ export function getAdminClient(): SupabaseClient {
   });
 }
 
-// Simple per-instance sliding window rate limiter
+// Best-effort per-Edge-Function-isolate in-memory rate limiter.
+// This bounds single-isolate memory usage, but is NOT distributed protection
+// across concurrent or cold-started isolates.
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
+function pruneRateBuckets(now: number): void {
+  for (const [bucketKey, bucket] of rateBuckets.entries()) {
+    if (now > bucket.resetAt) {
+      rateBuckets.delete(bucketKey);
+    }
+  }
+}
+
+export function resetRateLimitForTests(): void {
+  rateBuckets.clear();
+}
+
 export function checkRateLimit(key: string, maxRequests = 60, windowMs = 60_000): boolean {
+  const safeMaxRequests = Number.isFinite(maxRequests) && maxRequests >= 1 ? Math.floor(maxRequests) : 60;
+  const safeWindowMs = Number.isFinite(windowMs) && windowMs >= 1 ? Math.floor(windowMs) : 60_000;
+  const safeKey = typeof key === 'string' && key.length > 0 ? key.slice(0, 256) : 'anonymous';
   const now = Date.now();
-  const bucket = rateBuckets.get(key);
-  if (!bucket || now > bucket.resetAt) {
-    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+
+  const existing = rateBuckets.get(safeKey);
+  if (existing && now <= existing.resetAt) {
+    if (existing.count >= safeMaxRequests) {
+      return false;
+    }
+    existing.count += 1;
     return true;
   }
-  if (bucket.count >= maxRequests) {
-    return false;
+
+  if (existing) {
+    rateBuckets.delete(safeKey);
   }
-  bucket.count += 1;
+
+  if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+    pruneRateBuckets(now);
+    while (rateBuckets.size >= MAX_RATE_BUCKETS) {
+      const oldestKey = rateBuckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      rateBuckets.delete(oldestKey);
+    }
+  }
+
+  rateBuckets.set(safeKey, { count: 1, resetAt: now + safeWindowMs });
   return true;
 }
 
@@ -94,6 +211,9 @@ export async function authenticateAgent(req: Request): Promise<AuthenticatedAgen
   if (!rawToken) {
     return jsonResponse({ error: 'Empty device credential' }, 401);
   }
+  if (!isValidAgentTokenFormat(rawToken)) {
+    return jsonResponse({ error: 'Invalid device credential' }, 401);
+  }
 
   const tokenHash = await sha256Hex(rawToken);
   if (!checkRateLimit(`token:${tokenHash}`, 120, 60_000)) {
@@ -108,12 +228,20 @@ export async function authenticateAgent(req: Request): Promise<AuthenticatedAgen
     .eq('token_hash', tokenHash)
     .maybeSingle();
 
-  if (agentErr || !agent) {
+  if (agentErr) {
+    return jsonResponse({ error: 'Authentication service unavailable' }, 500);
+  }
+
+  if (!agent) {
     return jsonResponse({ error: 'Invalid device credential' }, 401);
   }
 
-  if (agent.status === 'revoked') {
-    return jsonResponse({ error: 'Device credential has been revoked' }, 403);
+  if (!ALLOWED_AGENT_STATUSES.has(agent.status)) {
+    const message =
+      agent.status === 'revoked'
+        ? 'Device credential has been revoked'
+        : 'Device agent is not active';
+    return jsonResponse({ error: message }, 403);
   }
 
   const { data: connection, error: connErr } = await supabaseAdmin
@@ -121,10 +249,14 @@ export async function authenticateAgent(req: Request): Promise<AuthenticatedAgen
     .select('id, business_id, status, external_company_id, external_company_name, configuration')
     .eq('id', agent.connection_id)
     .eq('business_id', agent.business_id)
-    .single();
+    .maybeSingle();
 
-  if (connErr || !connection || connection.status === 'disconnected') {
-    return jsonResponse({ error: 'Integration connection is disconnected' }, 403);
+  if (connErr) {
+    return jsonResponse({ error: 'Authentication service unavailable' }, 500);
+  }
+
+  if (!connection || !ALLOWED_CONNECTION_STATUSES.has(connection.status)) {
+    return jsonResponse({ error: 'Integration connection is not active' }, 403);
   }
 
   return {
