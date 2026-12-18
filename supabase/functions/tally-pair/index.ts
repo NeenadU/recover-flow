@@ -452,12 +452,6 @@ Deno.serve(async (req: Request) => {
         updated_at: new Date().toISOString(),
       };
 
-      // Auto-bind only if no company is bound yet and exactly one company exists
-      if (!connection.external_company_id && companies.length === 1) {
-        updatePayload.external_company_id = companies[0].id;
-        updatePayload.external_company_name = companies[0].name;
-      }
-
       const { data: updatedConn, error: reportErr } = await supabaseAdmin
         .from('integration_connections')
         .update(updatePayload)

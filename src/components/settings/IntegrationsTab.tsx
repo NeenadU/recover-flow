@@ -218,7 +218,7 @@ export const IntegrationsTab: React.FC = () => {
       toast.error('Cannot sync: pair and connect a local TallyPrime agent first.');
       return;
     }
-    if (!connection.external_company_id && !connection.external_company_name) {
+    if (!connection.external_company_id?.trim()) {
       toast.error('Select a Tally company before starting synchronization.');
       return;
     }

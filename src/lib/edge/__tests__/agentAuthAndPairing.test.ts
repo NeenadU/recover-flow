@@ -907,7 +907,7 @@ test('tally-pair report_companies validates count, duplicates, company fields, a
   assert.ok(connUpdateQuery.filters.some((f) => f.col === 'id' && f.val === CONN_ID));
   assert.ok(connUpdateQuery.filters.some((f) => f.col === 'business_id' && f.val === BIZ_ID));
 
-  // Successful report sanitizes out extra properties and auto-binds single company
+  // Successful report sanitizes out extra properties without binding agent-reported company data
   const stateOk = makeBaseState();
   const r5 = await loadEdgeRuntime(() => stateOk).pairHandler(
     pairRequest(
@@ -919,8 +919,8 @@ test('tally-pair report_companies validates count, duplicates, company fields, a
     ),
   );
   assert.equal(r5.status, 200);
-  assert.equal(stateOk.integration_connections[0].external_company_id, 'COMP-1');
-  assert.equal(stateOk.integration_connections[0].external_company_name, 'Acme Ltd');
+  assert.equal(stateOk.integration_connections[0].external_company_id, null);
+  assert.equal(stateOk.integration_connections[0].external_company_name, null);
   const storedCompanies = (stateOk.integration_connections[0].configuration as Record<string, unknown>)
     .discovered_companies as Array<Record<string, unknown>>;
   assert.equal(storedCompanies.length, 1);
@@ -942,4 +942,29 @@ test('tally-pair report_companies validates count, duplicates, company fields, a
   );
   assert.equal(r6.status, 200);
   assert.equal(stateMulti.integration_connections[0].external_company_id, null);
+
+  const stateBound = makeBaseState({
+    integration_connections: [
+      {
+        id: CONN_ID,
+        business_id: BIZ_ID,
+        status: 'connected',
+        external_company_id: 'COMP-1',
+        external_company_name: 'Authorized Company',
+        configuration: {},
+      },
+    ],
+  });
+  const r7 = await loadEdgeRuntime(() => stateBound).pairHandler(
+    pairRequest(
+      {
+        action: 'report_companies',
+        companies: [{ id: 'COMP-2', name: 'Agent Reported Company' }],
+      },
+      VALID_TOKEN,
+    ),
+  );
+  assert.equal(r7.status, 200);
+  assert.equal(stateBound.integration_connections[0].external_company_id, 'COMP-1');
+  assert.equal(stateBound.integration_connections[0].external_company_name, 'Authorized Company');
 });

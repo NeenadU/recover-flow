@@ -65,10 +65,13 @@ interface MockDbState {
   source_mappings: Array<Record<string, unknown>>;
   reconciliation_issues: Array<Record<string, unknown>>;
   sync_field_conflicts: Array<Record<string, unknown>>;
+  tally_reprocessing_grants?: Array<Record<string, unknown>>;
+  editedConflictResponse?: Record<string, unknown>;
   recordedQueries: Array<{ table: string; action: string; filters: FilterOp[]; payload?: unknown }>;
   recordedRpcs: Array<{ fn: string; args: Record<string, unknown> }>;
   failOn?: {
     invoicesSelect?: string;
+    invoicesInsert?: string;
     invoicesUpdate?: string;
     customersUpdate?: string;
     openingBalancesInsert?: string;
@@ -79,6 +82,7 @@ interface MockDbState {
     sourceMappingsSelectOnCall?: number;
     sourceMappingsSelectFailForEntity?: 'invoice' | 'payment';
     sourceMappingsInsert?: string;
+    sourceMappingsUpdate?: string;
     syncCheckpointsUpsert?: string;
     syncLogsUpdate?: string;
     reconciliationIssuesSelect?: string;
@@ -192,6 +196,331 @@ function createMockSupabaseAdmin(state: MockDbState, nextSeq = () => Math.floor(
             payment_id: args.p_payment_id,
             unallocated_amount: Math.round((Number(args.p_amount || 0) - totalAllocated) * 100) / 100,
           },
+          error: null,
+        });
+      }
+      if (fn === 'sync_start_run') {
+        const conn = state.integration_connections.find(
+          (c) => c.id === args.p_connection_id && c.business_id === args.p_business_id
+        );
+        if (!conn) return Promise.resolve({ data: null, error: { message: 'Connection not found' } });
+        const extCoId = typeof args.p_external_company_id === 'string' ? args.p_external_company_id.trim() : '';
+        if (conn.external_company_id && extCoId && conn.external_company_id !== extCoId) {
+          return Promise.resolve({ data: { status: 'company_mismatch' }, error: null });
+        }
+        const newLogId = `log-start-${nextSeq()}`;
+        const syncType = String(args.p_sync_type || 'incremental');
+        state.sync_logs.push({
+          id: newLogId,
+          business_id: args.p_business_id,
+          connection_id: args.p_connection_id,
+          agent_id: args.p_agent_id,
+          sync_type: syncType,
+          status: 'running',
+          records_processed: 0,
+          records_created: 0,
+          records_updated: 0,
+          records_failed: 0,
+        });
+        let claimedGrantId: string | null = null;
+        if (syncType === 'reconciliation' || syncType === 'manual') {
+          const grant = (state.tally_reprocessing_grants || []).find(
+            (g) =>
+              g.business_id === args.p_business_id &&
+              g.connection_id === args.p_connection_id &&
+              g.status === 'pending' &&
+              g.allowed_sync_type === syncType
+          );
+          if (grant) {
+            grant.status = 'active';
+            grant.sync_log_id = newLogId;
+            claimedGrantId = String(grant.id);
+          }
+        }
+        conn.status = 'syncing';
+        conn.last_error = null;
+        const checkpoints = state.sync_checkpoints.filter(
+          (c) => c.business_id === args.p_business_id && c.connection_id === args.p_connection_id
+        );
+        return Promise.resolve({
+          data: { status: 'ok', sync_log_id: newLogId, reprocessing_grant_id: claimedGrantId, checkpoints },
+          error: null,
+        });
+      }
+      if (fn === 'sync_complete_run') {
+        if (state.failOn?.syncLogsUpdate) {
+          return Promise.resolve({ data: null, error: { message: state.failOn.syncLogsUpdate } });
+        }
+        const log = state.sync_logs.find(
+          (l) =>
+            l.id === args.p_sync_log_id &&
+            l.business_id === args.p_business_id &&
+            l.connection_id === args.p_connection_id
+        );
+        if (!log) return Promise.resolve({ data: { status: 'not_found' }, error: null });
+        log.status = args.p_status;
+        return Promise.resolve({ data: { status: 'ok', connection_status: 'connected' }, error: null });
+      }
+      if (fn === 'sync_upsert_tally_invoice') {
+        const extId = String(args.p_external_id || '').trim();
+        const extCo = String(args.p_external_company_id || '').trim();
+        const invNum = String(args.p_invoice_number || '').trim();
+        const incomingVer = args.p_external_version === null || args.p_external_version === undefined
+          ? null
+          : Number(args.p_external_version);
+        const existingMap = state.source_mappings.find(
+          (m) =>
+            m.business_id === args.p_business_id &&
+            m.connection_id === args.p_connection_id &&
+            String(m.external_company_id || '').trim() === extCo &&
+            m.entity_type === 'invoice' &&
+            String(m.external_id || '').trim() === extId
+        );
+
+        if (existingMap) {
+          const existingInv = state.invoices.find(
+            (i) => i.id === existingMap.internal_record_id && i.business_id === args.p_business_id
+          );
+          if (state.onAfterSelect) {
+            state.onAfterSelect('invoices', existingInv ? [existingInv] : []);
+          }
+          const refreshedMap = state.source_mappings.find((m) => m.id === existingMap.id);
+          const refreshedInv = state.invoices.find(
+            (i) => i.id === existingMap.internal_record_id && i.business_id === args.p_business_id
+          );
+          if (!refreshedMap || !refreshedInv) {
+            return Promise.resolve({ data: null, error: { message: 'Target invoice or mapping record not found' } });
+          }
+
+          if (state.failOn?.invoicesUpdate) {
+            return Promise.resolve({ data: null, error: { message: state.failOn.invoicesUpdate } });
+          }
+          if (state.failOn?.sourceMappingsUpdate) {
+            return Promise.resolve({ data: null, error: { message: state.failOn.sourceMappingsUpdate } });
+          }
+
+          const storedVer =
+            refreshedMap.external_version === null || refreshedMap.external_version === undefined
+              ? null
+              : Number(refreshedMap.external_version);
+          let reprocessOk = false;
+
+          if (storedVer !== null) {
+            if (incomingVer === null) {
+              return Promise.resolve({
+                data: { status: 'unversioned_rejected', internal_record_id: refreshedInv.id, stored_version: storedVer },
+                error: null,
+              });
+            }
+            if (incomingVer < storedVer) {
+              return Promise.resolve({
+                data: {
+                  status: 'stale_ignored',
+                  internal_record_id: refreshedInv.id,
+                  stored_version: storedVer,
+                  incoming_version: incomingVer,
+                },
+                error: null,
+              });
+            }
+            if (incomingVer === storedVer) {
+              if (refreshedMap.source_hash === args.p_source_hash) {
+                return Promise.resolve({ data: { status: 'noop', internal_record_id: refreshedInv.id }, error: null });
+              }
+              const log = state.sync_logs.find((l) => l.id === args.p_sync_log_id && l.status === 'running');
+              const activeGrant = log
+                ? (state.tally_reprocessing_grants || []).find(
+                    (g) =>
+                      g.business_id === args.p_business_id &&
+                      g.connection_id === args.p_connection_id &&
+                      g.sync_log_id === args.p_sync_log_id &&
+                      g.status === 'active' &&
+                      g.allowed_sync_type === log.sync_type
+                  )
+                : null;
+              if (!activeGrant) {
+                return Promise.resolve({
+                  data: {
+                    status: 'version_hash_conflict',
+                    internal_record_id: refreshedInv.id,
+                    external_version: storedVer,
+                  },
+                  error: null,
+                });
+              }
+              reprocessOk = true;
+            }
+          } else if (incomingVer === null && refreshedMap.source_hash === args.p_source_hash) {
+            return Promise.resolve({ data: { status: 'noop', internal_record_id: refreshedInv.id }, error: null });
+          }
+
+          if (refreshedInv.status === 'cancelled') {
+            return Promise.resolve({
+              data: {
+                status: 'cancelled_immutable',
+                internal_record_id: refreshedInv.id,
+                existing_invoice_number: refreshedInv.invoice_number,
+                has_active_manual_conflict: Boolean(refreshedInv.manually_edited_after_sync),
+              },
+              error: null,
+            });
+          }
+
+          if (args.p_is_cancelled) {
+            if (refreshedInv.manually_edited_after_sync) {
+              if (state.editedConflictResponse) {
+                return Promise.resolve({
+                  data: {
+                    status: 'edited_conflict',
+                    internal_record_id: refreshedInv.id,
+                    existing_total: Number(refreshedInv.total_amount),
+                    ...state.editedConflictResponse,
+                  },
+                  error: null,
+                });
+              }
+              return Promise.resolve({
+                data: {
+                  status: 'edited_conflict',
+                  internal_record_id: refreshedInv.id,
+                  existing_total: Number(refreshedInv.total_amount),
+                  reason: 'manual_edit_vs_cancel',
+                },
+                error: null,
+              });
+            }
+            if (Number(refreshedInv.paid_amount || 0) > 0) {
+              return Promise.resolve({
+                data: {
+                  status: 'has_payments',
+                  internal_record_id: refreshedInv.id,
+                  paid_amount: Number(refreshedInv.paid_amount),
+                },
+                error: null,
+              });
+            }
+            refreshedInv.tally_cancelled = true;
+            refreshedInv.status = 'cancelled';
+            refreshedInv.source_hash = args.p_source_hash;
+            refreshedMap.source_hash = args.p_source_hash;
+            if (incomingVer !== null) refreshedMap.external_version = incomingVer;
+            if (reprocessOk) refreshedMap.last_reprocessed_at = new Date().toISOString();
+            return Promise.resolve({ data: { status: 'cancelled', internal_record_id: refreshedInv.id }, error: null });
+          }
+
+          const paid = Math.round(Number(refreshedInv.paid_amount || 0) * 100) / 100;
+          const prevTot = Math.round(Number(refreshedInv.total_amount) * 100) / 100;
+          const nextTot = Math.round(Number(args.p_total_amount) * 100) / 100;
+          if (nextTot < paid) {
+            return Promise.resolve({
+              data: {
+                status: 'balance_conflict',
+                internal_record_id: refreshedInv.id,
+                expected_total: nextTot,
+                paid_amount: paid,
+              },
+              error: null,
+            });
+          }
+
+          const dueStatus = args.p_due_date_status === 'missing' || !args.p_due_date ? 'missing' : String(args.p_due_date_status);
+          const dueReliable = dueStatus === 'actual' || dueStatus === 'estimated';
+          const nextStatus = paid >= nextTot ? 'paid' : paid > 0 ? 'partially_paid' : 'unpaid';
+
+          refreshedInv.invoice_number = invNum;
+          refreshedInv.customer_id = args.p_customer_id;
+          refreshedInv.invoice_date = args.p_invoice_date;
+          refreshedInv.due_date = dueReliable ? args.p_due_date : null;
+          refreshedInv.due_date_status = dueStatus;
+          refreshedInv.due_date_source = dueReliable ? args.p_due_date_source : 'missing';
+          refreshedInv.subtotal = args.p_subtotal;
+          refreshedInv.discount = args.p_discount;
+          refreshedInv.tax_amount = args.p_tax_amount;
+          refreshedInv.total_amount = nextTot;
+          refreshedInv.description = args.p_description;
+          refreshedInv.status = nextStatus;
+          refreshedInv.source_hash = args.p_source_hash;
+          refreshedMap.source_hash = args.p_source_hash;
+          if (incomingVer !== null) refreshedMap.external_version = incomingVer;
+          if (reprocessOk) refreshedMap.last_reprocessed_at = new Date().toISOString();
+
+          return Promise.resolve({
+            data: {
+              status: 'updated',
+              internal_record_id: refreshedInv.id,
+              conflicts: [],
+              total_changed: nextTot !== prevTot,
+              previous_total: prevTot,
+              new_total: nextTot,
+              due_date_reliable: dueReliable,
+              reconcile_note: dueReliable ? null : 'No reliable bill due date available from Tally; excluded from overdue aging.',
+            },
+            error: null,
+          });
+        }
+
+        // New invoice path
+        if (state.failOn?.invoicesInsert) {
+          return Promise.resolve({ data: null, error: { message: state.failOn.invoicesInsert } });
+        }
+        if (state.failOn?.sourceMappingsInsert) {
+          return Promise.resolve({ data: null, error: { message: state.failOn.sourceMappingsInsert } });
+        }
+        if (args.p_is_cancelled) {
+          return Promise.resolve({ data: { status: 'skipped_new_cancelled' }, error: null });
+        }
+        const dupInv = state.invoices.find(
+          (i) =>
+            i.business_id === args.p_business_id &&
+            String(i.invoice_number || '').toLowerCase() === invNum.toLowerCase() &&
+            i.status !== 'cancelled'
+        );
+        if (dupInv) {
+          return Promise.resolve({
+            data: { status: 'duplicate_invoice_number', conflicting_invoice_id: dupInv.id },
+            error: null,
+          });
+        }
+        const newInvId = `inv-rpc-${nextSeq()}`;
+        const dueStatus = args.p_due_date_status === 'missing' || !args.p_due_date ? 'missing' : String(args.p_due_date_status);
+        const dueReliable = dueStatus === 'actual' || dueStatus === 'estimated';
+        const nextTot = Math.round(Number(args.p_total_amount) * 100) / 100;
+        const initStatus = nextTot <= 0 ? 'paid' : 'unpaid';
+        state.invoices.push({
+          id: newInvId,
+          business_id: args.p_business_id,
+          customer_id: args.p_customer_id,
+          invoice_number: invNum,
+          invoice_date: args.p_invoice_date,
+          due_date: dueReliable ? args.p_due_date : null,
+          due_date_status: dueStatus,
+          due_date_source: dueReliable ? args.p_due_date_source : 'missing',
+          subtotal: args.p_subtotal,
+          discount: args.p_discount,
+          tax_amount: args.p_tax_amount,
+          total_amount: nextTot,
+          paid_amount: 0,
+          status: initStatus,
+          source: 'tally',
+          external_id: extId,
+          source_hash: args.p_source_hash,
+          tally_cancelled: false,
+          manually_edited_fields: [],
+        });
+        state.source_mappings.push({
+          id: `map-inv-${nextSeq()}`,
+          business_id: args.p_business_id,
+          connection_id: args.p_connection_id,
+          entity_type: 'invoice',
+          external_company_id: extCo,
+          external_id: extId,
+          external_reference: invNum,
+          internal_record_id: newInvId,
+          source_hash: args.p_source_hash,
+          external_version: incomingVer,
+        });
+        return Promise.resolve({
+          data: { status: 'created', internal_record_id: newInvId, due_date_reliable: dueReliable },
           error: null,
         });
       }
@@ -697,6 +1026,44 @@ function syncReq(body: Record<string, unknown>): Request {
   });
 }
 
+test('Tally sync actions reject unbound connections and agent-supplied company mismatches', async () => {
+  const actions: Array<{ action: string; extra: Record<string, unknown> }> = [
+    { action: 'start_run', extra: {} },
+    { action: 'push_batch', extra: { sync_log_id: SYNC_LOG_ID, entity_type: 'sales_vouchers', records: [] } },
+    { action: 'reconcile_missing', extra: { sync_log_id: SYNC_LOG_ID } },
+  ];
+
+  for (const { action, extra } of actions) {
+    const unboundState = makeBaseState();
+    unboundState.integration_connections[0].external_company_id = null;
+    unboundState.integration_connections[0].external_company_name = null;
+    const unboundRes = await loadTallySyncHandler(() => unboundState)(
+      syncReq({ action, ...extra })
+    );
+    assert.equal(unboundRes.status, 409, `${action} must reject an unbound connection`);
+    assert.match((await unboundRes.json() as { error: string }).error, /company selection required/i);
+    assert.equal(unboundState.recordedRpcs.length, 0, `${action} must not reach a database RPC`);
+    assert.equal(
+      unboundState.recordedQueries.some((query) => query.action === 'insert' || query.action === 'update'),
+      false,
+      `${action} must not mutate database rows`
+    );
+
+    const mismatchState = makeBaseState();
+    const mismatchRes = await loadTallySyncHandler(() => mismatchState)(
+      syncReq({ action, external_company_id: 'AGENT-ONLY-COMPANY', ...extra })
+    );
+    assert.equal(mismatchRes.status, 409, `${action} must reject a mismatched company`);
+    assert.match((await mismatchRes.json() as { error: string }).error, /company mismatch/i);
+    assert.equal(mismatchState.recordedRpcs.length, 0, `${action} must not reach a database RPC`);
+    assert.equal(
+      mismatchState.recordedQueries.some((query) => query.action === 'insert' || query.action === 'update'),
+      false,
+      `${action} must not mutate database rows`
+    );
+  }
+});
+
 test('resolveAllocs aborts receipt update without clearing allocations or advancing source_hash on invoices lookup error', async () => {
   const state = makeBaseState({ failOn: { invoicesSelect: 'temporary DB timeout' } });
   const handler = loadTallySyncHandler(() => state);
@@ -892,10 +1259,8 @@ test('failed entity write or source_mapping insert does not advance source_hash,
   assert.equal(invFailState.sync_logs[0].records_updated, 0);
   assert.equal(invFailState.sync_logs[0].records_failed, 1);
 
-  // 2. source_mappings insert fails on new invoice -> created = 0, failed = 1, checkpoint NOT saved.
-  // Note: because Edge Function REST calls are not wrapped in a Postgres RPC transaction (deferred
-  // to Migration 008), the invoice row itself is created before source_mappings fails (orphan row),
-  // so no compensating delete is attempted and the batch reports failed=1 without marking success.
+  // 2. source_mappings insert fails atomically inside Migration 008 sync_upsert_tally_invoice RPC ->
+  // zero orphan invoice row created, created = 0, failed = 1, checkpoint NOT saved.
   const mapFailState = makeBaseState({ failOn: { sourceMappingsInsert: 'unique violation' } });
   const h2 = loadTallySyncHandler(() => mapFailState);
 
@@ -925,7 +1290,7 @@ test('failed entity write or source_mapping insert does not advance source_hash,
   const b2 = (await r2.json()) as { created: number; updated: number; failed: number };
   assert.equal(b2.created, 0);
   assert.equal(b2.failed, 1);
-  assert.equal(mapFailState.invoices.length, 2, 'Documents non-atomic REST insert before mapping failure');
+  assert.equal(mapFailState.invoices.length, 1, 'Atomic Migration 008 RPC leaves zero orphan invoice rows');
   assert.equal(mapFailState.source_mappings.some((m) => m.external_id === 'inv-ext-2'), false);
   assert.equal(mapFailState.sync_checkpoints.length, 0);
   assert.equal(mapFailState.sync_logs[0].records_created, 0);
@@ -3295,4 +3660,321 @@ test('Phase 2B.2: retry after partial issue writes is idempotent without duplica
     state.sync_checkpoints.find((c) => c.entity_type === 'receipt_vouchers')?.last_successful_checkpoint,
     '2026-12-19'
   );
+});
+
+test('edited_conflict preserves reason semantics and financial context', async () => {
+  const cases = [
+    {
+      label: 'known cancellation conflict',
+      rpcOverride: { reason: 'manual_edit_vs_cancel' },
+      expectedDescription: /cancelled in TallyPrime/,
+      expectedReason: 'manual_edit_vs_cancel',
+      expectedConflictType: 'manual_edit_vs_cancel',
+      expectedValue: 0,
+      expectedActual: 1000,
+      expectedError: /Cancelled voucher .* conflicts with manual edits/,
+    },
+    {
+      label: 'unknown conflict reason',
+      rpcOverride: { reason: 'future_conflict_type' },
+      expectedDescription: /unsupported edited-conflict reason/,
+      expectedReason: 'future_conflict_type',
+      expectedConflictType: 'unsupported',
+      expectedValue: null,
+      expectedActual: null,
+      expectedError: /edited-conflict response that requires review/,
+    },
+    {
+      label: 'missing conflict reason',
+      rpcOverride: {},
+      expectedDescription: /without a reason/,
+      expectedReason: 'missing',
+      expectedConflictType: 'unsupported',
+      expectedValue: null,
+      expectedActual: null,
+      expectedError: /edited-conflict response that requires review/,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const state = makeBaseState({ editedConflictResponse: { ...tc.rpcOverride } });
+    state.invoices[0].manually_edited_after_sync = true;
+    state.invoices[0].total_amount = 1000;
+    const handler = loadTallySyncHandler(() => state);
+
+    const res = await handler(
+      syncReq({
+        action: 'push_batch',
+        external_company_id: COMPANY_ID,
+        sync_log_id: SYNC_LOG_ID,
+        entity_type: 'sales_vouchers',
+        records: [
+          {
+            external_id: 'inv-ext-1',
+            invoice_number: 'INV-001',
+            customer_external_id: 'cust-ext-1',
+            customer_name: 'Acme Buyer',
+            invoice_date: '2026-12-01',
+            is_cancelled: true,
+            total_amount: 1000,
+            source_hash: 'cancelled-hash',
+          },
+        ],
+      })
+    );
+
+    assert.equal(res.status, 200, tc.label);
+    const body = (await res.clone().json()) as {
+      errors: Array<{ message: string }>;
+    };
+    assert.match(body.errors[0].message, tc.expectedError, tc.label);
+    const issue = state.reconciliation_issues.find((i) => i.issue_type === 'edited_conflict');
+    assert.ok(issue, tc.label);
+    assert.equal(issue.internal_record_id, 'inv-1', tc.label);
+    assert.match(String(issue.description), tc.expectedDescription, tc.label);
+    assert.equal(issue.expected_value ?? null, tc.expectedValue, tc.label);
+    assert.equal(issue.actual_value ?? null, tc.expectedActual, tc.label);
+    assert.equal((issue.details as Record<string, unknown>).reason, tc.expectedReason, tc.label);
+    assert.equal(
+      (issue.details as Record<string, unknown>).conflict_type,
+      tc.expectedConflictType,
+      tc.label
+    );
+  }
+});
+
+test('Migration 008: external_version staleness, unversioned rejection, hash conflict, and authorized reprocessing grants', async () => {
+  const recLogId = 'dddddddd-4444-4000-8000-000000000444';
+  const state = makeBaseState({
+    tally_reprocessing_grants: [
+      {
+        id: 'grant-1',
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        allowed_sync_type: 'reconciliation',
+        status: 'pending',
+      },
+    ],
+    reconciliation_issues: [
+      {
+        id: 'open-stale-issue',
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        sync_log_id: SYNC_LOG_ID,
+        issue_type: 'stale_version',
+        entity_type: 'invoice',
+        internal_record_id: 'inv-1',
+        external_id: 'inv-ext-1',
+        status: 'open',
+        description: 'Earlier stale version diagnostic',
+      },
+      {
+        id: 'other-connection-stale-issue',
+        business_id: BIZ_ID,
+        connection_id: OTHER_CONN_ID,
+        sync_log_id: 'log-other-connection',
+        issue_type: 'stale_version',
+        entity_type: 'invoice',
+        internal_record_id: 'inv-other-connection',
+        external_id: 'inv-ext-1',
+        status: 'open',
+        description: 'Stale diagnostic for another Tally connection',
+      },
+    ],
+  });
+  (state.source_mappings.find((m) => m.id === 'map-inv-1') as Record<string, unknown>).external_version = 100;
+  state.sync_logs.push({
+    id: recLogId,
+    business_id: BIZ_ID,
+    connection_id: CONN_ID,
+    sync_type: 'reconciliation',
+    status: 'running',
+    records_processed: 0,
+    records_created: 0,
+    records_updated: 0,
+    records_failed: 0,
+    error_details: [],
+  });
+  const handler = loadTallySyncHandler(() => state);
+
+  // 1. Negative external_version rejected in payload validator before RPC
+  const negRes = await handler(
+    syncReq({
+      action: 'push_batch',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      entity_type: 'sales_vouchers',
+      records: [
+        {
+          external_id: 'inv-ext-1',
+          invoice_number: 'INV-001',
+          customer_external_id: 'cust-ext-1',
+          customer_name: 'Acme Buyer',
+          invoice_date: '2026-12-01',
+          total_amount: 1200,
+          external_version: -5,
+          source_hash: 'neg-ver-hash',
+        },
+      ],
+    })
+  );
+  const negBody = (await negRes.json()) as { failed: number; errors: Array<{ message: string }> };
+  assert.equal(negBody.failed, 1);
+  assert.match(negBody.errors[0].message, /external_version/i);
+
+  // 2. Stale version (90 < 100) records a resolved diagnostic without failing or updating invoice
+  const staleRes = await handler(
+    syncReq({
+      action: 'push_batch',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      entity_type: 'sales_vouchers',
+      records: [
+        {
+          external_id: 'inv-ext-1',
+          invoice_number: 'INV-001',
+          customer_external_id: 'cust-ext-1',
+          customer_name: 'Acme Buyer',
+          invoice_date: '2026-12-01',
+          total_amount: 1200,
+          external_version: 90,
+          source_hash: 'stale-hash',
+        },
+      ],
+    })
+  );
+  const staleBody = (await staleRes.json()) as { failed: number; created: number; updated: number };
+  assert.equal(staleBody.failed, 0);
+  assert.equal(staleBody.created, 0);
+  assert.equal(staleBody.updated, 0);
+  const staleIssue = state.reconciliation_issues.find((i) => i.issue_type === 'stale_version');
+  assert.equal(Boolean(staleIssue), true);
+  assert.equal(staleIssue?.status, 'resolved');
+  assert.equal(
+    state.reconciliation_issues.filter(
+      (i) => i.issue_type === 'stale_version' && i.status === 'open'
+    ).length,
+    1
+  );
+  assert.equal(
+    state.reconciliation_issues.find((i) => i.id === 'open-stale-issue')?.status,
+    'resolved'
+  );
+  assert.equal(
+    state.reconciliation_issues.find((i) => i.id === 'other-connection-stale-issue')?.status,
+    'open'
+  );
+  assert.equal(staleIssue?.details?.incoming_version, 90);
+  assert.equal(staleIssue?.details?.stored_version, 100);
+
+  // 3. Unversioned payload when stored version = 100 records unversioned_payload
+  const unverRes = await handler(
+    syncReq({
+      action: 'push_batch',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      entity_type: 'sales_vouchers',
+      records: [
+        {
+          external_id: 'inv-ext-1',
+          invoice_number: 'INV-001',
+          customer_external_id: 'cust-ext-1',
+          customer_name: 'Acme Buyer',
+          invoice_date: '2026-12-01',
+          total_amount: 1200,
+          source_hash: 'unver-hash',
+        },
+      ],
+    })
+  );
+  assert.equal(((await unverRes.json()) as { failed: number }).failed, 1);
+  assert.equal(state.reconciliation_issues.some((i) => i.issue_type === 'unversioned_payload'), true);
+
+  // 4. Equal version (100) + changed hash without grant records version_hash_conflict
+  const vhcRes = await handler(
+    syncReq({
+      action: 'push_batch',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      entity_type: 'sales_vouchers',
+      records: [
+        {
+          external_id: 'inv-ext-1',
+          invoice_number: 'INV-001',
+          customer_external_id: 'cust-ext-1',
+          customer_name: 'Acme Buyer',
+          invoice_date: '2026-12-01',
+          total_amount: 1200,
+          external_version: 100,
+          source_hash: 'changed-hash-same-ver',
+        },
+      ],
+    })
+  );
+  assert.equal(((await vhcRes.json()) as { failed: number }).failed, 1);
+  assert.equal(state.reconciliation_issues.some((i) => i.issue_type === 'version_hash_conflict'), true);
+
+  // 5. Claim pending reprocessing grant via start_run('reconciliation') and reprocess equal version cleanly
+  const startRes = await handler(
+    syncReq({
+      action: 'start_run',
+      external_company_id: COMPANY_ID,
+      external_company_name: 'Acme Tally',
+      sync_type: 'reconciliation',
+    })
+  );
+  const startBody = (await startRes.json()) as { sync_log_id: string; reprocessing_grant_id: string | null };
+  assert.equal(startRes.status, 200);
+  assert.equal(startBody.reprocessing_grant_id, 'grant-1');
+
+  const reprocRes = await handler(
+    syncReq({
+      action: 'push_batch',
+      external_company_id: COMPANY_ID,
+      sync_log_id: startBody.sync_log_id,
+      entity_type: 'sales_vouchers',
+      records: [
+        {
+          external_id: 'inv-ext-1',
+          invoice_number: 'INV-001',
+          customer_external_id: 'cust-ext-1',
+          customer_name: 'Acme Buyer',
+          invoice_date: '2026-12-01',
+          total_amount: 1200,
+          external_version: 100,
+          source_hash: 'changed-hash-same-ver',
+        },
+      ],
+    })
+  );
+  const reprocBody = (await reprocRes.json()) as { updated: number; failed: number };
+  assert.equal(reprocBody.updated, 1);
+  assert.equal(reprocBody.failed, 0);
+  assert.equal(state.invoices[0].total_amount, 1200);
+});
+
+test('Migration 008 and Edge hardening static invariants', () => {
+  const migration = fs.readFileSync(
+    path.join(ROOT_DIR, 'supabase/migrations/20261217000008_service_role_and_invoice_integrity.sql'),
+    'utf8'
+  );
+  const edgeIndex = fs.readFileSync(
+    path.join(ROOT_DIR, 'supabase/functions/tally-sync/index.ts'),
+    'utf8'
+  );
+
+  assert.match(migration, /CREATE OR REPLACE FUNCTION private\.derive_invoice_status[\s\S]*?STABLE[\s\S]*?SECURITY DEFINER/);
+  assert.doesNotMatch(migration, /CREATE OR REPLACE FUNCTION private\.derive_invoice_status[\s\S]*?IMMUTABLE/);
+  assert.match(migration, /IF v_log\.status <> 'running'/);
+  assert.match(migration, /IF v_log\.status = v_status/);
+  assert.match(migration, /'status', 'conflict'/);
+  assert.match(edgeIndex, /case 'stale_ignored'/);
+  assert.match(edgeIndex, /status: 'resolved'/);
+  assert.doesNotMatch(
+    edgeIndex.slice(edgeIndex.indexOf("case 'stale_ignored'"), edgeIndex.indexOf("case 'unversioned_rejected'")),
+    /failed\+\+|errors\.push/
+  );
+  assert.match(edgeIndex, /conflictReason === 'manual_edit_vs_cancel'/);
+  assert.match(edgeIndex, /conflictReason \|\| 'missing'/);
+  assert.match(edgeIndex, /completeRes\.status === 'conflict'/);
 });

@@ -8,13 +8,10 @@ import {
 } from '../_shared/agentAuth.ts';
 import {
   classifyAllocationDiagnostics,
-  deriveInvoiceStatusFromDueDate,
-  DueDateStatus,
   InvoiceBalanceSnapshot,
   mergeProtectedFields,
   normalizeValidYmdDate,
   planReceiptAllocationResolution,
-  reconcileInvoiceDueDate,
   reconcileOpeningBalanceDecision,
   shouldSuppressResolvedConflict,
 } from './syncLogic.ts';
@@ -51,6 +48,7 @@ interface SalesVoucherPayload {
   total_amount: number;
   description?: string | null;
   is_cancelled?: boolean;
+  external_version?: number | null;
   source_hash: string;
 }
 
@@ -74,6 +72,39 @@ interface ReceiptVoucherPayload {
   is_cancelled?: boolean;
   allocations?: ReceiptAllocationPayload[];
   source_hash: string;
+}
+
+function resolveBoundCompany(
+  persistedCompanyId: string | null,
+  requestedCompanyId: unknown
+): { companyId: string } | { errorResponse: Response } {
+  const boundCompanyId = typeof persistedCompanyId === 'string' ? persistedCompanyId.trim() : '';
+  if (!boundCompanyId) {
+    return {
+      errorResponse: jsonResponse(
+        { error: 'Tally company selection required. Select a company in RecoverFlow Settings before syncing.' },
+        409
+      ),
+    };
+  }
+
+  if (requestedCompanyId !== undefined && requestedCompanyId !== null) {
+    if (typeof requestedCompanyId !== 'string') {
+      return { errorResponse: jsonResponse({ error: 'external_company_id must be a string' }, 400) };
+    }
+
+    const requested = requestedCompanyId.trim();
+    if (requested && requested !== boundCompanyId) {
+      return {
+        errorResponse: jsonResponse(
+          { error: 'Tally company mismatch. Re-select the authorized company in RecoverFlow Settings.' },
+          409
+        ),
+      };
+    }
+  }
+
+  return { companyId: boundCompanyId };
 }
 
 const ALLOWED_INCOMING_DUE_DATE_STATUSES = new Set<'actual' | 'estimated' | 'missing'>([
@@ -119,6 +150,7 @@ interface ValidatedSalesVoucher {
   description: string | null;
   isCancelled: boolean;
   incomingStatus: string | null;
+  externalVersion: number | null;
   sourceHash: string;
 }
 
@@ -237,6 +269,21 @@ function validateSalesVoucherPayload(rec: SalesVoucherPayload): ValidatedSalesVo
 
   const isCancelled = Boolean(rec.is_cancelled) || incomingStatus === 'cancelled';
 
+  let externalVersion: number | null = null;
+  if (rawRecord.external_version !== undefined && rawRecord.external_version !== null) {
+    const rawVer = rawRecord.external_version;
+    if (
+      typeof rawVer !== 'number' ||
+      !Number.isFinite(rawVer) ||
+      !Number.isInteger(rawVer) ||
+      rawVer < 0 ||
+      rawVer > Number.MAX_SAFE_INTEGER
+    ) {
+      throw new Error(`Invalid external_version for invoice ${invoiceNumber}: must be a non-negative integer`);
+    }
+    externalVersion = rawVer;
+  }
+
   return {
     externalId,
     invoiceNumber,
@@ -254,6 +301,7 @@ function validateSalesVoucherPayload(rec: SalesVoucherPayload): ValidatedSalesVo
     description: typeof rec.description === 'string' ? rec.description : null,
     isCancelled,
     incomingStatus,
+    externalVersion,
     sourceHash,
   };
 }
@@ -425,8 +473,10 @@ async function upsertOpenIssue(
     expected_value?: number | null;
     actual_value?: number | null;
     details?: Record<string, unknown>;
+    status?: 'open' | 'resolved';
   }
 ) {
+  const issueStatus = params.status || 'open';
   const { data: existing, error: lookupErr } = await supabaseAdmin
     .from('reconciliation_issues')
     .select('id')
@@ -434,7 +484,7 @@ async function upsertOpenIssue(
     .eq('issue_type', params.issue_type)
     .eq('entity_type', params.entity_type)
     .eq('external_id', params.external_id)
-    .eq('status', 'open')
+    .eq('status', issueStatus)
     .maybeSingle();
 
   if (lookupErr) throw lookupErr;
@@ -450,6 +500,10 @@ async function upsertOpenIssue(
         expected_value: params.expected_value ?? null,
         actual_value: params.actual_value ?? null,
         details: params.details || {},
+        status: issueStatus,
+        ...(issueStatus === 'resolved'
+          ? { resolved_at: new Date().toISOString() }
+          : {}),
       })
       .eq('id', existing.id)
       .eq('business_id', params.business_id);
@@ -470,7 +524,10 @@ async function upsertOpenIssue(
     expected_value: params.expected_value ?? null,
     actual_value: params.actual_value ?? null,
     details: params.details || {},
-    status: 'open',
+    status: issueStatus,
+    ...(issueStatus === 'resolved'
+      ? { resolved_at: new Date().toISOString() }
+      : {}),
   });
   if (insErr) throw insErr;
 }
@@ -480,9 +537,10 @@ async function resolveOpenIssue(
   businessId: string,
   issueType: string,
   entityType: string,
-  externalId: string
+  externalId: string,
+  connectionId?: string
 ) {
-  const { error } = await supabaseAdmin
+  let query = supabaseAdmin
     .from('reconciliation_issues')
     .update({ status: 'resolved', resolved_at: new Date().toISOString() })
     .eq('business_id', businessId)
@@ -490,6 +548,10 @@ async function resolveOpenIssue(
     .eq('entity_type', entityType)
     .eq('external_id', externalId)
     .eq('status', 'open');
+  if (connectionId) {
+    query = query.eq('connection_id', connectionId);
+  }
+  const { error } = await query;
   if (error) throw error;
 }
 
@@ -630,99 +692,46 @@ Deno.serve(async (req: Request) => {
     const action = String(body?.action || '');
 
     if (action === 'start_run') {
-      const companyId = String(body?.external_company_id || '');
-      const companyName = String(body?.external_company_name || '');
+      const companyBinding = resolveBoundCompany(connection.external_company_id, body?.external_company_id);
+      if ('errorResponse' in companyBinding) return companyBinding.errorResponse;
+      const companyId = companyBinding.companyId;
+      const companyName = connection.external_company_name?.trim() || companyId;
       const syncType = String(body?.sync_type || 'incremental');
 
-      if (connection.external_company_id && companyId && connection.external_company_id !== companyId) {
-        await upsertOpenIssue(supabaseAdmin, {
-          business_id: businessId,
-          connection_id: connectionId,
-          sync_log_id: null,
-          issue_type: 'unmatched_ledger',
-          entity_type: 'company',
-          external_id: companyId,
-          external_reference: companyName,
-          description: `Active Tally company changed from "${connection.external_company_name}" to "${companyName}". Sync paused until company binding is verified.`,
-        });
+      const { data: startData, error: startErr } = await supabaseAdmin.rpc('sync_start_run', {
+        p_business_id: businessId,
+        p_connection_id: connectionId,
+        p_agent_id: agent.id,
+        p_sync_type: syncType,
+        p_external_company_id: companyId || null,
+        p_external_company_name: companyName || null,
+      });
 
-        const { error: mismatchConnErr } = await supabaseAdmin
-          .from('integration_connections')
-          .update({
-            status: 'reconciliation_required',
-            last_error: `Tally company mismatch: expected ${connection.external_company_name}`,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', connectionId)
-          .eq('business_id', businessId);
+      if (startErr) {
+        return jsonResponse({ error: sanitizeErrorMessage(startErr, 'Failed to start sync run') }, 500);
+      }
 
-        if (mismatchConnErr) {
-          return jsonResponse({ error: 'Failed to update integration connection status' }, 500);
-        }
-
+      const startRes = (startData || {}) as Record<string, unknown>;
+      if (startRes.status === 'company_mismatch') {
         return jsonResponse({ error: 'Active Tally company mismatch. Sync paused for verification.' }, 409);
       }
-
-      const { data: logRow, error: logErr } = await supabaseAdmin
-        .from('sync_logs')
-        .insert({
-          business_id: businessId,
-          connection_id: connectionId,
-          agent_id: agent.id,
-          sync_type: syncType,
-          status: 'running',
-        })
-        .select('id')
-        .single();
-
-      if (logErr || !logRow) {
-        return jsonResponse({ error: 'Failed to create sync log' }, 500);
-      }
-
-      const { error: startConnErr } = await supabaseAdmin
-        .from('integration_connections')
-        .update({
-          status: 'syncing',
-          external_company_id: connection.external_company_id || companyId || null,
-          external_company_name: connection.external_company_name || companyName || null,
-          last_error: null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', connectionId)
-        .eq('business_id', businessId);
-
-      if (startConnErr) {
-        return jsonResponse({ error: 'Failed to update integration connection status' }, 500);
-      }
-
-      const { data: checkpoints, error: ckptReadErr } = await supabaseAdmin
-        .from('sync_checkpoints')
-        .select('entity_type, last_successful_checkpoint')
-        .eq('business_id', businessId)
-        .eq('connection_id', connectionId);
-
-      if (ckptReadErr) {
-        return jsonResponse({ error: 'Failed to load sync checkpoints' }, 500);
+      if (startRes.status !== 'ok' || typeof startRes.sync_log_id !== 'string') {
+        return jsonResponse({ error: 'Failed to initialize sync run' }, 500);
       }
 
       return jsonResponse({
-        sync_log_id: logRow.id,
-        checkpoints: checkpoints || [],
+        sync_log_id: startRes.sync_log_id,
+        reprocessing_grant_id: startRes.reprocessing_grant_id ?? null,
+        checkpoints: Array.isArray(startRes.checkpoints) ? startRes.checkpoints : [],
       });
     }
 
     if (action === 'push_batch') {
       const entityType = String(body?.entity_type || '');
-      const companyId = String(body?.external_company_id || connection.external_company_id || '');
+      const companyBinding = resolveBoundCompany(connection.external_company_id, body?.external_company_id);
+      if ('errorResponse' in companyBinding) return companyBinding.errorResponse;
+      const companyId = companyBinding.companyId;
       const records = Array.isArray(body?.records) ? body.records : [];
-
-      if (!companyId) {
-        return jsonResponse({ error: 'external_company_id is required' }, 400);
-      }
-
-      if (connection.external_company_id && connection.external_company_id !== companyId) {
-        return jsonResponse({ error: 'Cross-company batch rejected' }, 409);
-      }
 
       const syncLogCheck = await verifySyncLogOwnership(
         supabaseAdmin,
@@ -1307,44 +1316,224 @@ Deno.serve(async (req: Request) => {
               continue;
             }
 
-            const { data: invMap, error: invMapErr } = await supabaseAdmin
-              .from('source_mappings')
-              .select('id, internal_record_id, source_hash')
-              .eq('business_id', businessId)
-              .eq('connection_id', connectionId)
-              .eq('external_company_id', companyId)
-              .eq('entity_type', 'invoice')
-              .eq('external_id', v.externalId)
-              .maybeSingle();
-            if (invMapErr) throw invMapErr;
+            const { data: rpcData, error: rpcErr } = await supabaseAdmin.rpc('sync_upsert_tally_invoice', {
+              p_business_id: businessId,
+              p_connection_id: connectionId,
+              p_external_company_id: companyId,
+              p_external_id: v.externalId,
+              p_invoice_number: v.invoiceNumber,
+              p_customer_id: customerId,
+              p_invoice_date: v.invoiceDate,
+              p_due_date: v.dueDate,
+              p_due_date_status: v.dueDateStatus,
+              p_due_date_source: v.dueDateSource,
+              p_explicit_due_date_removed: v.explicitDueDateRemoved,
+              p_subtotal: v.subtotal,
+              p_discount: v.discount,
+              p_tax_amount: v.taxAmount,
+              p_total_amount: v.totalAmount,
+              p_description: v.description || 'TallyPrime Sales Voucher',
+              p_is_cancelled: v.isCancelled,
+              p_source_hash: v.sourceHash,
+              p_external_version: v.externalVersion,
+              p_sync_log_id: syncLogId,
+            });
 
-            if (invMap) {
-              if (invMap.source_hash === v.sourceHash) {
-                continue; // Idempotent no-op
+            if (rpcErr) throw rpcErr;
+
+            const rpcRes = (rpcData || {}) as Record<string, unknown>;
+            const outcome = typeof rpcRes.status === 'string' ? rpcRes.status : '';
+            const internalRecordId = typeof rpcRes.internal_record_id === 'string' ? rpcRes.internal_record_id : null;
+
+            switch (outcome) {
+              case 'noop':
+              case 'skipped_new_cancelled': {
+                break;
               }
+              case 'created': {
+                if (rpcRes.due_date_reliable === false && internalRecordId) {
+                  await upsertOpenIssue(supabaseAdmin, {
+                    business_id: businessId,
+                    connection_id: connectionId,
+                    sync_log_id: syncLogId,
+                    issue_type: 'missing_bill_details',
+                    entity_type: 'invoice',
+                    internal_record_id: internalRecordId,
+                    external_id: v.externalId,
+                    external_reference: v.invoiceNumber,
+                    description: `Voucher ${v.invoiceNumber} did not specify a bill due date in Tally; kept unknown and excluded from overdue aging.`,
+                  });
+                }
+                created++;
+                break;
+              }
+              case 'updated': {
+                if (!internalRecordId) throw new Error('sync_upsert_tally_invoice updated response missing internal_record_id');
+                const conflictsList = Array.isArray(rpcRes.conflicts)
+                  ? (rpcRes.conflicts as Array<{ field_name: string; previous_value: string | null; incoming_value: string | null }>)
+                  : [];
 
-              const { data: existingInv, error: existingInvErr } = await supabaseAdmin
-                .from('invoices')
-                .select('*')
-                .eq('id', invMap.internal_record_id)
-                .eq('business_id', businessId)
-                .maybeSingle();
-              if (existingInvErr) throw existingInvErr;
-              if (!existingInv) throw new Error('Mapped invoice record not found');
+                let hasPendingInvConflict = false;
+                for (const conf of conflictsList) {
+                  const active = await upsertFieldConflict(supabaseAdmin, {
+                    business_id: businessId,
+                    connection_id: connectionId,
+                    sync_log_id: syncLogId,
+                    entity_type: 'invoice',
+                    internal_record_id: internalRecordId,
+                    external_id: v.externalId,
+                    external_reference: v.invoiceNumber,
+                    field_name: conf.field_name,
+                    previous_value: conf.previous_value,
+                    incoming_value: conf.incoming_value,
+                  });
+                  if (active) hasPendingInvConflict = true;
+                }
 
-              // Cancelled invoices in RecoverFlow are immutable: never modify fields, reopen,
-              // or advance source_mappings.source_hash.
-              if (existingInv.status === 'cancelled') {
-                const reasonDesc = !v.isCancelled
-                  ? `Cancelled invoice ${existingInv.invoice_number} in RecoverFlow cannot be reopened or modified by active Tally voucher ${v.invoiceNumber}.`
-                  : `Cancelled invoice ${existingInv.invoice_number} in RecoverFlow is immutable and cannot be modified by Tally update ${v.invoiceNumber}.`;
+                if (hasPendingInvConflict) {
+                  await upsertOpenIssue(supabaseAdmin, {
+                    business_id: businessId,
+                    connection_id: connectionId,
+                    sync_log_id: syncLogId,
+                    issue_type: 'edited_conflict',
+                    entity_type: 'invoice',
+                    internal_record_id: internalRecordId,
+                    external_id: v.externalId,
+                    external_reference: v.invoiceNumber,
+                    description: `Invoice ${v.invoiceNumber} has protected manual edits (${conflictsList.map((c) => c.field_name).join(', ')}) conflicting with TallyPrime.`,
+                    expected_value: v.totalAmount,
+                    actual_value: typeof rpcRes.previous_total === 'number' ? rpcRes.previous_total : undefined,
+                  });
+                }
+
+                if (rpcRes.total_changed === true) {
+                  await upsertOpenIssue(supabaseAdmin, {
+                    business_id: businessId,
+                    connection_id: connectionId,
+                    sync_log_id: syncLogId,
+                    issue_type: 'changed_amount',
+                    entity_type: 'invoice',
+                    internal_record_id: internalRecordId,
+                    external_id: v.externalId,
+                    external_reference: v.invoiceNumber,
+                    description: `Invoice ${v.invoiceNumber} amount updated from ${String(rpcRes.previous_total ?? '')} to ${String(rpcRes.new_total ?? v.totalAmount)} per TallyPrime.`,
+                    expected_value: typeof rpcRes.new_total === 'number' ? rpcRes.new_total : v.totalAmount,
+                    actual_value: typeof rpcRes.previous_total === 'number' ? rpcRes.previous_total : undefined,
+                  });
+                }
+
+                if (typeof rpcRes.reconcile_note === 'string' && rpcRes.reconcile_note) {
+                  await upsertOpenIssue(supabaseAdmin, {
+                    business_id: businessId,
+                    connection_id: connectionId,
+                    sync_log_id: syncLogId,
+                    issue_type: 'missing_bill_details',
+                    entity_type: 'invoice',
+                    internal_record_id: internalRecordId,
+                    external_id: v.externalId,
+                    external_reference: v.invoiceNumber,
+                    description: `${v.invoiceNumber}: ${rpcRes.reconcile_note}`,
+                  });
+                } else if (rpcRes.due_date_reliable === true) {
+                  await resolveOpenIssue(supabaseAdmin, businessId, 'missing_bill_details', 'invoice', v.externalId);
+                }
+
+                updated++;
+                break;
+              }
+              case 'cancelled': {
                 await upsertOpenIssue(supabaseAdmin, {
                   business_id: businessId,
                   connection_id: connectionId,
                   sync_log_id: syncLogId,
-                  issue_type: existingInv.manually_edited_after_sync ? 'edited_conflict' : 'cancelled_voucher',
+                  issue_type: 'cancelled_voucher',
                   entity_type: 'invoice',
-                  internal_record_id: existingInv.id,
+                  internal_record_id: internalRecordId ?? undefined,
+                  external_id: v.externalId,
+                  external_reference: v.invoiceNumber,
+                  description: `Sales voucher ${v.invoiceNumber} was cancelled in TallyPrime.`,
+                });
+                updated++;
+                break;
+              }
+              case 'stale_ignored': {
+                await resolveOpenIssue(
+                  supabaseAdmin,
+                  businessId,
+                  'stale_version',
+                  'invoice',
+                  v.externalId,
+                  connectionId
+                );
+                await upsertOpenIssue(supabaseAdmin, {
+                  business_id: businessId,
+                  connection_id: connectionId,
+                  sync_log_id: syncLogId,
+                  issue_type: 'stale_version',
+                  entity_type: 'invoice',
+                  internal_record_id: internalRecordId ?? undefined,
+                  external_id: v.externalId,
+                  external_reference: v.invoiceNumber,
+                  description: `Invoice ${v.invoiceNumber} incoming Tally version (${String(rpcRes.incoming_version ?? '')}) is older than stored version (${String(rpcRes.stored_version ?? '')}); ignored.`,
+                  details: {
+                    incoming_version: rpcRes.incoming_version ?? null,
+                    stored_version: rpcRes.stored_version ?? null,
+                  },
+                  status: 'resolved',
+                });
+                break;
+              }
+              case 'unversioned_rejected': {
+                await upsertOpenIssue(supabaseAdmin, {
+                  business_id: businessId,
+                  connection_id: connectionId,
+                  sync_log_id: syncLogId,
+                  issue_type: 'unversioned_payload',
+                  entity_type: 'invoice',
+                  internal_record_id: internalRecordId ?? undefined,
+                  external_id: v.externalId,
+                  external_reference: v.invoiceNumber,
+                  description: `Invoice ${v.invoiceNumber} payload lacked external_version even though stored mapping tracks version ${String(rpcRes.stored_version ?? '')}.`,
+                });
+                failed++;
+                errors.push({
+                  external_id: v.externalId,
+                  message: `Unversioned Tally payload rejected for invoice ${v.invoiceNumber}`,
+                });
+                break;
+              }
+              case 'version_hash_conflict': {
+                await upsertOpenIssue(supabaseAdmin, {
+                  business_id: businessId,
+                  connection_id: connectionId,
+                  sync_log_id: syncLogId,
+                  issue_type: 'version_hash_conflict',
+                  entity_type: 'invoice',
+                  internal_record_id: internalRecordId ?? undefined,
+                  external_id: v.externalId,
+                  external_reference: v.invoiceNumber,
+                  description: `Invoice ${v.invoiceNumber} hash changed at unchanged Tally version (${String(rpcRes.external_version ?? '')}) without an active reprocessing grant.`,
+                });
+                failed++;
+                errors.push({
+                  external_id: v.externalId,
+                  message: `Version hash conflict for invoice ${v.invoiceNumber}`,
+                });
+                break;
+              }
+              case 'cancelled_immutable': {
+                const existingNum = typeof rpcRes.existing_invoice_number === 'string' ? rpcRes.existing_invoice_number : v.invoiceNumber;
+                const hasManual = Boolean(rpcRes.has_active_manual_conflict);
+                const reasonDesc = !v.isCancelled
+                  ? `Cancelled invoice ${existingNum} in RecoverFlow cannot be reopened or modified by active Tally voucher ${v.invoiceNumber}.`
+                  : `Cancelled invoice ${existingNum} in RecoverFlow is immutable and cannot be modified by Tally update ${v.invoiceNumber}.`;
+                await upsertOpenIssue(supabaseAdmin, {
+                  business_id: businessId,
+                  connection_id: connectionId,
+                  sync_log_id: syncLogId,
+                  issue_type: hasManual ? 'edited_conflict' : 'cancelled_voucher',
+                  entity_type: 'invoice',
+                  internal_record_id: internalRecordId ?? undefined,
                   external_id: v.externalId,
                   external_reference: v.invoiceNumber,
                   description: reasonDesc,
@@ -1354,388 +1543,118 @@ Deno.serve(async (req: Request) => {
                 failed++;
                 errors.push({
                   external_id: v.externalId,
-                  message: `Cancelled invoice ${existingInv.invoice_number} is immutable`,
+                  message: `Cancelled invoice ${existingNum} is immutable`,
                 });
-                continue;
+                break;
               }
-
-              if (v.isCancelled) {
-                if (existingInv.manually_edited_after_sync) {
-                  await upsertOpenIssue(supabaseAdmin, {
-                    business_id: businessId,
-                    connection_id: connectionId,
-                    sync_log_id: syncLogId,
-                    issue_type: 'edited_conflict',
-                    entity_type: 'invoice',
-                    internal_record_id: existingInv.id,
-                    external_id: v.externalId,
-                    external_reference: v.invoiceNumber,
-                    description: `Invoice ${v.invoiceNumber} was cancelled in TallyPrime, but has manual edits in RecoverFlow. Review required.`,
-                    expected_value: 0,
-                    actual_value: Number(existingInv.total_amount),
-                  });
-                  failed++;
-                  errors.push({
-                    external_id: v.externalId,
-                    message: `Cancelled voucher ${v.invoiceNumber} conflicts with manual edits`,
-                  });
-                  continue;
-                }
-                if (Number(existingInv.paid_amount) > 0) {
-                  await upsertOpenIssue(supabaseAdmin, {
-                    business_id: businessId,
-                    connection_id: connectionId,
-                    sync_log_id: syncLogId,
-                    issue_type: 'cancelled_voucher',
-                    entity_type: 'invoice',
-                    internal_record_id: existingInv.id,
-                    external_id: v.externalId,
-                    external_reference: v.invoiceNumber,
-                    description: `Sales voucher ${v.invoiceNumber} was cancelled in TallyPrime, but already has payments (${existingInv.paid_amount}) in RecoverFlow. Review required.`,
-                    expected_value: 0,
-                    actual_value: Number(existingInv.paid_amount),
-                  });
-                  failed++;
-                  errors.push({
-                    external_id: v.externalId,
-                    message: `Cannot cancel invoice ${v.invoiceNumber} with recorded payments`,
-                  });
-                  continue;
-                }
-
-                const { data: cancelledInv, error: cancelInvErr } = await supabaseAdmin
-                  .from('invoices')
-                  .update({
-                    tally_cancelled: true,
-                    status: 'cancelled',
-                    source_hash: v.sourceHash,
-                    updated_at: new Date().toISOString(),
-                  })
-                  .eq('id', existingInv.id)
-                  .eq('business_id', businessId)
-                  .select('id')
-                  .maybeSingle();
-                if (cancelInvErr) throw cancelInvErr;
-                if (!cancelledInv) throw new Error('Target invoice record not found');
-
-                await upsertOpenIssue(supabaseAdmin, {
-                  business_id: businessId,
-                  connection_id: connectionId,
-                  sync_log_id: syncLogId,
-                  issue_type: 'cancelled_voucher',
-                  entity_type: 'invoice',
-                  internal_record_id: existingInv.id,
-                  external_id: v.externalId,
-                  external_reference: v.invoiceNumber,
-                  description: `Sales voucher ${v.invoiceNumber} was cancelled in TallyPrime.`,
-                });
-
-                const { data: updatedInvMap, error: invMapUpdErr } = await supabaseAdmin
-                  .from('source_mappings')
-                  .update({ source_hash: v.sourceHash, last_synced_at: new Date().toISOString() })
-                  .eq('id', invMap.id)
-                  .eq('business_id', businessId)
-                  .eq('connection_id', connectionId)
-                  .select('id')
-                  .maybeSingle();
-                if (invMapUpdErr) throw invMapUpdErr;
-                if (!updatedInvMap) throw new Error('Source mapping record not found');
-                updated++;
-                continue;
-              }
-
-              const existingPaid = roundCurrency(Number(existingInv.paid_amount || 0));
-              if (!Number.isFinite(existingPaid) || existingPaid < 0) {
-                throw new Error(`Invalid existing paid_amount on invoice ${existingInv.invoice_number}`);
-              }
-
-              const incomingInvFields: Record<string, unknown> = {
-                invoice_number: v.invoiceNumber,
-                customer_id: customerId,
-                invoice_date: v.invoiceDate,
-                subtotal: v.subtotal,
-                discount: v.discount,
-                tax_amount: v.taxAmount,
-                total_amount: v.totalAmount,
-                description: v.description || 'TallyPrime Sales Voucher',
-              };
-
-              const merged = mergeProtectedFields(
-                existingInv as Record<string, unknown>,
-                incomingInvFields,
-                ['invoice_number', 'customer_id', 'invoice_date', 'subtotal', 'discount', 'tax_amount', 'total_amount', 'description'],
-                String(existingInv.source || 'tally')
-              );
-
-              const nextTotal =
-                'total_amount' in merged.updates
-                  ? roundCurrency(Number(merged.updates.total_amount))
-                  : roundCurrency(Number(existingInv.total_amount));
-
-              if ('total_amount' in merged.updates && nextTotal < existingPaid) {
-                await upsertOpenIssue(supabaseAdmin, {
-                  business_id: businessId,
-                  connection_id: connectionId,
-                  sync_log_id: syncLogId,
-                  issue_type: 'balance_mismatch',
-                  entity_type: 'invoice',
-                  internal_record_id: existingInv.id,
-                  external_id: v.externalId,
-                  external_reference: v.invoiceNumber,
-                  description: `Tally invoice ${v.invoiceNumber} total (${nextTotal}) is less than already-recorded payments (${existingPaid}) in RecoverFlow.`,
-                  expected_value: nextTotal,
-                  actual_value: existingPaid,
-                });
-                failed++;
-                errors.push({
-                  external_id: v.externalId,
-                  message: `Invoice ${v.invoiceNumber} total (${nextTotal}) is below paid_amount (${existingPaid})`,
-                });
-                continue;
-              }
-
-              const manualListInv = Array.isArray(existingInv.manually_edited_fields)
-                ? (existingInv.manually_edited_fields as string[])
-                : [];
-              const existingDueSourceMap =
-                existingInv.field_sources && typeof existingInv.field_sources === 'object'
-                  ? (existingInv.field_sources as Record<string, string>)
-                  : {};
-              const isDueDateProtected =
-                manualListInv.includes('due_date') ||
-                existingDueSourceMap.due_date === 'manual' ||
-                (String(existingInv.source || 'tally') !== 'tally' && Boolean(existingInv.due_date));
-
-              const dueDatePlan = reconcileInvoiceDueDate({
-                existingDueDate: (existingInv.due_date as string | null) ?? null,
-                existingStatus: ((existingInv.due_date_status as DueDateStatus) || 'unknown'),
-                existingSource: String(existingInv.due_date_source || 'unknown'),
-                isManuallyProtected: isDueDateProtected,
-                incomingDueDate: v.dueDate,
-                incomingStatus: v.dueDateStatus,
-                incomingSource: v.dueDateSource,
-                explicitRemoval: v.explicitDueDateRemoved,
-              });
-
-              const allConflicts = dueDatePlan.conflict
-                ? [...merged.conflicts, dueDatePlan.conflict]
-                : merged.conflicts;
-
-              let hasPendingInvConflict = false;
-              for (const conf of allConflicts) {
-                const active = await upsertFieldConflict(supabaseAdmin, {
-                  business_id: businessId,
-                  connection_id: connectionId,
-                  sync_log_id: syncLogId,
-                  entity_type: 'invoice',
-                  internal_record_id: existingInv.id,
-                  external_id: v.externalId,
-                  external_reference: v.invoiceNumber,
-                  field_name: conf.field_name,
-                  previous_value: conf.previous_value,
-                  incoming_value: conf.incoming_value,
-                });
-                if (active) hasPendingInvConflict = true;
-              }
-
-              if (hasPendingInvConflict) {
+              case 'edited_conflict': {
+                const conflictReason =
+                  typeof rpcRes.reason === 'string' && rpcRes.reason.trim()
+                    ? rpcRes.reason.trim()
+                    : null;
+                const isKnownCancellationConflict = conflictReason === 'manual_edit_vs_cancel';
+                const conflictDescription = isKnownCancellationConflict
+                  ? `Invoice ${v.invoiceNumber} was cancelled in TallyPrime, but has manual edits in RecoverFlow. Review required.`
+                  : conflictReason
+                    ? `Invoice ${v.invoiceNumber} returned an unsupported edited-conflict reason. Review required.`
+                    : `Invoice ${v.invoiceNumber} returned an edited conflict without a reason. Review required.`;
+                const existingTotal = typeof rpcRes.existing_total === 'number'
+                  ? rpcRes.existing_total
+                  : null;
                 await upsertOpenIssue(supabaseAdmin, {
                   business_id: businessId,
                   connection_id: connectionId,
                   sync_log_id: syncLogId,
                   issue_type: 'edited_conflict',
                   entity_type: 'invoice',
-                  internal_record_id: existingInv.id,
+                  internal_record_id: internalRecordId ?? undefined,
                   external_id: v.externalId,
                   external_reference: v.invoiceNumber,
-                  description: `Invoice ${v.invoiceNumber} has protected manual edits (${allConflicts.map((c) => c.field_name).join(', ')}) conflicting with TallyPrime.`,
-                  expected_value: v.totalAmount,
-                  actual_value: Number(existingInv.total_amount),
-                });
-              }
-
-              const nextFieldSources = { ...merged.nextFieldSources };
-              if (!isDueDateProtected) {
-                nextFieldSources.due_date =
-                  dueDatePlan.dueDate && (dueDatePlan.dueDateStatus === 'actual' || dueDatePlan.dueDateStatus === 'estimated')
-                    ? 'tally'
-                    : dueDatePlan.dueDateStatus;
-              }
-
-              const updatePayload: Record<string, unknown> = {
-                ...merged.updates,
-                field_sources: nextFieldSources,
-                source_hash: v.sourceHash,
-                updated_at: new Date().toISOString(),
-              };
-
-              // Ensure partial manual field protection cannot persist an arithmetic mismatch
-              const postSub = 'subtotal' in updatePayload ? roundCurrency(Number(updatePayload.subtotal)) : roundCurrency(Number(existingInv.subtotal ?? existingInv.total_amount));
-              const postDisc = 'discount' in updatePayload ? roundCurrency(Number(updatePayload.discount)) : roundCurrency(Number(existingInv.discount ?? 0));
-              const postTax = 'tax_amount' in updatePayload ? roundCurrency(Number(updatePayload.tax_amount)) : roundCurrency(Number(existingInv.tax_amount ?? 0));
-              if (
-                postDisc > postSub ||
-                Math.abs(roundCurrency(postSub - postDisc + postTax) - nextTotal) > 0.01
-              ) {
-                delete updatePayload.subtotal;
-                delete updatePayload.discount;
-                delete updatePayload.tax_amount;
-                delete updatePayload.total_amount;
-              }
-
-              if (dueDatePlan.changed) {
-                updatePayload.due_date = dueDatePlan.dueDate;
-                updatePayload.due_date_status = dueDatePlan.dueDateStatus;
-                updatePayload.due_date_source = dueDatePlan.dueDateSource;
-              }
-
-              const effectiveTotal =
-                'total_amount' in updatePayload
-                  ? roundCurrency(Number(updatePayload.total_amount))
-                  : roundCurrency(Number(existingInv.total_amount));
-
-              updatePayload.status = deriveInvoiceStatusFromDueDate({
-                totalAmount: effectiveTotal,
-                paidAmount: existingPaid,
-                dueDate: dueDatePlan.dueDate,
-                dueDateStatus: dueDatePlan.dueDateStatus,
-                isCancelled: false,
-              });
-
-              if ('total_amount' in updatePayload && Number(existingInv.total_amount) !== Number(updatePayload.total_amount)) {
-                await upsertOpenIssue(supabaseAdmin, {
-                  business_id: businessId,
-                  connection_id: connectionId,
-                  sync_log_id: syncLogId,
-                  issue_type: 'changed_amount',
-                  entity_type: 'invoice',
-                  internal_record_id: existingInv.id,
-                  external_id: v.externalId,
-                  external_reference: v.invoiceNumber,
-                  description: `Invoice ${v.invoiceNumber} amount updated from ${existingInv.total_amount} to ${updatePayload.total_amount} per TallyPrime.`,
-                  expected_value: Number(updatePayload.total_amount),
-                  actual_value: Number(existingInv.total_amount),
-                });
-              }
-
-              const { data: updatedInv, error: invUpdErr } = await supabaseAdmin
-                .from('invoices')
-                .update(updatePayload)
-                .eq('id', existingInv.id)
-                .eq('business_id', businessId)
-                .select('id')
-                .maybeSingle();
-              if (invUpdErr) throw invUpdErr;
-              if (!updatedInv) throw new Error('Target invoice record not found');
-
-              if (dueDatePlan.reconciliationNote) {
-                await upsertOpenIssue(supabaseAdmin, {
-                  business_id: businessId,
-                  connection_id: connectionId,
-                  sync_log_id: syncLogId,
-                  issue_type: 'missing_bill_details',
-                  entity_type: 'invoice',
-                  internal_record_id: existingInv.id,
-                  external_id: v.externalId,
-                  external_reference: v.invoiceNumber,
-                  description: `${v.invoiceNumber}: ${dueDatePlan.reconciliationNote}`,
-                });
-              } else if (
-                dueDatePlan.dueDate &&
-                (dueDatePlan.dueDateStatus === 'actual' || dueDatePlan.dueDateStatus === 'estimated')
-              ) {
-                await resolveOpenIssue(supabaseAdmin, businessId, 'missing_bill_details', 'invoice', v.externalId);
-              }
-
-              const { data: updatedInvMap, error: invMapUpdErr } = await supabaseAdmin
-                .from('source_mappings')
-                .update({ source_hash: v.sourceHash, last_synced_at: new Date().toISOString() })
-                .eq('id', invMap.id)
-                .eq('business_id', businessId)
-                .eq('connection_id', connectionId)
-                .select('id')
-                .maybeSingle();
-              if (invMapUpdErr) throw invMapUpdErr;
-              if (!updatedInvMap) throw new Error('Source mapping record not found');
-
-              updated++;
-            } else {
-              // Do not silently create brand-new cancelled invoices bypassing normal invoice lifecycle rules
-              if (v.isCancelled) {
-                continue;
-              }
-
-              const initialStatus = deriveInvoiceStatusFromDueDate({
-                totalAmount: v.totalAmount,
-                paidAmount: 0,
-                dueDate: v.dueDate,
-                dueDateStatus: v.dueDateStatus,
-                isCancelled: false,
-              });
-
-              const { data: newInv, error: invErr } = await supabaseAdmin
-                .from('invoices')
-                .insert({
-                  business_id: businessId,
-                  customer_id: customerId,
-                  invoice_number: v.invoiceNumber,
-                  invoice_date: v.invoiceDate,
-                  due_date: v.dueDate,
-                  due_date_status: v.dueDateStatus,
-                  due_date_source: v.dueDateSource,
-                  description: v.description || 'TallyPrime Sales Voucher',
-                  subtotal: v.subtotal,
-                  discount: v.discount,
-                  tax_amount: v.taxAmount,
-                  total_amount: v.totalAmount,
-                  paid_amount: 0,
-                  status: initialStatus,
-                  source: 'tally',
-                  external_id: v.externalId,
-                  source_hash: v.sourceHash,
-                  tally_cancelled: false,
-                  field_sources: {
-                    invoice_number: 'tally',
-                    customer_id: 'tally',
-                    invoice_date: 'tally',
-                    due_date: v.dueDate ? 'tally' : 'missing',
-                    total_amount: 'tally',
-                    description: 'tally',
+                  description: conflictDescription,
+                  ...(isKnownCancellationConflict && existingTotal !== null
+                    ? { expected_value: 0, actual_value: existingTotal }
+                    : {}),
+                  details: {
+                    reason: conflictReason || 'missing',
+                    conflict_type: isKnownCancellationConflict
+                      ? 'manual_edit_vs_cancel'
+                      : 'unsupported',
                   },
-                  manually_edited_fields: [],
-                })
-                .select('id')
-                .single();
-
-              if (invErr || !newInv) throw invErr || new Error('Insert invoice failed');
-
-              const { error: invMapInsErr } = await supabaseAdmin.from('source_mappings').insert({
-                business_id: businessId,
-                connection_id: connectionId,
-                entity_type: 'invoice',
-                external_company_id: companyId,
-                external_id: v.externalId,
-                external_reference: v.invoiceNumber,
-                internal_record_id: newInv.id,
-                source_hash: v.sourceHash,
-              });
-              if (invMapInsErr) throw invMapInsErr;
-
-              if (!v.dueDate) {
+                });
+                failed++;
+                errors.push({
+                  external_id: v.externalId,
+                  message: `Cancelled voucher ${v.invoiceNumber} conflicts with manual edits`,
+                });
+                break;
+              }
+              case 'has_payments': {
+                const paidVal = typeof rpcRes.paid_amount === 'number' ? rpcRes.paid_amount : undefined;
                 await upsertOpenIssue(supabaseAdmin, {
                   business_id: businessId,
                   connection_id: connectionId,
                   sync_log_id: syncLogId,
-                  issue_type: 'missing_bill_details',
+                  issue_type: 'cancelled_voucher',
                   entity_type: 'invoice',
-                  internal_record_id: newInv.id,
+                  internal_record_id: internalRecordId ?? undefined,
                   external_id: v.externalId,
                   external_reference: v.invoiceNumber,
-                  description: `Voucher ${v.invoiceNumber} did not specify a bill due date in Tally; kept unknown and excluded from overdue aging.`,
+                  description: `Sales voucher ${v.invoiceNumber} was cancelled in TallyPrime, but already has payments (${String(paidVal ?? '')}) in RecoverFlow. Review required.`,
+                  expected_value: 0,
+                  actual_value: paidVal,
                 });
+                failed++;
+                errors.push({
+                  external_id: v.externalId,
+                  message: `Cannot cancel invoice ${v.invoiceNumber} with recorded payments`,
+                });
+                break;
               }
-
-              created++;
+              case 'balance_conflict': {
+                const expTotal = typeof rpcRes.expected_total === 'number' ? rpcRes.expected_total : v.totalAmount;
+                const paidVal = typeof rpcRes.paid_amount === 'number' ? rpcRes.paid_amount : 0;
+                await upsertOpenIssue(supabaseAdmin, {
+                  business_id: businessId,
+                  connection_id: connectionId,
+                  sync_log_id: syncLogId,
+                  issue_type: 'balance_mismatch',
+                  entity_type: 'invoice',
+                  internal_record_id: internalRecordId ?? undefined,
+                  external_id: v.externalId,
+                  external_reference: v.invoiceNumber,
+                  description: `Tally invoice ${v.invoiceNumber} total (${expTotal}) is less than already-recorded payments (${paidVal}) in RecoverFlow.`,
+                  expected_value: expTotal,
+                  actual_value: paidVal,
+                });
+                failed++;
+                errors.push({
+                  external_id: v.externalId,
+                  message: `Invoice ${v.invoiceNumber} total (${expTotal}) is below paid_amount (${paidVal})`,
+                });
+                break;
+              }
+              case 'duplicate_invoice_number': {
+                await upsertOpenIssue(supabaseAdmin, {
+                  business_id: businessId,
+                  connection_id: connectionId,
+                  sync_log_id: syncLogId,
+                  issue_type: 'duplicate_voucher',
+                  entity_type: 'invoice',
+                  internal_record_id: internalRecordId ?? undefined,
+                  external_id: v.externalId,
+                  external_reference: v.invoiceNumber,
+                  description: `Invoice number ${v.invoiceNumber} collides with an existing invoice in RecoverFlow and could not be mapped automatically.`,
+                });
+                failed++;
+                errors.push({
+                  external_id: v.externalId,
+                  message: `Duplicate invoice number ${v.invoiceNumber} conflict`,
+                });
+                break;
+              }
+              default: {
+                throw new Error(`Unexpected sync_upsert_tally_invoice outcome: ${outcome || 'empty'}`);
+              }
             }
           } catch (e) {
             failed++;
@@ -2331,14 +2250,9 @@ Deno.serve(async (req: Request) => {
     }
 
     if (action === 'reconcile_missing') {
-      const companyId = String(body?.external_company_id || connection.external_company_id || '').trim();
-      if (!companyId) {
-        return jsonResponse({ error: 'external_company_id is required' }, 400);
-      }
-
-      if (connection.external_company_id && connection.external_company_id !== companyId) {
-        return jsonResponse({ error: 'Cross-company reconciliation rejected' }, 409);
-      }
+      const companyBinding = resolveBoundCompany(connection.external_company_id, body?.external_company_id);
+      if ('errorResponse' in companyBinding) return companyBinding.errorResponse;
+      const companyId = companyBinding.companyId;
 
       const syncLogCheck = await verifySyncLogOwnership(
         supabaseAdmin,
@@ -2683,7 +2597,6 @@ Deno.serve(async (req: Request) => {
 
     if (action === 'complete_run') {
       const ALLOWED_COMPLETE_STATUSES = new Set(['completed', 'partial', 'failed']);
-      const SAFE_FAILED_ERROR_MESSAGE = 'Tally sync failed. Check the local agent logs for details.';
 
       const syncLogId = typeof body?.sync_log_id === 'string' ? body.sync_log_id.trim() : '';
       if (!syncLogId) {
@@ -2697,75 +2610,35 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: 'Unsupported sync run status' }, 400);
       }
 
-      // Never trust or store caller-supplied body.error_message; use only the fixed safe message or null.
-      const sanitizedLastError = status === 'failed' ? SAFE_FAILED_ERROR_MESSAGE : null;
+      const { data: completeData, error: completeErr } = await supabaseAdmin.rpc('sync_complete_run', {
+        p_business_id: businessId,
+        p_connection_id: connectionId,
+        p_sync_log_id: syncLogId,
+        p_status: status,
+      });
 
-      const { data: updatedSyncLog, error: syncLogErr } = await supabaseAdmin
-        .from('sync_logs')
-        .update({
-          status,
-          completed_at: new Date().toISOString(),
-        })
-        .eq('id', syncLogId)
-        .eq('business_id', businessId)
-        .eq('connection_id', connectionId)
-        .select('id')
-        .maybeSingle();
-
-      if (syncLogErr) {
-        return jsonResponse({ error: 'Failed to update sync run log' }, 500);
+      if (completeErr) {
+        return jsonResponse({ error: sanitizeErrorMessage(completeErr, 'Failed to complete sync run') }, 500);
       }
-      if (!updatedSyncLog) {
+
+      const completeRes = (completeData || {}) as Record<string, unknown>;
+      if (completeRes.status === 'not_found') {
         return jsonResponse({ error: 'Sync run log not found' }, 404);
       }
-
-      const [issuesRes, conflictsRes] = await Promise.all([
-        supabaseAdmin
-          .from('reconciliation_issues')
-          .select('id', { count: 'exact', head: true })
-          .eq('business_id', businessId)
-          .eq('status', 'open'),
-        supabaseAdmin
-          .from('sync_field_conflicts')
-          .select('id', { count: 'exact', head: true })
-          .eq('business_id', businessId)
-          .eq('status', 'pending'),
-      ]);
-
-      if (issuesRes.error || conflictsRes.error) {
-        return jsonResponse({ error: 'Failed to verify reconciliation status' }, 500);
+      if (completeRes.status === 'conflict') {
+        return jsonResponse(
+          {
+            error: 'Sync run is already in a conflicting terminal state',
+            existing_status: completeRes.existing_status,
+          },
+          409
+        );
+      }
+      if (completeRes.status !== 'ok' || typeof completeRes.connection_status !== 'string') {
+        return jsonResponse({ error: 'Unexpected sync completion response' }, 500);
       }
 
-      const openIssuesCount = issuesRes.count || 0;
-      const pendingConflictsCount = conflictsRes.count || 0;
-
-      const nextConnStatus =
-        status === 'failed'
-          ? 'sync_failed'
-          : openIssuesCount + pendingConflictsCount > 0
-            ? 'reconciliation_required'
-            : 'connected';
-
-      const connUpdate: Record<string, unknown> = {
-        status: nextConnStatus,
-        last_error: sanitizedLastError,
-        updated_at: new Date().toISOString(),
-      };
-      if (status !== 'failed') {
-        connUpdate.last_sync_at = new Date().toISOString();
-      }
-
-      const { error: connErr } = await supabaseAdmin
-        .from('integration_connections')
-        .update(connUpdate)
-        .eq('id', connectionId)
-        .eq('business_id', businessId);
-
-      if (connErr) {
-        return jsonResponse({ error: 'Failed to update integration connection status' }, 500);
-      }
-
-      return jsonResponse({ ok: true, connection_status: nextConnStatus });
+      return jsonResponse({ ok: true, connection_status: completeRes.connection_status });
     }
 
     return jsonResponse({ error: `Unsupported action: ${action}` }, 400);
