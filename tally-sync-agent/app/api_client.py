@@ -1,13 +1,13 @@
 import json
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .retry_manager import NonRetryableError
 
 
 class ApiClientError(Exception):
-    """Raised onRecoverFlow backend communication errors."""
+    """Raised on RecoverFlow backend communication errors."""
 
 
 class RecoverFlowApiClient:
@@ -27,7 +27,13 @@ class RecoverFlowApiClient:
         self.timeout_seconds = timeout_seconds
         self._http_post_fn = http_post_fn
 
-    def _post(self, function_name: str, payload: Dict[str, Any], require_agent_auth: bool = True) -> Dict[str, Any]:
+    def _post(
+        self,
+        function_name: str,
+        payload: Dict[str, Any],
+        require_agent_auth: bool = True,
+        additional_non_retryable_statuses: Tuple[int, ...] = (),
+    ) -> Dict[str, Any]:
         url = f"{self.api_base_url}/{function_name}"
         headers: Dict[str, str] = {
             "Content-Type": "application/json",
@@ -53,7 +59,7 @@ class RecoverFlowApiClient:
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
-            if exc.code in (401, 403, 409):
+            if exc.code in (401, 403, 409) or exc.code in additional_non_retryable_statuses:
                 raise NonRetryableError(f"HTTP {exc.code}: {err_body}") from exc
             raise ApiClientError(f"HTTP {exc.code}: {err_body}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -130,6 +136,26 @@ class RecoverFlowApiClient:
                 "records": records,
                 "checkpoint": checkpoint,
             },
+        )
+
+    def reconcile_customer_balances(
+        self,
+        sync_log_id: str,
+        external_company_id: str,
+        records: List[Dict[str, Any]],
+        final_batch: bool = True,
+    ) -> Dict[str, Any]:
+        """Compare Tally closing balances after all ledger and voucher batches finish."""
+        return self._post(
+            "tally-sync",
+            {
+                "action": "reconcile_customer_balances",
+                "sync_log_id": sync_log_id,
+                "external_company_id": external_company_id,
+                "records": records,
+                "final_batch": final_batch,
+            },
+            additional_non_retryable_statuses=(400, 404, 405, 413, 415, 422),
         )
 
     def complete_sync_run(

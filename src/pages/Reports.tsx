@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Customer, Invoice, Payment } from '@/types/database';
-import { formatCurrency, formatDate, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '@/lib/formatters';
+import { formatCurrency, formatDate, getBusinessLocalDateStr, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate, isInvoiceOverdue } from '@/lib/formatters';
 import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -28,7 +28,8 @@ import {
 } from 'recharts';
 
 export const ReportsPage: React.FC = () => {
-  const { currentBusiness } = useAuth();
+  const { currentBusiness, settings } = useAuth();
+  const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [payments, setPayments] = useState<Payment[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -70,7 +71,7 @@ export const ReportsPage: React.FC = () => {
 
   // Customer-wise receivables ranking
   const customerReceivables = useMemo(() => {
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getBusinessLocalDateStr(businessTimeZone);
 
     const map = new Map<string, { customer: Customer; totalInvoiced: number; totalPaid: number; outstanding: number; overdue: number }>();
 
@@ -85,7 +86,7 @@ export const ReportsPage: React.FC = () => {
     });
 
     invoices.forEach((inv) => {
-      if (inv.status === 'cancelled') return;
+      if (inv.status === 'cancelled' || inv.status === 'draft') return;
       const entry = map.get(inv.customer_id);
       if (entry) {
         entry.totalInvoiced += Number(inv.total_amount);
@@ -93,7 +94,7 @@ export const ReportsPage: React.FC = () => {
         const rem = Number(inv.total_amount) - Number(inv.paid_amount);
         if (rem > 0) {
           entry.outstanding += rem;
-          if (hasReliableDueDate(inv) && inv.due_date! < todayStr) {
+          if (isInvoiceOverdue(inv, businessTimeZone, todayStr)) {
             entry.overdue += rem;
           }
         }
@@ -103,7 +104,7 @@ export const ReportsPage: React.FC = () => {
     return Array.from(map.values())
       .filter((item) => item.totalInvoiced > 0)
       .sort((a, b) => b.outstanding - a.outstanding);
-  }, [customers, invoices]);
+  }, [customers, invoices, businessTimeZone]);
 
   // Aging Summary calculation
   const agingSummary = useMemo(() => {
@@ -115,7 +116,7 @@ export const ReportsPage: React.FC = () => {
     let missingDueDate = 0;
 
     invoices.forEach((inv) => {
-      if (inv.status === 'cancelled' || inv.status === 'paid') return;
+      if (inv.status === 'cancelled' || inv.status === 'draft' || inv.status === 'paid') return;
       const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
       if (unpaid <= 0) return;
 
@@ -124,7 +125,7 @@ export const ReportsPage: React.FC = () => {
         return;
       }
 
-      const days = getInvoiceOverdueDays(inv);
+      const days = getInvoiceOverdueDays(inv, businessTimeZone);
       if (days <= 0) {
         currentAmt += unpaid;
       } else if (days <= 30) {
@@ -147,7 +148,7 @@ export const ReportsPage: React.FC = () => {
       missingDueDate,
       totalOutstanding: currentAmt + b1to30 + b31to60 + b61to90 + b90plus + missingDueDate,
     };
-  }, [invoices]);
+  }, [invoices, businessTimeZone]);
 
   // Monthly collection summary
   const monthlyCollections = useMemo(() => {
@@ -273,6 +274,7 @@ export const ReportsPage: React.FC = () => {
                       customers,
                       invoices,
                       payments,
+                      businessTimeZone,
                     });
                     exportSheetsToFile(sheets, 'Aging_Receivables_Report', 'xlsx');
                     toast.success('Aging report exported to Excel (.xlsx)');
@@ -290,7 +292,7 @@ export const ReportsPage: React.FC = () => {
                       .filter((i) => i.status !== 'cancelled' && Number(i.total_amount) - Number(i.paid_amount) > 0)
                       .map((i) => {
                         const reliable = hasReliableDueDate(i);
-                        const days = reliable ? getOverdueDays(i.due_date) : 0;
+                        const days = reliable ? getOverdueDays(i.due_date, businessTimeZone) : 0;
                         const bracket = !reliable ? (i.due_date_status === 'unknown' ? 'Unverified Due Date' : 'Missing Due Date') : days <= 0 ? 'Not Due' : days <= 30 ? '1-30 Days' : days <= 60 ? '31-60 Days' : days <= 90 ? '61-90 Days' : '90+ Days';
                         return [
                           i.invoice_number,
@@ -333,7 +335,7 @@ export const ReportsPage: React.FC = () => {
                       .map((inv) => {
                         const rem = Number(inv.total_amount) - Number(inv.paid_amount);
                         const reliable = hasReliableDueDate(inv);
-                        const days = reliable ? getOverdueDays(inv.due_date) : 0;
+                        const days = reliable ? getOverdueDays(inv.due_date, businessTimeZone) : 0;
                         return (
                           <tr key={inv.id} className="hover:bg-slate-50/70">
                             <td className="py-2.5 px-4 font-mono font-bold text-blue-600">

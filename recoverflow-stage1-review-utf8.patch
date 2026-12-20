@@ -1,0 +1,2394 @@
+diff --git a/src/lib/edge/__tests__/completeRun.test.ts b/src/lib/edge/__tests__/completeRun.test.ts
+index 9cd57cd..7747239 100644
+--- a/src/lib/edge/__tests__/completeRun.test.ts
++++ b/src/lib/edge/__tests__/completeRun.test.ts
+@@ -21,6 +21,7 @@ interface MockDbState {
+   reconciliation_issues: Array<Record<string, unknown>>;
+   sync_field_conflicts: Array<Record<string, unknown>>;
+   recordedUpdates: Array<{ table: string; payload: Record<string, unknown>; filters: FilterOp[] }>;
++  recordedRpcs?: Array<{ fn: string; args: Record<string, unknown> }>;
+   failOn?: {
+     syncLogsUpdate?: string;
+     reconciliationCount?: string;
+@@ -30,6 +31,58 @@ interface MockDbState {
+ 
+ function createMockSupabaseAdmin(state: MockDbState) {
+   return {
++    rpc(fn: string, args: Record<string, unknown>) {
++      if (!state.recordedRpcs) state.recordedRpcs = [];
++      state.recordedRpcs.push({ fn, args });
++      if (fn === 'sync_complete_run') {
++        if (state.failOn?.syncLogsUpdate) {
++          return Promise.resolve({ data: null, error: { message: state.failOn.syncLogsUpdate } });
++        }
++        if (state.failOn?.reconciliationCount) {
++          return Promise.resolve({ data: null, error: { message: state.failOn.reconciliationCount } });
++        }
++        if (state.failOn?.connectionsUpdate) {
++          return Promise.resolve({ data: null, error: { message: state.failOn.connectionsUpdate } });
++        }
++        const log = state.sync_logs.find(
++          (l) =>
++            l.id === args.p_sync_log_id &&
++            l.business_id === args.p_business_id &&
++            l.connection_id === args.p_connection_id
++        );
++        const conn = state.integration_connections.find(
++          (c) => c.id === args.p_connection_id && c.business_id === args.p_business_id
++        );
++        if (!log || !conn) {
++          return Promise.resolve({ data: { status: 'not_found' }, error: null });
++        }
++        const runStatus = String(args.p_status || '');
++        log.status = runStatus;
++        log.completed_at = new Date().toISOString();
++        const openIssues = state.reconciliation_issues.filter(
++          (r) => r.business_id === args.p_business_id && r.status === 'open'
++        ).length;
++        const pendingConflicts = state.sync_field_conflicts.filter(
++          (r) => r.business_id === args.p_business_id && r.status === 'pending'
++        ).length;
++        const nextConnStatus =
++          runStatus === 'failed'
++            ? 'sync_failed'
++            : openIssues + pendingConflicts > 0
++              ? 'reconciliation_required'
++              : 'connected';
++        conn.status = nextConnStatus;
++        conn.last_error =
++          runStatus === 'failed' ? 'Tally sync failed. Check the local agent logs for details.' : null;
++        if (runStatus !== 'failed') conn.last_sync_at = new Date().toISOString();
++        conn.updated_at = new Date().toISOString();
++        return Promise.resolve({
++          data: { status: 'ok', connection_status: nextConnStatus },
++          error: null,
++        });
++      }
++      return Promise.resolve({ data: null, error: { message: `Unexpected RPC: ${fn}` } });
++    },
+     from(table: string) {
+       const filters: FilterOp[] = [];
+       let action: 'select' | 'update' = 'select';
+@@ -452,16 +505,11 @@ test('complete_run preserves strict business_id and connection_id scoping and sa
+   assert.equal(state.integration_connections[0].status, 'connected');
+   assert.equal(state.integration_connections[0].last_error, null);
+ 
+-  const syncLogUpdate = state.recordedUpdates.find((u) => u.table === 'sync_logs');
+-  assert.ok(syncLogUpdate);
+-  assert.ok(syncLogUpdate.filters.some((f) => f.col === 'id' && f.val === 'log-1'));
+-  assert.ok(syncLogUpdate.filters.some((f) => f.col === 'business_id' && f.val === 'biz-1'));
+-  assert.ok(syncLogUpdate.filters.some((f) => f.col === 'connection_id' && f.val === 'conn-1'));
+-
+-  const connUpdate = state.recordedUpdates.find((u) => u.table === 'integration_connections');
+-  assert.ok(connUpdate);
+-  assert.ok(connUpdate.filters.some((f) => f.col === 'id' && f.val === 'conn-1'));
+-  assert.ok(connUpdate.filters.some((f) => f.col === 'business_id' && f.val === 'biz-1'));
++  const rpcCall = state.recordedRpcs?.find((r) => r.fn === 'sync_complete_run');
++  assert.ok(rpcCall);
++  assert.equal(rpcCall.args.p_sync_log_id, 'log-1');
++  assert.equal(rpcCall.args.p_business_id, 'biz-1');
++  assert.equal(rpcCall.args.p_connection_id, 'conn-1');
+ 
+   // 2. DB errors return HTTP 500 without leaking raw Postgres details
+   state = createFixtureState({
+@@ -469,12 +517,13 @@ test('complete_run preserves strict business_id and connection_id scoping and sa
+   });
+   const syncErrResp = await invokeCompleteRun(handler, { sync_log_id: 'log-1', status: 'completed' });
+   assert.equal(syncErrResp.status, 500);
+-  assert.equal(syncErrResp.json.error, 'Failed to update sync run log');
++  assert.equal(String(syncErrResp.json.error).includes('permission denied'), false);
++  assert.equal(String(syncErrResp.json.error).includes('sync_logs'), false);
+ 
+   state = createFixtureState({
+     failOn: { connectionsUpdate: 'violates constraint "integration_connections_pkey" on postgres' },
+   });
+   const connErrResp = await invokeCompleteRun(handler, { sync_log_id: 'log-1', status: 'failed' });
+   assert.equal(connErrResp.status, 500);
+-  assert.equal(connErrResp.json.error, 'Failed to update integration connection status');
++  assert.equal(String(connErrResp.json.error).includes('integration_connections_pkey'), false);
+ });
+diff --git a/src/lib/edge/__tests__/tallySyncP0.test.ts b/src/lib/edge/__tests__/tallySyncP0.test.ts
+index 4c8aa5d..4cf5542 100644
+--- a/src/lib/edge/__tests__/tallySyncP0.test.ts
++++ b/src/lib/edge/__tests__/tallySyncP0.test.ts
+@@ -65,10 +65,12 @@ interface MockDbState {
+   source_mappings: Array<Record<string, unknown>>;
+   reconciliation_issues: Array<Record<string, unknown>>;
+   sync_field_conflicts: Array<Record<string, unknown>>;
++  tally_reprocessing_grants?: Array<Record<string, unknown>>;
+   recordedQueries: Array<{ table: string; action: string; filters: FilterOp[]; payload?: unknown }>;
+   recordedRpcs: Array<{ fn: string; args: Record<string, unknown> }>;
+   failOn?: {
+     invoicesSelect?: string;
++    invoicesInsert?: string;
+     invoicesUpdate?: string;
+     customersUpdate?: string;
+     openingBalancesInsert?: string;
+@@ -79,6 +81,7 @@ interface MockDbState {
+     sourceMappingsSelectOnCall?: number;
+     sourceMappingsSelectFailForEntity?: 'invoice' | 'payment';
+     sourceMappingsInsert?: string;
++    sourceMappingsUpdate?: string;
+     syncCheckpointsUpsert?: string;
+     syncLogsUpdate?: string;
+     reconciliationIssuesSelect?: string;
+@@ -195,6 +198,319 @@ function createMockSupabaseAdmin(state: MockDbState, nextSeq = () => Math.floor(
+           error: null,
+         });
+       }
++      if (fn === 'sync_start_run') {
++        const conn = state.integration_connections.find(
++          (c) => c.id === args.p_connection_id && c.business_id === args.p_business_id
++        );
++        if (!conn) return Promise.resolve({ data: null, error: { message: 'Connection not found' } });
++        const extCoId = typeof args.p_external_company_id === 'string' ? args.p_external_company_id.trim() : '';
++        if (conn.external_company_id && extCoId && conn.external_company_id !== extCoId) {
++          return Promise.resolve({ data: { status: 'company_mismatch' }, error: null });
++        }
++        const newLogId = `log-start-${nextSeq()}`;
++        const syncType = String(args.p_sync_type || 'incremental');
++        state.sync_logs.push({
++          id: newLogId,
++          business_id: args.p_business_id,
++          connection_id: args.p_connection_id,
++          agent_id: args.p_agent_id,
++          sync_type: syncType,
++          status: 'running',
++          records_processed: 0,
++          records_created: 0,
++          records_updated: 0,
++          records_failed: 0,
++        });
++        let claimedGrantId: string | null = null;
++        if (syncType === 'reconciliation' || syncType === 'manual') {
++          const grant = (state.tally_reprocessing_grants || []).find(
++            (g) =>
++              g.business_id === args.p_business_id &&
++              g.connection_id === args.p_connection_id &&
++              g.status === 'pending' &&
++              g.allowed_sync_type === syncType
++          );
++          if (grant) {
++            grant.status = 'active';
++            grant.sync_log_id = newLogId;
++            claimedGrantId = String(grant.id);
++          }
++        }
++        conn.status = 'syncing';
++        conn.last_error = null;
++        const checkpoints = state.sync_checkpoints.filter(
++          (c) => c.business_id === args.p_business_id && c.connection_id === args.p_connection_id
++        );
++        return Promise.resolve({
++          data: { status: 'ok', sync_log_id: newLogId, reprocessing_grant_id: claimedGrantId, checkpoints },
++          error: null,
++        });
++      }
++      if (fn === 'sync_complete_run') {
++        if (state.failOn?.syncLogsUpdate) {
++          return Promise.resolve({ data: null, error: { message: state.failOn.syncLogsUpdate } });
++        }
++        const log = state.sync_logs.find(
++          (l) =>
++            l.id === args.p_sync_log_id &&
++            l.business_id === args.p_business_id &&
++            l.connection_id === args.p_connection_id
++        );
++        if (!log) return Promise.resolve({ data: { status: 'not_found' }, error: null });
++        log.status = args.p_status;
++        return Promise.resolve({ data: { status: 'ok', connection_status: 'connected' }, error: null });
++      }
++      if (fn === 'sync_upsert_tally_invoice') {
++        const extId = String(args.p_external_id || '').trim();
++        const extCo = String(args.p_external_company_id || '').trim();
++        const invNum = String(args.p_invoice_number || '').trim();
++        const incomingVer = args.p_external_version === null || args.p_external_version === undefined
++          ? null
++          : Number(args.p_external_version);
++        const existingMap = state.source_mappings.find(
++          (m) =>
++            m.business_id === args.p_business_id &&
++            m.connection_id === args.p_connection_id &&
++            String(m.external_company_id || '').trim() === extCo &&
++            m.entity_type === 'invoice' &&
++            String(m.external_id || '').trim() === extId
++        );
++
++        if (existingMap) {
++          const existingInv = state.invoices.find(
++            (i) => i.id === existingMap.internal_record_id && i.business_id === args.p_business_id
++          );
++          if (state.onAfterSelect) {
++            state.onAfterSelect('invoices', existingInv ? [existingInv] : []);
++          }
++          const refreshedMap = state.source_mappings.find((m) => m.id === existingMap.id);
++          const refreshedInv = state.invoices.find(
++            (i) => i.id === existingMap.internal_record_id && i.business_id === args.p_business_id
++          );
++          if (!refreshedMap || !refreshedInv) {
++            return Promise.resolve({ data: null, error: { message: 'Target invoice or mapping record not found' } });
++          }
++
++          if (state.failOn?.invoicesUpdate) {
++            return Promise.resolve({ data: null, error: { message: state.failOn.invoicesUpdate } });
++          }
++          if (state.failOn?.sourceMappingsUpdate) {
++            return Promise.resolve({ data: null, error: { message: state.failOn.sourceMappingsUpdate } });
++          }
++
++          const storedVer =
++            refreshedMap.external_version === null || refreshedMap.external_version === undefined
++              ? null
++              : Number(refreshedMap.external_version);
++          let reprocessOk = false;
++
++          if (storedVer !== null) {
++            if (incomingVer === null) {
++              return Promise.resolve({
++                data: { status: 'unversioned_rejected', internal_record_id: refreshedInv.id, stored_version: storedVer },
++                error: null,
++              });
++            }
++            if (incomingVer < storedVer) {
++              return Promise.resolve({
++                data: {
++                  status: 'stale_ignored',
++                  internal_record_id: refreshedInv.id,
++                  stored_version: storedVer,
++                  incoming_version: incomingVer,
++                },
++                error: null,
++              });
++            }
++            if (incomingVer === storedVer) {
++              if (refreshedMap.source_hash === args.p_source_hash) {
++                return Promise.resolve({ data: { status: 'noop', internal_record_id: refreshedInv.id }, error: null });
++              }
++              const log = state.sync_logs.find((l) => l.id === args.p_sync_log_id && l.status === 'running');
++              const activeGrant = log
++                ? (state.tally_reprocessing_grants || []).find(
++                    (g) =>
++                      g.business_id === args.p_business_id &&
++                      g.connection_id === args.p_connection_id &&
++                      g.sync_log_id === args.p_sync_log_id &&
++                      g.status === 'active' &&
++                      g.allowed_sync_type === log.sync_type
++                  )
++                : null;
++              if (!activeGrant) {
++                return Promise.resolve({
++                  data: {
++                    status: 'version_hash_conflict',
++                    internal_record_id: refreshedInv.id,
++                    external_version: storedVer,
++                  },
++                  error: null,
++                });
++              }
++              reprocessOk = true;
++            }
++          } else if (incomingVer === null && refreshedMap.source_hash === args.p_source_hash) {
++            return Promise.resolve({ data: { status: 'noop', internal_record_id: refreshedInv.id }, error: null });
++          }
++
++          if (refreshedInv.status === 'cancelled') {
++            return Promise.resolve({
++              data: {
++                status: 'cancelled_immutable',
++                internal_record_id: refreshedInv.id,
++                existing_invoice_number: refreshedInv.invoice_number,
++                has_active_manual_conflict: Boolean(refreshedInv.manually_edited_after_sync),
++              },
++              error: null,
++            });
++          }
++
++          if (args.p_is_cancelled) {
++            if (refreshedInv.manually_edited_after_sync) {
++              return Promise.resolve({
++                data: {
++                  status: 'edited_conflict',
++                  internal_record_id: refreshedInv.id,
++                  existing_total: Number(refreshedInv.total_amount),
++                },
++                error: null,
++              });
++            }
++            if (Number(refreshedInv.paid_amount || 0) > 0) {
++              return Promise.resolve({
++                data: {
++                  status: 'has_payments',
++                  internal_record_id: refreshedInv.id,
++                  paid_amount: Number(refreshedInv.paid_amount),
++                },
++                error: null,
++              });
++            }
++            refreshedInv.tally_cancelled = true;
++            refreshedInv.status = 'cancelled';
++            refreshedInv.source_hash = args.p_source_hash;
++            refreshedMap.source_hash = args.p_source_hash;
++            if (incomingVer !== null) refreshedMap.external_version = incomingVer;
++            if (reprocessOk) refreshedMap.last_reprocessed_at = new Date().toISOString();
++            return Promise.resolve({ data: { status: 'cancelled', internal_record_id: refreshedInv.id }, error: null });
++          }
++
++          const paid = Math.round(Number(refreshedInv.paid_amount || 0) * 100) / 100;
++          const prevTot = Math.round(Number(refreshedInv.total_amount) * 100) / 100;
++          const nextTot = Math.round(Number(args.p_total_amount) * 100) / 100;
++          if (nextTot < paid) {
++            return Promise.resolve({
++              data: {
++                status: 'balance_conflict',
++                internal_record_id: refreshedInv.id,
++                expected_total: nextTot,
++                paid_amount: paid,
++              },
++              error: null,
++            });
++          }
++
++          const dueStatus = args.p_due_date_status === 'missing' || !args.p_due_date ? 'missing' : String(args.p_due_date_status);
++          const dueReliable = dueStatus === 'actual' || dueStatus === 'estimated';
++          const nextStatus = paid >= nextTot ? 'paid' : paid > 0 ? 'partially_paid' : 'unpaid';
++
++          refreshedInv.invoice_number = invNum;
++          refreshedInv.customer_id = args.p_customer_id;
++          refreshedInv.invoice_date = args.p_invoice_date;
++          refreshedInv.due_date = dueReliable ? args.p_due_date : null;
++          refreshedInv.due_date_status = dueStatus;
++          refreshedInv.due_date_source = dueReliable ? args.p_due_date_source : 'missing';
++          refreshedInv.subtotal = args.p_subtotal;
++          refreshedInv.discount = args.p_discount;
++          refreshedInv.tax_amount = args.p_tax_amount;
++          refreshedInv.total_amount = nextTot;
++          refreshedInv.description = args.p_description;
++          refreshedInv.status = nextStatus;
++          refreshedInv.source_hash = args.p_source_hash;
++          refreshedMap.source_hash = args.p_source_hash;
++          if (incomingVer !== null) refreshedMap.external_version = incomingVer;
++          if (reprocessOk) refreshedMap.last_reprocessed_at = new Date().toISOString();
++
++          return Promise.resolve({
++            data: {
++              status: 'updated',
++              internal_record_id: refreshedInv.id,
++              conflicts: [],
++              total_changed: nextTot !== prevTot,
++              previous_total: prevTot,
++              new_total: nextTot,
++              due_date_reliable: dueReliable,
++              reconcile_note: dueReliable ? null : 'No reliable bill due date available from Tally; excluded from overdue aging.',
++            },
++            error: null,
++          });
++        }
++
++        // New invoice path
++        if (state.failOn?.invoicesInsert) {
++          return Promise.resolve({ data: null, error: { message: state.failOn.invoicesInsert } });
++        }
++        if (state.failOn?.sourceMappingsInsert) {
++          return Promise.resolve({ data: null, error: { message: state.failOn.sourceMappingsInsert } });
++        }
++        if (args.p_is_cancelled) {
++          return Promise.resolve({ data: { status: 'skipped_new_cancelled' }, error: null });
++        }
++        const dupInv = state.invoices.find(
++          (i) =>
++            i.business_id === args.p_business_id &&
++            String(i.invoice_number || '').toLowerCase() === invNum.toLowerCase() &&
++            i.status !== 'cancelled'
++        );
++        if (dupInv) {
++          return Promise.resolve({
++            data: { status: 'duplicate_invoice_number', conflicting_invoice_id: dupInv.id },
++            error: null,
++          });
++        }
++        const newInvId = `inv-rpc-${nextSeq()}`;
++        const dueStatus = args.p_due_date_status === 'missing' || !args.p_due_date ? 'missing' : String(args.p_due_date_status);
++        const dueReliable = dueStatus === 'actual' || dueStatus === 'estimated';
++        const nextTot = Math.round(Number(args.p_total_amount) * 100) / 100;
++        const initStatus = nextTot <= 0 ? 'paid' : 'unpaid';
++        state.invoices.push({
++          id: newInvId,
++          business_id: args.p_business_id,
++          customer_id: args.p_customer_id,
++          invoice_number: invNum,
++          invoice_date: args.p_invoice_date,
++          due_date: dueReliable ? args.p_due_date : null,
++          due_date_status: dueStatus,
++          due_date_source: dueReliable ? args.p_due_date_source : 'missing',
++          subtotal: args.p_subtotal,
++          discount: args.p_discount,
++          tax_amount: args.p_tax_amount,
++          total_amount: nextTot,
++          paid_amount: 0,
++          status: initStatus,
++          source: 'tally',
++          external_id: extId,
++          source_hash: args.p_source_hash,
++          tally_cancelled: false,
++          manually_edited_fields: [],
++        });
++        state.source_mappings.push({
++          id: `map-inv-${nextSeq()}`,
++          business_id: args.p_business_id,
++          connection_id: args.p_connection_id,
++          entity_type: 'invoice',
++          external_company_id: extCo,
++          external_id: extId,
++          external_reference: invNum,
++          internal_record_id: newInvId,
++          source_hash: args.p_source_hash,
++          external_version: incomingVer,
++        });
++        return Promise.resolve({
++          data: { status: 'created', internal_record_id: newInvId, due_date_reliable: dueReliable },
++          error: null,
++        });
++      }
+       return Promise.resolve({ data: null, error: { message: `Unexpected RPC ${fn}` } });
+     },
+     from(table: string) {
+@@ -892,10 +1208,8 @@ test('failed entity write or source_mapping insert does not advance source_hash,
+   assert.equal(invFailState.sync_logs[0].records_updated, 0);
+   assert.equal(invFailState.sync_logs[0].records_failed, 1);
+ 
+-  // 2. source_mappings insert fails on new invoice -> created = 0, failed = 1, checkpoint NOT saved.
+-  // Note: because Edge Function REST calls are not wrapped in a Postgres RPC transaction (deferred
+-  // to Migration 008), the invoice row itself is created before source_mappings fails (orphan row),
+-  // so no compensating delete is attempted and the batch reports failed=1 without marking success.
++  // 2. source_mappings insert fails atomically inside Migration 008 sync_upsert_tally_invoice RPC ->
++  // zero orphan invoice row created, created = 0, failed = 1, checkpoint NOT saved.
+   const mapFailState = makeBaseState({ failOn: { sourceMappingsInsert: 'unique violation' } });
+   const h2 = loadTallySyncHandler(() => mapFailState);
+ 
+@@ -925,7 +1239,7 @@ test('failed entity write or source_mapping insert does not advance source_hash,
+   const b2 = (await r2.json()) as { created: number; updated: number; failed: number };
+   assert.equal(b2.created, 0);
+   assert.equal(b2.failed, 1);
+-  assert.equal(mapFailState.invoices.length, 2, 'Documents non-atomic REST insert before mapping failure');
++  assert.equal(mapFailState.invoices.length, 1, 'Atomic Migration 008 RPC leaves zero orphan invoice rows');
+   assert.equal(mapFailState.source_mappings.some((m) => m.external_id === 'inv-ext-2'), false);
+   assert.equal(mapFailState.sync_checkpoints.length, 0);
+   assert.equal(mapFailState.sync_logs[0].records_created, 0);
+@@ -3296,3 +3610,166 @@ test('Phase 2B.2: retry after partial issue writes is idempotent without duplica
+     '2026-12-19'
+   );
+ });
++
++test('Migration 008: external_version staleness, unversioned rejection, hash conflict, and authorized reprocessing grants', async () => {
++  const recLogId = 'dddddddd-4444-4000-8000-000000000444';
++  const state = makeBaseState({
++    tally_reprocessing_grants: [
++      {
++        id: 'grant-1',
++        business_id: BIZ_ID,
++        connection_id: CONN_ID,
++        allowed_sync_type: 'reconciliation',
++        status: 'pending',
++      },
++    ],
++  });
++  (state.source_mappings.find((m) => m.id === 'map-inv-1') as Record<string, unknown>).external_version = 100;
++  state.sync_logs.push({
++    id: recLogId,
++    business_id: BIZ_ID,
++    connection_id: CONN_ID,
++    sync_type: 'reconciliation',
++    status: 'running',
++    records_processed: 0,
++    records_created: 0,
++    records_updated: 0,
++    records_failed: 0,
++    error_details: [],
++  });
++  const handler = loadTallySyncHandler(() => state);
++
++  // 1. Negative external_version rejected in payload validator before RPC
++  const negRes = await handler(
++    syncReq({
++      action: 'push_batch',
++      external_company_id: COMPANY_ID,
++      sync_log_id: SYNC_LOG_ID,
++      entity_type: 'sales_vouchers',
++      records: [
++        {
++          external_id: 'inv-ext-1',
++          invoice_number: 'INV-001',
++          customer_external_id: 'cust-ext-1',
++          customer_name: 'Acme Buyer',
++          invoice_date: '2026-12-01',
++          total_amount: 1200,
++          external_version: -5,
++          source_hash: 'neg-ver-hash',
++        },
++      ],
++    })
++  );
++  const negBody = (await negRes.json()) as { failed: number; errors: Array<{ message: string }> };
++  assert.equal(negBody.failed, 1);
++  assert.match(negBody.errors[0].message, /external_version/i);
++
++  // 2. Stale version (90 < 100) records stale_version issue and fails without updating invoice
++  const staleRes = await handler(
++    syncReq({
++      action: 'push_batch',
++      external_company_id: COMPANY_ID,
++      sync_log_id: SYNC_LOG_ID,
++      entity_type: 'sales_vouchers',
++      records: [
++        {
++          external_id: 'inv-ext-1',
++          invoice_number: 'INV-001',
++          customer_external_id: 'cust-ext-1',
++          customer_name: 'Acme Buyer',
++          invoice_date: '2026-12-01',
++          total_amount: 1200,
++          external_version: 90,
++          source_hash: 'stale-hash',
++        },
++      ],
++    })
++  );
++  assert.equal(((await staleRes.json()) as { failed: number }).failed, 1);
++  assert.equal(state.reconciliation_issues.some((i) => i.issue_type === 'stale_version'), true);
++
++  // 3. Unversioned payload when stored version = 100 records unversioned_payload
++  const unverRes = await handler(
++    syncReq({
++      action: 'push_batch',
++      external_company_id: COMPANY_ID,
++      sync_log_id: SYNC_LOG_ID,
++      entity_type: 'sales_vouchers',
++      records: [
++        {
++          external_id: 'inv-ext-1',
++          invoice_number: 'INV-001',
++          customer_external_id: 'cust-ext-1',
++          customer_name: 'Acme Buyer',
++          invoice_date: '2026-12-01',
++          total_amount: 1200,
++          source_hash: 'unver-hash',
++        },
++      ],
++    })
++  );
++  assert.equal(((await unverRes.json()) as { failed: number }).failed, 1);
++  assert.equal(state.reconciliation_issues.some((i) => i.issue_type === 'unversioned_payload'), true);
++
++  // 4. Equal version (100) + changed hash without grant records version_hash_conflict
++  const vhcRes = await handler(
++    syncReq({
++      action: 'push_batch',
++      external_company_id: COMPANY_ID,
++      sync_log_id: SYNC_LOG_ID,
++      entity_type: 'sales_vouchers',
++      records: [
++        {
++          external_id: 'inv-ext-1',
++          invoice_number: 'INV-001',
++          customer_external_id: 'cust-ext-1',
++          customer_name: 'Acme Buyer',
++          invoice_date: '2026-12-01',
++          total_amount: 1200,
++          external_version: 100,
++          source_hash: 'changed-hash-same-ver',
++        },
++      ],
++    })
++  );
++  assert.equal(((await vhcRes.json()) as { failed: number }).failed, 1);
++  assert.equal(state.reconciliation_issues.some((i) => i.issue_type === 'version_hash_conflict'), true);
++
++  // 5. Claim pending reprocessing grant via start_run('reconciliation') and reprocess equal version cleanly
++  const startRes = await handler(
++    syncReq({
++      action: 'start_run',
++      external_company_id: COMPANY_ID,
++      external_company_name: 'Acme Tally',
++      sync_type: 'reconciliation',
++    })
++  );
++  const startBody = (await startRes.json()) as { sync_log_id: string; reprocessing_grant_id: string | null };
++  assert.equal(startRes.status, 200);
++  assert.equal(startBody.reprocessing_grant_id, 'grant-1');
++
++  const reprocRes = await handler(
++    syncReq({
++      action: 'push_batch',
++      external_company_id: COMPANY_ID,
++      sync_log_id: startBody.sync_log_id,
++      entity_type: 'sales_vouchers',
++      records: [
++        {
++          external_id: 'inv-ext-1',
++          invoice_number: 'INV-001',
++          customer_external_id: 'cust-ext-1',
++          customer_name: 'Acme Buyer',
++          invoice_date: '2026-12-01',
++          total_amount: 1200,
++          external_version: 100,
++          source_hash: 'changed-hash-same-ver',
++        },
++      ],
++    })
++  );
++  const reprocBody = (await reprocRes.json()) as { updated: number; failed: number };
++  assert.equal(reprocBody.updated, 1);
++  assert.equal(reprocBody.failed, 0);
++  assert.equal(state.invoices[0].total_amount, 1200);
++});
+diff --git a/src/lib/formatters.ts b/src/lib/formatters.ts
+index 510f10a..62e758a 100644
+--- a/src/lib/formatters.ts
++++ b/src/lib/formatters.ts
+@@ -60,25 +60,100 @@ export function hasReliableDueDate(inv: {
+   return Boolean(inv?.due_date) && inv?.due_date_status !== 'missing' && inv?.due_date_status !== 'unknown';
+ }
+ 
+-export function getOverdueDays(dueDateString: string | null | undefined): number {
++export function getBusinessLocalDateStr(
++  businessTimeZone: string = 'Asia/Kolkata',
++  referenceNow: Date = new Date()
++): string {
++  const tz = (businessTimeZone || 'Asia/Kolkata').trim() || 'Asia/Kolkata';
++  try {
++    const parts = new Intl.DateTimeFormat('en-CA', {
++      timeZone: tz,
++      year: 'numeric',
++      month: '2-digit',
++      day: '2-digit',
++    }).formatToParts(referenceNow);
++    const y = parts.find((p) => p.type === 'year')?.value;
++    const m = parts.find((p) => p.type === 'month')?.value;
++    const d = parts.find((p) => p.type === 'day')?.value;
++    if (y && m && d) return `${y}-${m}-${d}`;
++  } catch {
++    // Fallback to IST (+05:30) if an unsupported IANA string is encountered
++  }
++  const istMs = referenceNow.getTime() + (5 * 60 + 30) * 60 * 1000;
++  return new Date(istMs).toISOString().split('T')[0];
++}
++
++export function isInvoiceOverdue(
++  inv: {
++    status?: string | null;
++    total_amount?: number | string | null;
++    paid_amount?: number | string | null;
++    due_date?: string | null;
++    due_date_status?: string | null;
++  },
++  businessTimeZone: string = 'Asia/Kolkata',
++  todayStrOverride?: string
++): boolean {
++  if (!inv || inv.status === 'cancelled' || inv.status === 'draft') return false;
++  const total = Math.round(Number(inv.total_amount || 0) * 100) / 100;
++  const paid = Math.round(Number(inv.paid_amount || 0) * 100) / 100;
++  if (!(total - paid > 0)) return false;
++  if (!hasReliableDueDate(inv) || !inv.due_date) return false;
++  const todayStr = todayStrOverride || getBusinessLocalDateStr(businessTimeZone);
++  return inv.due_date < todayStr;
++}
++
++export function deriveCanonicalInvoiceStatus(
++  inv: {
++    status?: string | null;
++    total_amount?: number | string | null;
++    paid_amount?: number | string | null;
++    due_date?: string | null;
++    due_date_status?: string | null;
++  },
++  businessTimeZone: string = 'Asia/Kolkata',
++  todayStrOverride?: string
++): 'cancelled' | 'draft' | 'paid' | 'partially_paid' | 'overdue' | 'unpaid' {
++  if (inv?.status === 'cancelled') return 'cancelled';
++  if (inv?.status === 'draft') return 'draft';
++  const total = Math.round(Number(inv?.total_amount || 0) * 100) / 100;
++  const paid = Math.round(Number(inv?.paid_amount || 0) * 100) / 100;
++  if (paid >= total) return 'paid';
++  if (paid > 0) return 'partially_paid';
++  if (hasReliableDueDate(inv) && inv.due_date) {
++    const todayStr = todayStrOverride || getBusinessLocalDateStr(businessTimeZone);
++    if (inv.due_date < todayStr) return 'overdue';
++  }
++  return 'unpaid';
++}
++
++export function getOverdueDays(
++  dueDateString: string | null | undefined,
++  businessTimeZone: string = 'Asia/Kolkata',
++  todayStrOverride?: string
++): number {
+   if (!dueDateString) return 0;
+   try {
+     const dueDate = parseISO(dueDateString);
+-    if (!isValid(dueDate)) return 0;
+-    const today = new Date();
++    const todayDate = parseISO(todayStrOverride || getBusinessLocalDateStr(businessTimeZone));
++    if (!isValid(dueDate) || !isValid(todayDate)) return 0;
+     // differenceInCalendarDays(today, dueDate): if today is 20th and due is 15th, returns 5 (5 days overdue)
+-    return differenceInCalendarDays(today, dueDate);
++    return differenceInCalendarDays(todayDate, dueDate);
+   } catch {
+     return 0;
+   }
+ }
+ 
+-export function getInvoiceOverdueDays(inv: {
+-  due_date?: string | null;
+-  due_date_status?: string | null;
+-}): number {
++export function getInvoiceOverdueDays(
++  inv: {
++    due_date?: string | null;
++    due_date_status?: string | null;
++  },
++  businessTimeZone: string = 'Asia/Kolkata',
++  todayStrOverride?: string
++): number {
+   if (!hasReliableDueDate(inv)) return 0;
+-  return getOverdueDays(inv.due_date);
++  return getOverdueDays(inv.due_date, businessTimeZone, todayStrOverride);
+ }
+ 
+ /**
+@@ -86,9 +161,13 @@ export function getInvoiceOverdueDays(inv: {
+  */
+ export type AgingBucket = 'current' | '1-30' | '31-60' | '61-90' | '90+';
+ 
+-export function getAgingBucket(dueDateString: string | null | undefined): AgingBucket {
++export function getAgingBucket(
++  dueDateString: string | null | undefined,
++  businessTimeZone: string = 'Asia/Kolkata',
++  todayStrOverride?: string
++): AgingBucket {
+   if (!dueDateString) return 'current';
+-  const days = getOverdueDays(dueDateString);
++  const days = getOverdueDays(dueDateString, businessTimeZone, todayStrOverride);
+   if (days <= 0) return 'current';
+   if (days <= 30) return '1-30';
+   if (days <= 60) return '31-60';
+diff --git a/src/lib/spreadsheet/__tests__/tallySyncStabilization.test.ts b/src/lib/spreadsheet/__tests__/tallySyncStabilization.test.ts
+index a0d9014..02010a1 100644
+--- a/src/lib/spreadsheet/__tests__/tallySyncStabilization.test.ts
++++ b/src/lib/spreadsheet/__tests__/tallySyncStabilization.test.ts
+@@ -976,9 +976,19 @@ test('Group E. Invoice status derivation handles boundaries, explicit business t
+       paidAmount: 200,
+       dueDate: '2026-12-16',
+       dueDateStatus: 'estimated',
+-      todayStr: '2026-12-17', // past due date + partially paid -> overdue
++      todayStr: '2026-12-17', // past due date + partially paid -> partially_paid under S1 canonical precedence
+     }),
+-    'overdue'
++    'partially_paid'
++  );
++  assert.equal(
++    deriveInvoiceStatusFromDueDate({
++      totalAmount: 0,
++      paidAmount: 0,
++      dueDate: '2026-12-16',
++      dueDateStatus: 'actual',
++      todayStr: '2026-12-17', // 0/0 zero-value invoice -> paid
++    }),
++    'paid'
+   );
+ 
+   // 2. Paid and cancelled precedence beat overdue
+diff --git a/src/lib/spreadsheet/exporter.ts b/src/lib/spreadsheet/exporter.ts
+index 205ad76..aa07ac3 100644
+--- a/src/lib/spreadsheet/exporter.ts
++++ b/src/lib/spreadsheet/exporter.ts
+@@ -2,7 +2,7 @@ import * as XLSX from 'xlsx';
+ import Papa from 'papaparse';
+ import { format } from 'date-fns';
+ import { Customer, CustomerOpeningBalance, Invoice, Payment } from '../../types/database';
+-import { formatDate, getAgingBucket, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '../formatters';
++import { formatDate, getAgingBucket, getBusinessLocalDateStr, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate, isInvoiceOverdue } from '../formatters';
+ 
+ export type ExportFormat = 'xlsx' | 'csv';
+ export type ExportCategory =
+@@ -21,6 +21,7 @@ export interface ExportDataInput {
+   invoices: Invoice[];
+   payments: Payment[];
+   openingBalances?: CustomerOpeningBalance[];
++  businessTimeZone?: string;
+ }
+ 
+ export interface SheetSpec {
+@@ -117,8 +118,8 @@ export function buildExportSheets(
+   category: ExportCategory,
+   data: ExportDataInput
+ ): SheetSpec[] {
+-  const { customers, invoices, payments, openingBalances = [] } = data;
+-  const todayStr = new Date().toISOString().split('T')[0];
++  const { customers, invoices, payments, openingBalances = [], businessTimeZone = 'Asia/Kolkata' } = data;
++  const todayStr = getBusinessLocalDateStr(businessTimeZone);
+ 
+   const customerMap = new Map<string, Customer>();
+   customers.forEach((c) => customerMap.set(c.id, c));
+@@ -130,7 +131,7 @@ export function buildExportSheets(
+       const totalPaid = custInvs.reduce((s, i) => s + Number(i.paid_amount), 0);
+       const outstanding = Math.max(0, totalInvoiced - totalPaid);
+       const overdue = custInvs
+-        .filter((i) => hasReliableDueDate(i) && i.due_date! < todayStr && Number(i.total_amount) - Number(i.paid_amount) > 0)
++        .filter((i) => isInvoiceOverdue(i, businessTimeZone, todayStr))
+         .reduce((s, i) => s + (Number(i.total_amount) - Number(i.paid_amount)), 0);
+ 
+       return {
+@@ -345,10 +346,7 @@ export function buildExportSheets(
+ 
+   if (category === 'overdue_invoices') {
+     const rows = invoices
+-      .filter((i) => {
+-        const rem = Number(i.total_amount) - Number(i.paid_amount);
+-        return i.status !== 'cancelled' && rem > 0 && hasReliableDueDate(i) && getInvoiceOverdueDays(i) > 0;
+-      })
++      .filter((i) => isInvoiceOverdue(i, businessTimeZone, todayStr))
+       .map((i) => {
+         const cust = i.customer || customerMap.get(i.customer_id);
+         const rem = Number(i.total_amount) - Number(i.paid_amount);
+@@ -358,8 +356,8 @@ export function buildExportSheets(
+           'Customer Phone': cust?.phone || '',
+           'Invoice Date': formatDate(i.invoice_date),
+           'Due Date': formatDate(i.due_date),
+-          'Days Overdue': getOverdueDays(i.due_date),
+-          'Aging Bucket': getAgingBucket(i.due_date),
++          'Days Overdue': getOverdueDays(i.due_date, businessTimeZone, todayStr),
++          'Aging Bucket': getAgingBucket(i.due_date, businessTimeZone, todayStr),
+           'Total Amount': Number(i.total_amount),
+           'Paid Amount': Number(i.paid_amount),
+           'Overdue Balance': rem,
+@@ -382,13 +380,13 @@ export function buildExportSheets(
+         const cust = i.customer || customerMap.get(i.customer_id);
+         const rem = Number(i.total_amount) - Number(i.paid_amount);
+         const reliable = hasReliableDueDate(i);
+-        const bucket = reliable ? getAgingBucket(i.due_date) : null;
++        const bucket = reliable ? getAgingBucket(i.due_date, businessTimeZone, todayStr) : null;
+         return {
+           'Customer Name': cust?.name || '',
+           Phone: cust?.phone || '',
+           'Invoice Number': i.invoice_number,
+           'Due Date': reliable ? formatDate(i.due_date) : i.due_date_status === 'unknown' ? 'Unverified' : 'Missing',
+-          'Days Past Due': reliable ? Math.max(0, getOverdueDays(i.due_date)) : 0,
++          'Days Past Due': reliable ? Math.max(0, getOverdueDays(i.due_date, businessTimeZone, todayStr)) : 0,
+           Current: bucket === 'current' ? rem : 0,
+           '1-30 Days': bucket === '1-30' ? rem : 0,
+           '31-60 Days': bucket === '31-60' ? rem : 0,
+diff --git a/src/pages/CsvImportExport.tsx b/src/pages/CsvImportExport.tsx
+index 04e04e4..eba2943 100644
+--- a/src/pages/CsvImportExport.tsx
++++ b/src/pages/CsvImportExport.tsx
+@@ -146,7 +146,8 @@ const TEMPLATE_CARDS: Array<{
+ ];
+ 
+ export const CsvImportExport: React.FC = () => {
+-  const { currentBusiness } = useAuth();
++  const { currentBusiness, settings } = useAuth();
++  const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
+   const [searchParams, setSearchParams] = useSearchParams();
+ 
+   const initialTab = searchParams.get('tab') || 'import';
+@@ -218,6 +219,7 @@ export const CsvImportExport: React.FC = () => {
+         invoices: (invRes.data || []) as Invoice[],
+         payments: (payRes.data || []) as Payment[],
+         openingBalances: (opRes.error ? [] : opRes.data || []) as CustomerOpeningBalance[],
++        businessTimeZone,
+       });
+ 
+       exportSheetsToFile(sheets, `recoverflow_${category}`, fmt);
+diff --git a/src/pages/Customers.tsx b/src/pages/Customers.tsx
+index 4eb1435..d0e1160 100644
+--- a/src/pages/Customers.tsx
++++ b/src/pages/Customers.tsx
+@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom';
+ import { supabase } from '@/integrations/supabase/client';
+ import { useAuth } from '@/contexts/AuthContext';
+ import { Customer, CustomerOpeningBalance, Invoice, Payment, FollowUp } from '@/types/database';
+-import { formatCurrency, formatDate, formatDateTime, hasReliableDueDate } from '@/lib/formatters';
++import { formatCurrency, formatDate, formatDateTime, getBusinessLocalDateStr, isInvoiceOverdue } from '@/lib/formatters';
+ import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
+ import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
+ import { CsvImportModal } from '@/components/modals/CsvImportModal';
+@@ -47,7 +47,8 @@ import {
+ } from 'lucide-react';
+ 
+ export const CustomersPage: React.FC = () => {
+-  const { currentBusiness } = useAuth();
++  const { currentBusiness, settings } = useAuth();
++  const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
+   const [searchParams, setSearchParams] = useSearchParams();
+ 
+   const [customers, setCustomers] = useState<Customer[]>([]);
+@@ -121,18 +122,18 @@ export const CustomersPage: React.FC = () => {
+       }
+ 
+       // Compute live balances per customer from ledger
+-      const todayStr = new Date().toISOString().split('T')[0];
++      const todayStr = getBusinessLocalDateStr(businessTimeZone);
+       const computedList = ((custData || []) as Customer[]).map((c) => {
+         let totalInv = 0;
+         let totalPaid = 0;
+         let overdueAmt = 0;
+ 
+         (invData || []).forEach((inv) => {
+-          if (inv.customer_id === c.id && inv.status !== 'cancelled') {
++          if (inv.customer_id === c.id && inv.status !== 'cancelled' && inv.status !== 'draft') {
+             totalInv += Number(inv.total_amount);
+             totalPaid += Number(inv.paid_amount);
+             const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
+-            if (remaining > 0 && hasReliableDueDate(inv) && inv.due_date! < todayStr) {
++            if (isInvoiceOverdue(inv, businessTimeZone, todayStr)) {
+               overdueAmt += remaining;
+             }
+           }
+@@ -284,6 +285,11 @@ export const CustomersPage: React.FC = () => {
+   };
+ 
+   const handleDeleteCustomer = async (customer: Customer) => {
++    if (customer.source === 'tally' || customer.source === 'tally_agent') {
++      toast.error('Tally-synced customer accounts cannot be deleted manually.');
++      return;
++    }
++
+     const hasInvoices = invoices.some((i) => i.customer_id === customer.id);
+     if (hasInvoices) {
+       toast.error('Cannot delete customer with existing invoices. Cancel or delete their invoices first to protect ledger integrity.');
+@@ -445,6 +451,7 @@ export const CustomersPage: React.FC = () => {
+                 invoices,
+                 payments,
+                 openingBalances,
++                businessTimeZone,
+               });
+               exportSheetsToFile(sheets, 'RecoverFlow_Customers', 'xlsx');
+               toast.success('Customers exported to Excel (.xlsx)');
+@@ -641,13 +648,24 @@ export const CustomersPage: React.FC = () => {
+                                   <Edit className="w-3.5 h-3.5 mr-2" />
+                                   Edit Customer Details
+                                 </DropdownMenuItem>
+-                                <DropdownMenuItem
+-                                  onClick={() => handleDeleteCustomer(cust)}
+-                                  className="text-rose-600"
+-                                >
+-                                  <Trash2 className="w-3.5 h-3.5 mr-2" />
+-                                  Delete Account
+-                                </DropdownMenuItem>
++                                {cust.source !== 'tally' && cust.source !== 'tally_agent' ? (
++                                  <DropdownMenuItem
++                                    onClick={() => handleDeleteCustomer(cust)}
++                                    className="text-rose-600"
++                                  >
++                                    <Trash2 className="w-3.5 h-3.5 mr-2" />
++                                    Delete Account
++                                  </DropdownMenuItem>
++                                ) : (
++                                  <DropdownMenuItem
++                                    disabled
++                                    className="text-slate-400"
++                                    title="Managed by Tally sync"
++                                  >
++                                    <Trash2 className="w-3.5 h-3.5 mr-2" />
++                                    Delete Locked (Tally)
++                                  </DropdownMenuItem>
++                                )}
+                               </DropdownMenuContent>
+                             </DropdownMenu>
+                           </div>
+diff --git a/src/pages/Dashboard.tsx b/src/pages/Dashboard.tsx
+index c5f729a..ecb0d0b 100644
+--- a/src/pages/Dashboard.tsx
++++ b/src/pages/Dashboard.tsx
+@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
+ import { supabase } from '@/integrations/supabase/client';
+ import { useAuth } from '@/contexts/AuthContext';
+ import { Customer, Invoice, Payment } from '@/types/database';
+-import { formatCurrency, formatDate, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '@/lib/formatters';
++import { formatCurrency, formatDate, getBusinessLocalDateStr, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate, isInvoiceOverdue } from '@/lib/formatters';
+ import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
+ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
+ import { Button } from '@/components/ui/button';
+@@ -35,7 +35,8 @@ import {
+ } from 'recharts';
+ 
+ export const DashboardPage: React.FC = () => {
+-  const { currentBusiness, loadDemoData } = useAuth();
++  const { currentBusiness, settings, loadDemoData } = useAuth();
++  const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
+   const navigate = useNavigate();
+ 
+   const [loading, setLoading] = useState(true);
+@@ -95,18 +96,18 @@ export const DashboardPage: React.FC = () => {
+     let totalOverdue = 0;
+     let pendingInvoiceCount = 0;
+ 
+-    const todayStr = new Date().toISOString().split('T')[0];
++    const todayStr = getBusinessLocalDateStr(businessTimeZone);
+     const currentMonthPrefix = todayStr.substring(0, 7); // YYYY-MM
+ 
+     // Invoices calculation
+     invoices.forEach((inv) => {
+-      if (inv.status === 'cancelled') return;
++      if (inv.status === 'cancelled' || inv.status === 'draft') return;
+       const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
+       if (unpaid > 0) {
+         totalOutstanding += unpaid;
+         pendingInvoiceCount++;
+         // Only classify as overdue when due date is reliably known
+-        if (hasReliableDueDate(inv) && inv.due_date! < todayStr) {
++        if (isInvoiceOverdue(inv, businessTimeZone, todayStr)) {
+           totalOverdue += unpaid;
+         }
+       }
+@@ -127,7 +128,7 @@ export const DashboardPage: React.FC = () => {
+       pendingInvoiceCount,
+       activeCustomerCount: customers.length,
+     };
+-  }, [invoices, payments, customers]);
++  }, [invoices, payments, customers, businessTimeZone]);
+ 
+   // Aging Breakdown calculation
+   const agingData = useMemo(() => {
+@@ -137,12 +138,12 @@ export const DashboardPage: React.FC = () => {
+     let b90plus = 0;
+ 
+     invoices.forEach((inv) => {
+-      if (inv.status === 'cancelled') return;
++      if (inv.status === 'cancelled' || inv.status === 'draft') return;
+       if (!hasReliableDueDate(inv)) return;
+       const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
+       if (unpaid <= 0) return;
+ 
+-      const days = getInvoiceOverdueDays(inv);
++      const days = getInvoiceOverdueDays(inv, businessTimeZone);
+       if (days <= 30) {
+         b0to30 += unpaid;
+       } else if (days <= 60) {
+@@ -160,7 +161,7 @@ export const DashboardPage: React.FC = () => {
+       { name: '61-90 Days', amount: b61to90, color: '#F97316' },
+       { name: '90+ Days', amount: b90plus, color: '#EF4444' },
+     ];
+-  }, [invoices]);
++  }, [invoices, businessTimeZone]);
+ 
+   // Collection History Chart (group payments by date)
+   const collectionTrendData = useMemo(() => {
+@@ -192,19 +193,19 @@ export const DashboardPage: React.FC = () => {
+   const followUpQueue = useMemo(() => {
+     return invoices
+       .filter((inv) => {
+-        if (inv.status === 'cancelled' || inv.status === 'paid') return false;
++        if (inv.status === 'cancelled' || inv.status === 'draft' || inv.status === 'paid') return false;
+         if (!hasReliableDueDate(inv)) return false;
+         const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
+         return unpaid > 0;
+       })
+       .map((inv) => ({
+         ...inv,
+-        overdueDays: getInvoiceOverdueDays(inv),
++        overdueDays: getInvoiceOverdueDays(inv, businessTimeZone),
+         unpaid: Number(inv.total_amount) - Number(inv.paid_amount),
+       }))
+       .sort((a, b) => b.overdueDays - a.overdueDays)
+       .slice(0, 5);
+-  }, [invoices]);
++  }, [invoices, businessTimeZone]);
+ 
+   const handleOpenReminder = (inv: Invoice) => {
+     if (inv.customer) {
+@@ -539,7 +540,7 @@ export const DashboardPage: React.FC = () => {
+               onClick={() => navigate('/follow-ups')}
+               className="text-xs text-blue-600 hover:text-blue-700 hover:bg-blue-50 font-medium"
+             >
+-              View All ({invoices.filter((i) => i.status === 'overdue' || (i.due_date <= new Date().toISOString().split('T')[0] && i.status !== 'paid')).length})
++              View All ({invoices.filter((i) => isInvoiceOverdue(i, businessTimeZone)).length})
+               <ChevronRight className="w-3.5 h-3.5 ml-1" />
+             </Button>
+           </CardHeader>
+diff --git a/src/pages/FollowUps.tsx b/src/pages/FollowUps.tsx
+index 2ac84d2..03f0c36 100644
+--- a/src/pages/FollowUps.tsx
++++ b/src/pages/FollowUps.tsx
+@@ -24,7 +24,8 @@ import {
+ } from 'lucide-react';
+ 
+ export const FollowUpsPage: React.FC = () => {
+-  const { currentBusiness } = useAuth();
++  const { currentBusiness, settings } = useAuth();
++  const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
+   const [invoices, setInvoices] = useState<Invoice[]>([]);
+   const [followUps, setFollowUps] = useState<FollowUp[]>([]);
+   const [loading, setLoading] = useState(true);
+@@ -48,6 +49,7 @@ export const FollowUpsPage: React.FC = () => {
+         .eq('business_id', currentBusiness.id)
+         .neq('status', 'paid')
+         .neq('status', 'cancelled')
++        .neq('status', 'draft')
+         .order('due_date', { ascending: true });
+ 
+       if (invErr) throw invErr;
+@@ -93,7 +95,7 @@ export const FollowUpsPage: React.FC = () => {
+         return;
+       }
+ 
+-      const days = getOverdueDays(inv.due_date);
++      const days = getOverdueDays(inv.due_date, businessTimeZone);
+ 
+       if (days === 0) {
+         dueToday.push(inv);
+@@ -116,7 +118,7 @@ export const FollowUpsPage: React.FC = () => {
+       overdue30plus,
+       missingDueDate,
+     };
+-  }, [invoices]);
++  }, [invoices, businessTimeZone]);
+ 
+   const handleLaunchReminder = (inv: Invoice) => {
+     if (!inv.customer) {
+@@ -150,7 +152,7 @@ export const FollowUpsPage: React.FC = () => {
+       <div className="divide-y divide-slate-100">
+         {filtered.map((inv) => {
+           const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
+-          const days = getOverdueDays(inv.due_date);
++          const days = getOverdueDays(inv.due_date, businessTimeZone);
+ 
+           // Count other pending invoices for this customer
+           const customerPending = invoices.filter(
+diff --git a/src/pages/Invoices.tsx b/src/pages/Invoices.tsx
+index a32ab8a..9270b0b 100644
+--- a/src/pages/Invoices.tsx
++++ b/src/pages/Invoices.tsx
+@@ -5,7 +5,7 @@ import { useAuth } from '@/contexts/AuthContext';
+ import { BusinessSettings, Customer, Invoice, InvoiceItem, InvoiceStatus } from '@/types/database';
+ import { extractErrorMessage } from '@/lib/auth/onboardingRouting';
+ import { buildInvoiceFormDefaults, calculateEditedInvoiceTotals, calculateInvoiceTotals, resolveCreateInvoiceNumberPayload } from '@/lib/invoiceNumbering';
+-import { formatCurrency, formatDate, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '@/lib/formatters';
++import { deriveCanonicalInvoiceStatus, formatCurrency, formatDate, getBusinessLocalDateStr, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate, isInvoiceOverdue } from '@/lib/formatters';
+ import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
+ import { CsvImportModal } from '@/components/modals/CsvImportModal';
+ import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
+@@ -52,6 +52,7 @@ import {
+ 
+ export const InvoicesPage: React.FC = () => {
+   const { currentBusiness, settings, refreshBusiness } = useAuth();
++  const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
+   const [searchParams, setSearchParams] = useSearchParams();
+ 
+   const [invoices, setInvoices] = useState<Invoice[]>([]);
+@@ -137,25 +138,12 @@ export const InvoicesPage: React.FC = () => {
+ 
+       if (custErr) throw custErr;
+ 
+-      // Update overdue status dynamically
+-      const todayStr = new Date().toISOString().split('T')[0];
+-      const updatedInvoices = ((invData || []) as Invoice[]).map((inv) => {
+-        let derivedStatus = inv.status;
+-        const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
+-
+-        if (inv.status !== 'cancelled') {
+-          if (remaining <= 0) {
+-            derivedStatus = 'paid';
+-          } else if (hasReliableDueDate(inv) && inv.due_date! < todayStr) {
+-            derivedStatus = 'overdue';
+-          } else if (Number(inv.paid_amount) > 0) {
+-            derivedStatus = 'partially_paid';
+-          } else {
+-            derivedStatus = 'unpaid';
+-          }
+-        }
+-        return { ...inv, status: derivedStatus };
+-      });
++      // Normalize canonical invoice status in business timezone
++      const todayStr = getBusinessLocalDateStr(businessTimeZone);
++      const updatedInvoices = ((invData || []) as Invoice[]).map((inv) => ({
++        ...inv,
++        status: deriveCanonicalInvoiceStatus(inv, businessTimeZone, todayStr),
++      }));
+ 
+       setInvoices(updatedInvoices);
+       setCustomers((custData || []) as Customer[]);
+@@ -194,13 +182,12 @@ export const InvoicesPage: React.FC = () => {
+     setSuggestedInvoiceNumber(defaults.suggestedInvoiceNumber);
+     setInvoiceNumber(defaults.suggestedInvoiceNumber);
+ 
+-    const today = new Date();
+-    const todayStr = today.toISOString().split('T')[0];
++    const todayStr = getBusinessLocalDateStr(businessTimeZone);
+     setInvoiceDate(todayStr);
+ 
+-    const due = new Date();
+-    due.setDate(today.getDate() + defaults.defaultPaymentTermsDays);
+-    setDueDate(due.toISOString().split('T')[0]);
++    const baseDate = new Date(`${todayStr}T00:00:00.000Z`);
++    baseDate.setUTCDate(baseDate.getUTCDate() + defaults.defaultPaymentTermsDays);
++    setDueDate(baseDate.toISOString().split('T')[0]);
+ 
+     setCustomerId(customers[0]?.id || '');
+     setDiscount(0);
+@@ -606,9 +593,10 @@ export const InvoicesPage: React.FC = () => {
+       if (!matchesSearch) return false;
+ 
+       if (statusFilter === 'all') return true;
++      if (statusFilter === 'overdue') return isInvoiceOverdue(inv, businessTimeZone);
+       return inv.status === statusFilter;
+     });
+-  }, [invoices, searchQuery, statusFilter]);
++  }, [invoices, searchQuery, statusFilter, businessTimeZone]);
+ 
+   // Multi-select helpers for combined WhatsApp reminders
+   const openFilteredInvoices = useMemo(
+@@ -689,6 +677,7 @@ export const InvoicesPage: React.FC = () => {
+                 customers,
+                 invoices,
+                 payments: [],
++                businessTimeZone,
+               });
+               exportSheetsToFile(sheets, 'RecoverFlow_Invoices', 'xlsx');
+               toast.success('Invoices exported to Excel (.xlsx)');
+@@ -873,7 +862,7 @@ export const InvoicesPage: React.FC = () => {
+                 ) : (
+                   filteredInvoices.map((inv) => {
+                     const remaining = Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount));
+-                    const days = getInvoiceOverdueDays(inv);
++                    const days = getInvoiceOverdueDays(inv, businessTimeZone);
+                     const reliableDue = hasReliableDueDate(inv);
+                     const isSelectable = remaining > 0 && inv.status !== 'cancelled';
+                     const isSelected = selectedInvoiceIds.includes(inv.id);
+diff --git a/src/pages/Reports.tsx b/src/pages/Reports.tsx
+index 9664a1e..efc0198 100644
+--- a/src/pages/Reports.tsx
++++ b/src/pages/Reports.tsx
+@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
+ import { supabase } from '@/integrations/supabase/client';
+ import { useAuth } from '@/contexts/AuthContext';
+ import { Customer, Invoice, Payment } from '@/types/database';
+-import { formatCurrency, formatDate, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '@/lib/formatters';
++import { formatCurrency, formatDate, getBusinessLocalDateStr, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate, isInvoiceOverdue } from '@/lib/formatters';
+ import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
+ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
+ import { Button } from '@/components/ui/button';
+@@ -28,7 +28,8 @@ import {
+ } from 'recharts';
+ 
+ export const ReportsPage: React.FC = () => {
+-  const { currentBusiness } = useAuth();
++  const { currentBusiness, settings } = useAuth();
++  const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
+   const [invoices, setInvoices] = useState<Invoice[]>([]);
+   const [payments, setPayments] = useState<Payment[]>([]);
+   const [customers, setCustomers] = useState<Customer[]>([]);
+@@ -70,7 +71,7 @@ export const ReportsPage: React.FC = () => {
+ 
+   // Customer-wise receivables ranking
+   const customerReceivables = useMemo(() => {
+-    const todayStr = new Date().toISOString().split('T')[0];
++    const todayStr = getBusinessLocalDateStr(businessTimeZone);
+ 
+     const map = new Map<string, { customer: Customer; totalInvoiced: number; totalPaid: number; outstanding: number; overdue: number }>();
+ 
+@@ -85,7 +86,7 @@ export const ReportsPage: React.FC = () => {
+     });
+ 
+     invoices.forEach((inv) => {
+-      if (inv.status === 'cancelled') return;
++      if (inv.status === 'cancelled' || inv.status === 'draft') return;
+       const entry = map.get(inv.customer_id);
+       if (entry) {
+         entry.totalInvoiced += Number(inv.total_amount);
+@@ -93,7 +94,7 @@ export const ReportsPage: React.FC = () => {
+         const rem = Number(inv.total_amount) - Number(inv.paid_amount);
+         if (rem > 0) {
+           entry.outstanding += rem;
+-          if (hasReliableDueDate(inv) && inv.due_date! < todayStr) {
++          if (isInvoiceOverdue(inv, businessTimeZone, todayStr)) {
+             entry.overdue += rem;
+           }
+         }
+@@ -103,7 +104,7 @@ export const ReportsPage: React.FC = () => {
+     return Array.from(map.values())
+       .filter((item) => item.totalInvoiced > 0)
+       .sort((a, b) => b.outstanding - a.outstanding);
+-  }, [customers, invoices]);
++  }, [customers, invoices, businessTimeZone]);
+ 
+   // Aging Summary calculation
+   const agingSummary = useMemo(() => {
+@@ -115,7 +116,7 @@ export const ReportsPage: React.FC = () => {
+     let missingDueDate = 0;
+ 
+     invoices.forEach((inv) => {
+-      if (inv.status === 'cancelled' || inv.status === 'paid') return;
++      if (inv.status === 'cancelled' || inv.status === 'draft' || inv.status === 'paid') return;
+       const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
+       if (unpaid <= 0) return;
+ 
+@@ -124,7 +125,7 @@ export const ReportsPage: React.FC = () => {
+         return;
+       }
+ 
+-      const days = getInvoiceOverdueDays(inv);
++      const days = getInvoiceOverdueDays(inv, businessTimeZone);
+       if (days <= 0) {
+         currentAmt += unpaid;
+       } else if (days <= 30) {
+@@ -147,7 +148,7 @@ export const ReportsPage: React.FC = () => {
+       missingDueDate,
+       totalOutstanding: currentAmt + b1to30 + b31to60 + b61to90 + b90plus + missingDueDate,
+     };
+-  }, [invoices]);
++  }, [invoices, businessTimeZone]);
+ 
+   // Monthly collection summary
+   const monthlyCollections = useMemo(() => {
+@@ -273,6 +274,7 @@ export const ReportsPage: React.FC = () => {
+                       customers,
+                       invoices,
+                       payments,
++                      businessTimeZone,
+                     });
+                     exportSheetsToFile(sheets, 'Aging_Receivables_Report', 'xlsx');
+                     toast.success('Aging report exported to Excel (.xlsx)');
+@@ -290,7 +292,7 @@ export const ReportsPage: React.FC = () => {
+                       .filter((i) => i.status !== 'cancelled' && Number(i.total_amount) - Number(i.paid_amount) > 0)
+                       .map((i) => {
+                         const reliable = hasReliableDueDate(i);
+-                        const days = reliable ? getOverdueDays(i.due_date) : 0;
++                        const days = reliable ? getOverdueDays(i.due_date, businessTimeZone) : 0;
+                         const bracket = !reliable ? (i.due_date_status === 'unknown' ? 'Unverified Due Date' : 'Missing Due Date') : days <= 0 ? 'Not Due' : days <= 30 ? '1-30 Days' : days <= 60 ? '31-60 Days' : days <= 90 ? '61-90 Days' : '90+ Days';
+                         return [
+                           i.invoice_number,
+@@ -333,7 +335,7 @@ export const ReportsPage: React.FC = () => {
+                       .map((inv) => {
+                         const rem = Number(inv.total_amount) - Number(inv.paid_amount);
+                         const reliable = hasReliableDueDate(inv);
+-                        const days = reliable ? getOverdueDays(inv.due_date) : 0;
++                        const days = reliable ? getOverdueDays(inv.due_date, businessTimeZone) : 0;
+                         return (
+                           <tr key={inv.id} className="hover:bg-slate-50/70">
+                             <td className="py-2.5 px-4 font-mono font-bold text-blue-600">
+diff --git a/src/types/database.ts b/src/types/database.ts
+index b3e7f8b..137b65b 100644
+--- a/src/types/database.ts
++++ b/src/types/database.ts
+@@ -53,6 +53,7 @@ export interface BusinessSettings {
+   default_tax_rate: number;
+   whatsapp_template: string;
+   signature_text: string;
++  timezone?: string;
+   updated_at: string;
+ }
+ 
+diff --git a/supabase/functions/tally-sync/index.ts b/supabase/functions/tally-sync/index.ts
+index aa68be8..ff66499 100644
+--- a/supabase/functions/tally-sync/index.ts
++++ b/supabase/functions/tally-sync/index.ts
+@@ -8,13 +8,10 @@ import {
+ } from '../_shared/agentAuth.ts';
+ import {
+   classifyAllocationDiagnostics,
+-  deriveInvoiceStatusFromDueDate,
+-  DueDateStatus,
+   InvoiceBalanceSnapshot,
+   mergeProtectedFields,
+   normalizeValidYmdDate,
+   planReceiptAllocationResolution,
+-  reconcileInvoiceDueDate,
+   reconcileOpeningBalanceDecision,
+   shouldSuppressResolvedConflict,
+ } from './syncLogic.ts';
+@@ -51,6 +48,7 @@ interface SalesVoucherPayload {
+   total_amount: number;
+   description?: string | null;
+   is_cancelled?: boolean;
++  external_version?: number | null;
+   source_hash: string;
+ }
+ 
+@@ -119,6 +117,7 @@ interface ValidatedSalesVoucher {
+   description: string | null;
+   isCancelled: boolean;
+   incomingStatus: string | null;
++  externalVersion: number | null;
+   sourceHash: string;
+ }
+ 
+@@ -237,6 +236,21 @@ function validateSalesVoucherPayload(rec: SalesVoucherPayload): ValidatedSalesVo
+ 
+   const isCancelled = Boolean(rec.is_cancelled) || incomingStatus === 'cancelled';
+ 
++  let externalVersion: number | null = null;
++  if (rawRecord.external_version !== undefined && rawRecord.external_version !== null) {
++    const rawVer = rawRecord.external_version;
++    if (
++      typeof rawVer !== 'number' ||
++      !Number.isFinite(rawVer) ||
++      !Number.isInteger(rawVer) ||
++      rawVer < 0 ||
++      rawVer > Number.MAX_SAFE_INTEGER
++    ) {
++      throw new Error(`Invalid external_version for invoice ${invoiceNumber}: must be a non-negative integer`);
++    }
++    externalVersion = rawVer;
++  }
++
+   return {
+     externalId,
+     invoiceNumber,
+@@ -254,6 +268,7 @@ function validateSalesVoucherPayload(rec: SalesVoucherPayload): ValidatedSalesVo
+     description: typeof rec.description === 'string' ? rec.description : null,
+     isCancelled,
+     incomingStatus,
++    externalVersion,
+     sourceHash,
+   };
+ }
+@@ -634,80 +649,31 @@ Deno.serve(async (req: Request) => {
+       const companyName = String(body?.external_company_name || '');
+       const syncType = String(body?.sync_type || 'incremental');
+ 
+-      if (connection.external_company_id && companyId && connection.external_company_id !== companyId) {
+-        await upsertOpenIssue(supabaseAdmin, {
+-          business_id: businessId,
+-          connection_id: connectionId,
+-          sync_log_id: null,
+-          issue_type: 'unmatched_ledger',
+-          entity_type: 'company',
+-          external_id: companyId,
+-          external_reference: companyName,
+-          description: `Active Tally company changed from "${connection.external_company_name}" to "${companyName}". Sync paused until company binding is verified.`,
+-        });
+-
+-        const { error: mismatchConnErr } = await supabaseAdmin
+-          .from('integration_connections')
+-          .update({
+-            status: 'reconciliation_required',
+-            last_error: `Tally company mismatch: expected ${connection.external_company_name}`,
+-            updated_at: new Date().toISOString(),
+-          })
+-          .eq('id', connectionId)
+-          .eq('business_id', businessId);
+-
+-        if (mismatchConnErr) {
+-          return jsonResponse({ error: 'Failed to update integration connection status' }, 500);
+-        }
+-
+-        return jsonResponse({ error: 'Active Tally company mismatch. Sync paused for verification.' }, 409);
+-      }
++      const { data: startData, error: startErr } = await supabaseAdmin.rpc('sync_start_run', {
++        p_business_id: businessId,
++        p_connection_id: connectionId,
++        p_agent_id: agent.id,
++        p_sync_type: syncType,
++        p_external_company_id: companyId || null,
++        p_external_company_name: companyName || null,
++      });
+ 
+-      const { data: logRow, error: logErr } = await supabaseAdmin
+-        .from('sync_logs')
+-        .insert({
+-          business_id: businessId,
+-          connection_id: connectionId,
+-          agent_id: agent.id,
+-          sync_type: syncType,
+-          status: 'running',
+-        })
+-        .select('id')
+-        .single();
+-
+-      if (logErr || !logRow) {
+-        return jsonResponse({ error: 'Failed to create sync log' }, 500);
++      if (startErr) {
++        return jsonResponse({ error: sanitizeErrorMessage(startErr, 'Failed to start sync run') }, 500);
+       }
+ 
+-      const { error: startConnErr } = await supabaseAdmin
+-        .from('integration_connections')
+-        .update({
+-          status: 'syncing',
+-          external_company_id: connection.external_company_id || companyId || null,
+-          external_company_name: connection.external_company_name || companyName || null,
+-          last_error: null,
+-          updated_at: new Date().toISOString(),
+-        })
+-        .eq('id', connectionId)
+-        .eq('business_id', businessId);
+-
+-      if (startConnErr) {
+-        return jsonResponse({ error: 'Failed to update integration connection status' }, 500);
++      const startRes = (startData || {}) as Record<string, unknown>;
++      if (startRes.status === 'company_mismatch') {
++        return jsonResponse({ error: 'Active Tally company mismatch. Sync paused for verification.' }, 409);
+       }
+-
+-      const { data: checkpoints, error: ckptReadErr } = await supabaseAdmin
+-        .from('sync_checkpoints')
+-        .select('entity_type, last_successful_checkpoint')
+-        .eq('business_id', businessId)
+-        .eq('connection_id', connectionId);
+-
+-      if (ckptReadErr) {
+-        return jsonResponse({ error: 'Failed to load sync checkpoints' }, 500);
++      if (startRes.status !== 'ok' || typeof startRes.sync_log_id !== 'string') {
++        return jsonResponse({ error: 'Failed to initialize sync run' }, 500);
+       }
+ 
+       return jsonResponse({
+-        sync_log_id: logRow.id,
+-        checkpoints: checkpoints || [],
++        sync_log_id: startRes.sync_log_id,
++        reprocessing_grant_id: startRes.reprocessing_grant_id ?? null,
++        checkpoints: Array.isArray(startRes.checkpoints) ? startRes.checkpoints : [],
+       });
+     }
+ 
+@@ -1307,435 +1273,317 @@ Deno.serve(async (req: Request) => {
+               continue;
+             }
+ 
+-            const { data: invMap, error: invMapErr } = await supabaseAdmin
+-              .from('source_mappings')
+-              .select('id, internal_record_id, source_hash')
+-              .eq('business_id', businessId)
+-              .eq('connection_id', connectionId)
+-              .eq('external_company_id', companyId)
+-              .eq('entity_type', 'invoice')
+-              .eq('external_id', v.externalId)
+-              .maybeSingle();
+-            if (invMapErr) throw invMapErr;
++            const { data: rpcData, error: rpcErr } = await supabaseAdmin.rpc('sync_upsert_tally_invoice', {
++              p_business_id: businessId,
++              p_connection_id: connectionId,
++              p_external_company_id: companyId,
++              p_external_id: v.externalId,
++              p_invoice_number: v.invoiceNumber,
++              p_customer_id: customerId,
++              p_invoice_date: v.invoiceDate,
++              p_due_date: v.dueDate,
++              p_due_date_status: v.dueDateStatus,
++              p_due_date_source: v.dueDateSource,
++              p_explicit_due_date_removed: v.explicitDueDateRemoved,
++              p_subtotal: v.subtotal,
++              p_discount: v.discount,
++              p_tax_amount: v.taxAmount,
++              p_total_amount: v.totalAmount,
++              p_description: v.description || 'TallyPrime Sales Voucher',
++              p_is_cancelled: v.isCancelled,
++              p_source_hash: v.sourceHash,
++              p_external_version: v.externalVersion,
++              p_sync_log_id: syncLogId,
++            });
+ 
+-            if (invMap) {
+-              if (invMap.source_hash === v.sourceHash) {
+-                continue; // Idempotent no-op
+-              }
++            if (rpcErr) throw rpcErr;
+ 
+-              const { data: existingInv, error: existingInvErr } = await supabaseAdmin
+-                .from('invoices')
+-                .select('*')
+-                .eq('id', invMap.internal_record_id)
+-                .eq('business_id', businessId)
+-                .maybeSingle();
+-              if (existingInvErr) throw existingInvErr;
+-              if (!existingInv) throw new Error('Mapped invoice record not found');
++            const rpcRes = (rpcData || {}) as Record<string, unknown>;
++            const outcome = typeof rpcRes.status === 'string' ? rpcRes.status : '';
++            const internalRecordId = typeof rpcRes.internal_record_id === 'string' ? rpcRes.internal_record_id : null;
+ 
+-              // Cancelled invoices in RecoverFlow are immutable: never modify fields, reopen,
+-              // or advance source_mappings.source_hash.
+-              if (existingInv.status === 'cancelled') {
+-                const reasonDesc = !v.isCancelled
+-                  ? `Cancelled invoice ${existingInv.invoice_number} in RecoverFlow cannot be reopened or modified by active Tally voucher ${v.invoiceNumber}.`
+-                  : `Cancelled invoice ${existingInv.invoice_number} in RecoverFlow is immutable and cannot be modified by Tally update ${v.invoiceNumber}.`;
+-                await upsertOpenIssue(supabaseAdmin, {
+-                  business_id: businessId,
+-                  connection_id: connectionId,
+-                  sync_log_id: syncLogId,
+-                  issue_type: existingInv.manually_edited_after_sync ? 'edited_conflict' : 'cancelled_voucher',
+-                  entity_type: 'invoice',
+-                  internal_record_id: existingInv.id,
+-                  external_id: v.externalId,
+-                  external_reference: v.invoiceNumber,
+-                  description: reasonDesc,
+-                  expected_value: v.isCancelled ? 0 : v.totalAmount,
+-                  actual_value: 0,
+-                });
+-                failed++;
+-                errors.push({
+-                  external_id: v.externalId,
+-                  message: `Cancelled invoice ${existingInv.invoice_number} is immutable`,
+-                });
+-                continue;
++            switch (outcome) {
++              case 'noop':
++              case 'skipped_new_cancelled': {
++                break;
+               }
+-
+-              if (v.isCancelled) {
+-                if (existingInv.manually_edited_after_sync) {
++              case 'created': {
++                if (rpcRes.due_date_reliable === false && internalRecordId) {
+                   await upsertOpenIssue(supabaseAdmin, {
+                     business_id: businessId,
+                     connection_id: connectionId,
+                     sync_log_id: syncLogId,
+-                    issue_type: 'edited_conflict',
++                    issue_type: 'missing_bill_details',
+                     entity_type: 'invoice',
+-                    internal_record_id: existingInv.id,
++                    internal_record_id: internalRecordId,
+                     external_id: v.externalId,
+                     external_reference: v.invoiceNumber,
+-                    description: `Invoice ${v.invoiceNumber} was cancelled in TallyPrime, but has manual edits in RecoverFlow. Review required.`,
+-                    expected_value: 0,
+-                    actual_value: Number(existingInv.total_amount),
++                    description: `Voucher ${v.invoiceNumber} did not specify a bill due date in Tally; kept unknown and excluded from overdue aging.`,
+                   });
+-                  failed++;
+-                  errors.push({
++                }
++                created++;
++                break;
++              }
++              case 'updated': {
++                if (!internalRecordId) throw new Error('sync_upsert_tally_invoice updated response missing internal_record_id');
++                const conflictsList = Array.isArray(rpcRes.conflicts)
++                  ? (rpcRes.conflicts as Array<{ field_name: string; previous_value: string | null; incoming_value: string | null }>)
++                  : [];
++
++                let hasPendingInvConflict = false;
++                for (const conf of conflictsList) {
++                  const active = await upsertFieldConflict(supabaseAdmin, {
++                    business_id: businessId,
++                    connection_id: connectionId,
++                    sync_log_id: syncLogId,
++                    entity_type: 'invoice',
++                    internal_record_id: internalRecordId,
+                     external_id: v.externalId,
+-                    message: `Cancelled voucher ${v.invoiceNumber} conflicts with manual edits`,
++                    external_reference: v.invoiceNumber,
++                    field_name: conf.field_name,
++                    previous_value: conf.previous_value,
++                    incoming_value: conf.incoming_value,
+                   });
+-                  continue;
++                  if (active) hasPendingInvConflict = true;
+                 }
+-                if (Number(existingInv.paid_amount) > 0) {
++
++                if (hasPendingInvConflict) {
+                   await upsertOpenIssue(supabaseAdmin, {
+                     business_id: businessId,
+                     connection_id: connectionId,
+                     sync_log_id: syncLogId,
+-                    issue_type: 'cancelled_voucher',
++                    issue_type: 'edited_conflict',
+                     entity_type: 'invoice',
+-                    internal_record_id: existingInv.id,
++                    internal_record_id: internalRecordId,
+                     external_id: v.externalId,
+                     external_reference: v.invoiceNumber,
+-                    description: `Sales voucher ${v.invoiceNumber} was cancelled in TallyPrime, but already has payments (${existingInv.paid_amount}) in RecoverFlow. Review required.`,
+-                    expected_value: 0,
+-                    actual_value: Number(existingInv.paid_amount),
++                    description: `Invoice ${v.invoiceNumber} has protected manual edits (${conflictsList.map((c) => c.field_name).join(', ')}) conflicting with TallyPrime.`,
++                    expected_value: v.totalAmount,
++                    actual_value: typeof rpcRes.previous_total === 'number' ? rpcRes.previous_total : undefined,
+                   });
+-                  failed++;
+-                  errors.push({
++                }
++
++                if (rpcRes.total_changed === true) {
++                  await upsertOpenIssue(supabaseAdmin, {
++                    business_id: businessId,
++                    connection_id: connectionId,
++                    sync_log_id: syncLogId,
++                    issue_type: 'changed_amount',
++                    entity_type: 'invoice',
++                    internal_record_id: internalRecordId,
+                     external_id: v.externalId,
+-                    message: `Cannot cancel invoice ${v.invoiceNumber} with recorded payments`,
++                    external_reference: v.invoiceNumber,
++                    description: `Invoice ${v.invoiceNumber} amount updated from ${String(rpcRes.previous_total ?? '')} to ${String(rpcRes.new_total ?? v.totalAmount)} per TallyPrime.`,
++                    expected_value: typeof rpcRes.new_total === 'number' ? rpcRes.new_total : v.totalAmount,
++                    actual_value: typeof rpcRes.previous_total === 'number' ? rpcRes.previous_total : undefined,
+                   });
+-                  continue;
+                 }
+ 
+-                const { data: cancelledInv, error: cancelInvErr } = await supabaseAdmin
+-                  .from('invoices')
+-                  .update({
+-                    tally_cancelled: true,
+-                    status: 'cancelled',
+-                    source_hash: v.sourceHash,
+-                    updated_at: new Date().toISOString(),
+-                  })
+-                  .eq('id', existingInv.id)
+-                  .eq('business_id', businessId)
+-                  .select('id')
+-                  .maybeSingle();
+-                if (cancelInvErr) throw cancelInvErr;
+-                if (!cancelledInv) throw new Error('Target invoice record not found');
++                if (typeof rpcRes.reconcile_note === 'string' && rpcRes.reconcile_note) {
++                  await upsertOpenIssue(supabaseAdmin, {
++                    business_id: businessId,
++                    connection_id: connectionId,
++                    sync_log_id: syncLogId,
++                    issue_type: 'missing_bill_details',
++                    entity_type: 'invoice',
++                    internal_record_id: internalRecordId,
++                    external_id: v.externalId,
++                    external_reference: v.invoiceNumber,
++                    description: `${v.invoiceNumber}: ${rpcRes.reconcile_note}`,
++                  });
++                } else if (rpcRes.due_date_reliable === true) {
++                  await resolveOpenIssue(supabaseAdmin, businessId, 'missing_bill_details', 'invoice', v.externalId);
++                }
+ 
++                updated++;
++                break;
++              }
++              case 'cancelled': {
+                 await upsertOpenIssue(supabaseAdmin, {
+                   business_id: businessId,
+                   connection_id: connectionId,
+                   sync_log_id: syncLogId,
+                   issue_type: 'cancelled_voucher',
+                   entity_type: 'invoice',
+-                  internal_record_id: existingInv.id,
++                  internal_record_id: internalRecordId ?? undefined,
+                   external_id: v.externalId,
+                   external_reference: v.invoiceNumber,
+                   description: `Sales voucher ${v.invoiceNumber} was cancelled in TallyPrime.`,
+                 });
+-
+-                const { data: updatedInvMap, error: invMapUpdErr } = await supabaseAdmin
+-                  .from('source_mappings')
+-                  .update({ source_hash: v.sourceHash, last_synced_at: new Date().toISOString() })
+-                  .eq('id', invMap.id)
+-                  .eq('business_id', businessId)
+-                  .eq('connection_id', connectionId)
+-                  .select('id')
+-                  .maybeSingle();
+-                if (invMapUpdErr) throw invMapUpdErr;
+-                if (!updatedInvMap) throw new Error('Source mapping record not found');
+                 updated++;
+-                continue;
++                break;
+               }
+-
+-              const existingPaid = roundCurrency(Number(existingInv.paid_amount || 0));
+-              if (!Number.isFinite(existingPaid) || existingPaid < 0) {
+-                throw new Error(`Invalid existing paid_amount on invoice ${existingInv.invoice_number}`);
+-              }
+-
+-              const incomingInvFields: Record<string, unknown> = {
+-                invoice_number: v.invoiceNumber,
+-                customer_id: customerId,
+-                invoice_date: v.invoiceDate,
+-                subtotal: v.subtotal,
+-                discount: v.discount,
+-                tax_amount: v.taxAmount,
+-                total_amount: v.totalAmount,
+-                description: v.description || 'TallyPrime Sales Voucher',
+-              };
+-
+-              const merged = mergeProtectedFields(
+-                existingInv as Record<string, unknown>,
+-                incomingInvFields,
+-                ['invoice_number', 'customer_id', 'invoice_date', 'subtotal', 'discount', 'tax_amount', 'total_amount', 'description'],
+-                String(existingInv.source || 'tally')
+-              );
+-
+-              const nextTotal =
+-                'total_amount' in merged.updates
+-                  ? roundCurrency(Number(merged.updates.total_amount))
+-                  : roundCurrency(Number(existingInv.total_amount));
+-
+-              if ('total_amount' in merged.updates && nextTotal < existingPaid) {
++              case 'stale_ignored': {
+                 await upsertOpenIssue(supabaseAdmin, {
+                   business_id: businessId,
+                   connection_id: connectionId,
+                   sync_log_id: syncLogId,
+-                  issue_type: 'balance_mismatch',
++                  issue_type: 'stale_version',
+                   entity_type: 'invoice',
+-                  internal_record_id: existingInv.id,
++                  internal_record_id: internalRecordId ?? undefined,
+                   external_id: v.externalId,
+                   external_reference: v.invoiceNumber,
+-                  description: `Tally invoice ${v.invoiceNumber} total (${nextTotal}) is less than already-recorded payments (${existingPaid}) in RecoverFlow.`,
+-                  expected_value: nextTotal,
+-                  actual_value: existingPaid,
++                  description: `Invoice ${v.invoiceNumber} incoming Tally version (${String(rpcRes.incoming_version ?? '')}) is older than stored version (${String(rpcRes.stored_version ?? '')}); ignored.`,
+                 });
+                 failed++;
+                 errors.push({
+                   external_id: v.externalId,
+-                  message: `Invoice ${v.invoiceNumber} total (${nextTotal}) is below paid_amount (${existingPaid})`,
++                  message: `Stale Tally version ignored for invoice ${v.invoiceNumber}`,
+                 });
+-                continue;
++                break;
+               }
+-
+-              const manualListInv = Array.isArray(existingInv.manually_edited_fields)
+-                ? (existingInv.manually_edited_fields as string[])
+-                : [];
+-              const existingDueSourceMap =
+-                existingInv.field_sources && typeof existingInv.field_sources === 'object'
+-                  ? (existingInv.field_sources as Record<string, string>)
+-                  : {};
+-              const isDueDateProtected =
+-                manualListInv.includes('due_date') ||
+-                existingDueSourceMap.due_date === 'manual' ||
+-                (String(existingInv.source || 'tally') !== 'tally' && Boolean(existingInv.due_date));
+-
+-              const dueDatePlan = reconcileInvoiceDueDate({
+-                existingDueDate: (existingInv.due_date as string | null) ?? null,
+-                existingStatus: ((existingInv.due_date_status as DueDateStatus) || 'unknown'),
+-                existingSource: String(existingInv.due_date_source || 'unknown'),
+-                isManuallyProtected: isDueDateProtected,
+-                incomingDueDate: v.dueDate,
+-                incomingStatus: v.dueDateStatus,
+-                incomingSource: v.dueDateSource,
+-                explicitRemoval: v.explicitDueDateRemoved,
+-              });
+-
+-              const allConflicts = dueDatePlan.conflict
+-                ? [...merged.conflicts, dueDatePlan.conflict]
+-                : merged.conflicts;
+-
+-              let hasPendingInvConflict = false;
+-              for (const conf of allConflicts) {
+-                const active = await upsertFieldConflict(supabaseAdmin, {
++              case 'unversioned_rejected': {
++                await upsertOpenIssue(supabaseAdmin, {
+                   business_id: businessId,
+                   connection_id: connectionId,
+                   sync_log_id: syncLogId,
++                  issue_type: 'unversioned_payload',
+                   entity_type: 'invoice',
+-                  internal_record_id: existingInv.id,
++                  internal_record_id: internalRecordId ?? undefined,
+                   external_id: v.externalId,
+                   external_reference: v.invoiceNumber,
+-                  field_name: conf.field_name,
+-                  previous_value: conf.previous_value,
+-                  incoming_value: conf.incoming_value,
++                  description: `Invoice ${v.invoiceNumber} payload lacked external_version even though stored mapping tracks version ${String(rpcRes.stored_version ?? '')}.`,
++                });
++                failed++;
++                errors.push({
++                  external_id: v.externalId,
++                  message: `Unversioned Tally payload rejected for invoice ${v.invoiceNumber}`,
+                 });
+-                if (active) hasPendingInvConflict = true;
++                break;
+               }
+-
+-              if (hasPendingInvConflict) {
++              case 'version_hash_conflict': {
+                 await upsertOpenIssue(supabaseAdmin, {
+                   business_id: businessId,
+                   connection_id: connectionId,
+                   sync_log_id: syncLogId,
+-                  issue_type: 'edited_conflict',
++                  issue_type: 'version_hash_conflict',
+                   entity_type: 'invoice',
+-                  internal_record_id: existingInv.id,
++                  internal_record_id: internalRecordId ?? undefined,
+                   external_id: v.externalId,
+                   external_reference: v.invoiceNumber,
+-                  description: `Invoice ${v.invoiceNumber} has protected manual edits (${allConflicts.map((c) => c.field_name).join(', ')}) conflicting with TallyPrime.`,
+-                  expected_value: v.totalAmount,
+-                  actual_value: Number(existingInv.total_amount),
++                  description: `Invoice ${v.invoiceNumber} hash changed at unchanged Tally version (${String(rpcRes.external_version ?? '')}) without an active reprocessing grant.`,
+                 });
++                failed++;
++                errors.push({
++                  external_id: v.externalId,
++                  message: `Version hash conflict for invoice ${v.invoiceNumber}`,
++                });
++                break;
+               }
+-
+-              const nextFieldSources = { ...merged.nextFieldSources };
+-              if (!isDueDateProtected) {
+-                nextFieldSources.due_date =
+-                  dueDatePlan.dueDate && (dueDatePlan.dueDateStatus === 'actual' || dueDatePlan.dueDateStatus === 'estimated')
+-                    ? 'tally'
+-                    : dueDatePlan.dueDateStatus;
+-              }
+-
+-              const updatePayload: Record<string, unknown> = {
+-                ...merged.updates,
+-                field_sources: nextFieldSources,
+-                source_hash: v.sourceHash,
+-                updated_at: new Date().toISOString(),
+-              };
+-
+-              // Ensure partial manual field protection cannot persist an arithmetic mismatch
+-              const postSub = 'subtotal' in updatePayload ? roundCurrency(Number(updatePayload.subtotal)) : roundCurrency(Number(existingInv.subtotal ?? existingInv.total_amount));
+-              const postDisc = 'discount' in updatePayload ? roundCurrency(Number(updatePayload.discount)) : roundCurrency(Number(existingInv.discount ?? 0));
+-              const postTax = 'tax_amount' in updatePayload ? roundCurrency(Number(updatePayload.tax_amount)) : roundCurrency(Number(existingInv.tax_amount ?? 0));
+-              if (
+-                postDisc > postSub ||
+-                Math.abs(roundCurrency(postSub - postDisc + postTax) - nextTotal) > 0.01
+-              ) {
+-                delete updatePayload.subtotal;
+-                delete updatePayload.discount;
+-                delete updatePayload.tax_amount;
+-                delete updatePayload.total_amount;
+-              }
+-
+-              if (dueDatePlan.changed) {
+-                updatePayload.due_date = dueDatePlan.dueDate;
+-                updatePayload.due_date_status = dueDatePlan.dueDateStatus;
+-                updatePayload.due_date_source = dueDatePlan.dueDateSource;
+-              }
+-
+-              const effectiveTotal =
+-                'total_amount' in updatePayload
+-                  ? roundCurrency(Number(updatePayload.total_amount))
+-                  : roundCurrency(Number(existingInv.total_amount));
+-
+-              updatePayload.status = deriveInvoiceStatusFromDueDate({
+-                totalAmount: effectiveTotal,
+-                paidAmount: existingPaid,
+-                dueDate: dueDatePlan.dueDate,
+-                dueDateStatus: dueDatePlan.dueDateStatus,
+-                isCancelled: false,
+-              });
+-
+-              if ('total_amount' in updatePayload && Number(existingInv.total_amount) !== Number(updatePayload.total_amount)) {
++              case 'cancelled_immutable': {
++                const existingNum = typeof rpcRes.existing_invoice_number === 'string' ? rpcRes.existing_invoice_number : v.invoiceNumber;
++                const hasManual = Boolean(rpcRes.has_active_manual_conflict);
++                const reasonDesc = !v.isCancelled
++                  ? `Cancelled invoice ${existingNum} in RecoverFlow cannot be reopened or modified by active Tally voucher ${v.invoiceNumber}.`
++                  : `Cancelled invoice ${existingNum} in RecoverFlow is immutable and cannot be modified by Tally update ${v.invoiceNumber}.`;
+                 await upsertOpenIssue(supabaseAdmin, {
+                   business_id: businessId,
+                   connection_id: connectionId,
+                   sync_log_id: syncLogId,
+-                  issue_type: 'changed_amount',
++                  issue_type: hasManual ? 'edited_conflict' : 'cancelled_voucher',
+                   entity_type: 'invoice',
+-                  internal_record_id: existingInv.id,
++                  internal_record_id: internalRecordId ?? undefined,
+                   external_id: v.externalId,
+                   external_reference: v.invoiceNumber,
+-                  description: `Invoice ${v.invoiceNumber} amount updated from ${existingInv.total_amount} to ${updatePayload.total_amount} per TallyPrime.`,
+-                  expected_value: Number(updatePayload.total_amount),
+-                  actual_value: Number(existingInv.total_amount),
++                  description: reasonDesc,
++                  expected_value: v.isCancelled ? 0 : v.totalAmount,
++                  actual_value: 0,
++                });
++                failed++;
++                errors.push({
++                  external_id: v.externalId,
++                  message: `Cancelled invoice ${existingNum} is immutable`,
+                 });
++                break;
+               }
+-
+-              const { data: updatedInv, error: invUpdErr } = await supabaseAdmin
+-                .from('invoices')
+-                .update(updatePayload)
+-                .eq('id', existingInv.id)
+-                .eq('business_id', businessId)
+-                .select('id')
+-                .maybeSingle();
+-              if (invUpdErr) throw invUpdErr;
+-              if (!updatedInv) throw new Error('Target invoice record not found');
+-
+-              if (dueDatePlan.reconciliationNote) {
++              case 'edited_conflict': {
+                 await upsertOpenIssue(supabaseAdmin, {
+                   business_id: businessId,
+                   connection_id: connectionId,
+                   sync_log_id: syncLogId,
+-                  issue_type: 'missing_bill_details',
++                  issue_type: 'edited_conflict',
+                   entity_type: 'invoice',
+-                  internal_record_id: existingInv.id,
++                  internal_record_id: internalRecordId ?? undefined,
+                   external_id: v.externalId,
+                   external_reference: v.invoiceNumber,
+-                  description: `${v.invoiceNumber}: ${dueDatePlan.reconciliationNote}`,
++                  description: `Invoice ${v.invoiceNumber} was cancelled in TallyPrime, but has manual edits in RecoverFlow. Review required.`,
++                  expected_value: 0,
++                  actual_value: typeof rpcRes.existing_total === 'number' ? rpcRes.existing_total : undefined,
++                });
++                failed++;
++                errors.push({
++                  external_id: v.externalId,
++                  message: `Cancelled voucher ${v.invoiceNumber} conflicts with manual edits`,
+                 });
+-              } else if (
+-                dueDatePlan.dueDate &&
+-                (dueDatePlan.dueDateStatus === 'actual' || dueDatePlan.dueDateStatus === 'estimated')
+-              ) {
+-                await resolveOpenIssue(supabaseAdmin, businessId, 'missing_bill_details', 'invoice', v.externalId);
++                break;
+               }
+-
+-              const { data: updatedInvMap, error: invMapUpdErr } = await supabaseAdmin
+-                .from('source_mappings')
+-                .update({ source_hash: v.sourceHash, last_synced_at: new Date().toISOString() })
+-                .eq('id', invMap.id)
+-                .eq('business_id', businessId)
+-                .eq('connection_id', connectionId)
+-                .select('id')
+-                .maybeSingle();
+-              if (invMapUpdErr) throw invMapUpdErr;
+-              if (!updatedInvMap) throw new Error('Source mapping record not found');
+-
+-              updated++;
+-            } else {
+-              // Do not silently create brand-new cancelled invoices bypassing normal invoice lifecycle rules
+-              if (v.isCancelled) {
+-                continue;
++              case 'has_payments': {
++                const paidVal = typeof rpcRes.paid_amount === 'number' ? rpcRes.paid_amount : undefined;
++                await upsertOpenIssue(supabaseAdmin, {
++                  business_id: businessId,
++                  connection_id: connectionId,
++                  sync_log_id: syncLogId,
++                  issue_type: 'cancelled_voucher',
++                  entity_type: 'invoice',
++                  internal_record_id: internalRecordId ?? undefined,
++                  external_id: v.externalId,
++                  external_reference: v.invoiceNumber,
++                  description: `Sales voucher ${v.invoiceNumber} was cancelled in TallyPrime, but already has payments (${String(paidVal ?? '')}) in RecoverFlow. Review required.`,
++                  expected_value: 0,
++                  actual_value: paidVal,
++                });
++                failed++;
++                errors.push({
++                  external_id: v.externalId,
++                  message: `Cannot cancel invoice ${v.invoiceNumber} with recorded payments`,
++                });
++                break;
+               }
+-
+-              const initialStatus = deriveInvoiceStatusFromDueDate({
+-                totalAmount: v.totalAmount,
+-                paidAmount: 0,
+-                dueDate: v.dueDate,
+-                dueDateStatus: v.dueDateStatus,
+-                isCancelled: false,
+-              });
+-
+-              const { data: newInv, error: invErr } = await supabaseAdmin
+-                .from('invoices')
+-                .insert({
++              case 'balance_conflict': {
++                const expTotal = typeof rpcRes.expected_total === 'number' ? rpcRes.expected_total : v.totalAmount;
++                const paidVal = typeof rpcRes.paid_amount === 'number' ? rpcRes.paid_amount : 0;
++                await upsertOpenIssue(supabaseAdmin, {
+                   business_id: businessId,
+-                  customer_id: customerId,
+-                  invoice_number: v.invoiceNumber,
+-                  invoice_date: v.invoiceDate,
+-                  due_date: v.dueDate,
+-                  due_date_status: v.dueDateStatus,
+-                  due_date_source: v.dueDateSource,
+-                  description: v.description || 'TallyPrime Sales Voucher',
+-                  subtotal: v.subtotal,
+-                  discount: v.discount,
+-                  tax_amount: v.taxAmount,
+-                  total_amount: v.totalAmount,
+-                  paid_amount: 0,
+-                  status: initialStatus,
+-                  source: 'tally',
++                  connection_id: connectionId,
++                  sync_log_id: syncLogId,
++                  issue_type: 'balance_mismatch',
++                  entity_type: 'invoice',
++                  internal_record_id: internalRecordId ?? undefined,
+                   external_id: v.externalId,
+-                  source_hash: v.sourceHash,
+-                  tally_cancelled: false,
+-                  field_sources: {
+-                    invoice_number: 'tally',
+-                    customer_id: 'tally',
+-                    invoice_date: 'tally',
+-                    due_date: v.dueDate ? 'tally' : 'missing',
+-                    total_amount: 'tally',
+-                    description: 'tally',
+-                  },
+-                  manually_edited_fields: [],
+-                })
+-                .select('id')
+-                .single();
+-
+-              if (invErr || !newInv) throw invErr || new Error('Insert invoice failed');
+-
+-              const { error: invMapInsErr } = await supabaseAdmin.from('source_mappings').insert({
+-                business_id: businessId,
+-                connection_id: connectionId,
+-                entity_type: 'invoice',
+-                external_company_id: companyId,
+-                external_id: v.externalId,
+-                external_reference: v.invoiceNumber,
+-                internal_record_id: newInv.id,
+-                source_hash: v.sourceHash,
+-              });
+-              if (invMapInsErr) throw invMapInsErr;
+-
+-              if (!v.dueDate) {
++                  external_reference: v.invoiceNumber,
++                  description: `Tally invoice ${v.invoiceNumber} total (${expTotal}) is less than already-recorded payments (${paidVal}) in RecoverFlow.`,
++                  expected_value: expTotal,
++                  actual_value: paidVal,
++                });
++                failed++;
++                errors.push({
++                  external_id: v.externalId,
++                  message: `Invoice ${v.invoiceNumber} total (${expTotal}) is below paid_amount (${paidVal})`,
++                });
++                break;
++              }
++              case 'duplicate_invoice_number': {
+                 await upsertOpenIssue(supabaseAdmin, {
+                   business_id: businessId,
+                   connection_id: connectionId,
+                   sync_log_id: syncLogId,
+-                  issue_type: 'missing_bill_details',
++                  issue_type: 'duplicate_voucher',
+                   entity_type: 'invoice',
+-                  internal_record_id: newInv.id,
++                  internal_record_id: internalRecordId ?? undefined,
+                   external_id: v.externalId,
+                   external_reference: v.invoiceNumber,
+-                  description: `Voucher ${v.invoiceNumber} did not specify a bill due date in Tally; kept unknown and excluded from overdue aging.`,
++                  description: `Invoice number ${v.invoiceNumber} collides with an existing invoice in RecoverFlow and could not be mapped automatically.`,
++                });
++                failed++;
++                errors.push({
++                  external_id: v.externalId,
++                  message: `Duplicate invoice number ${v.invoiceNumber} conflict`,
+                 });
++                break;
++              }
++              default: {
++                throw new Error(`Unexpected sync_upsert_tally_invoice outcome: ${outcome || 'empty'}`);
+               }
+-
+-              created++;
+             }
+           } catch (e) {
+             failed++;
+@@ -2683,7 +2531,6 @@ Deno.serve(async (req: Request) => {
+ 
+     if (action === 'complete_run') {
+       const ALLOWED_COMPLETE_STATUSES = new Set(['completed', 'partial', 'failed']);
+-      const SAFE_FAILED_ERROR_MESSAGE = 'Tally sync failed. Check the local agent logs for details.';
+ 
+       const syncLogId = typeof body?.sync_log_id === 'string' ? body.sync_log_id.trim() : '';
+       if (!syncLogId) {
+@@ -2697,75 +2544,26 @@ Deno.serve(async (req: Request) => {
+         return jsonResponse({ error: 'Unsupported sync run status' }, 400);
+       }
+ 
+-      // Never trust or store caller-supplied body.error_message; use only the fixed safe message or null.
+-      const sanitizedLastError = status === 'failed' ? SAFE_FAILED_ERROR_MESSAGE : null;
+-
+-      const { data: updatedSyncLog, error: syncLogErr } = await supabaseAdmin
+-        .from('sync_logs')
+-        .update({
+-          status,
+-          completed_at: new Date().toISOString(),
+-        })
+-        .eq('id', syncLogId)
+-        .eq('business_id', businessId)
+-        .eq('connection_id', connectionId)
+-        .select('id')
+-        .maybeSingle();
+-
+-      if (syncLogErr) {
+-        return jsonResponse({ error: 'Failed to update sync run log' }, 500);
+-      }
+-      if (!updatedSyncLog) {
+-        return jsonResponse({ error: 'Sync run log not found' }, 404);
+-      }
+-
+-      const [issuesRes, conflictsRes] = await Promise.all([
+-        supabaseAdmin
+-          .from('reconciliation_issues')
+-          .select('id', { count: 'exact', head: true })
+-          .eq('business_id', businessId)
+-          .eq('status', 'open'),
+-        supabaseAdmin
+-          .from('sync_field_conflicts')
+-          .select('id', { count: 'exact', head: true })
+-          .eq('business_id', businessId)
+-          .eq('status', 'pending'),
+-      ]);
++      const { data: completeData, error: completeErr } = await supabaseAdmin.rpc('sync_complete_run', {
++        p_business_id: businessId,
++        p_connection_id: connectionId,
++        p_sync_log_id: syncLogId,
++        p_status: status,
++      });
+ 
+-      if (issuesRes.error || conflictsRes.error) {
+-        return jsonResponse({ error: 'Failed to verify reconciliation status' }, 500);
++      if (completeErr) {
++        return jsonResponse({ error: sanitizeErrorMessage(completeErr, 'Failed to complete sync run') }, 500);
+       }
+ 
+-      const openIssuesCount = issuesRes.count || 0;
+-      const pendingConflictsCount = conflictsRes.count || 0;
+-
+-      const nextConnStatus =
+-        status === 'failed'
+-          ? 'sync_failed'
+-          : openIssuesCount + pendingConflictsCount > 0
+-            ? 'reconciliation_required'
+-            : 'connected';
+-
+-      const connUpdate: Record<string, unknown> = {
+-        status: nextConnStatus,
+-        last_error: sanitizedLastError,
+-        updated_at: new Date().toISOString(),
+-      };
+-      if (status !== 'failed') {
+-        connUpdate.last_sync_at = new Date().toISOString();
++      const completeRes = (completeData || {}) as Record<string, unknown>;
++      if (completeRes.status === 'not_found') {
++        return jsonResponse({ error: 'Sync run log not found' }, 404);
+       }
+-
+-      const { error: connErr } = await supabaseAdmin
+-        .from('integration_connections')
+-        .update(connUpdate)
+-        .eq('id', connectionId)
+-        .eq('business_id', businessId);
+-
+-      if (connErr) {
+-        return jsonResponse({ error: 'Failed to update integration connection status' }, 500);
++      if (completeRes.status !== 'ok' || typeof completeRes.connection_status !== 'string') {
++        return jsonResponse({ error: 'Unexpected sync completion response' }, 500);
+       }
+ 
+-      return jsonResponse({ ok: true, connection_status: nextConnStatus });
++      return jsonResponse({ ok: true, connection_status: completeRes.connection_status });
+     }
+ 
+     return jsonResponse({ error: `Unsupported action: ${action}` }, 400);
+diff --git a/supabase/functions/tally-sync/syncLogic.ts b/supabase/functions/tally-sync/syncLogic.ts
+index 5eb5845..27c26db 100644
+--- a/supabase/functions/tally-sync/syncLogic.ts
++++ b/supabase/functions/tally-sync/syncLogic.ts
+@@ -70,7 +70,7 @@ export function getBusinessLocalDateStr(
+   businessTimeZone?: string,
+   referenceNow: Date = new Date()
+ ): string {
+-  const tz = (businessTimeZone ?? 'UTC').trim();
++  const tz = (businessTimeZone ?? 'Asia/Kolkata').trim();
+   if (!tz) {
+     throw new Error('Invalid business timezone: empty string');
+   }
+@@ -736,7 +736,8 @@ export function deriveInvoiceStatusFromDueDate(params: {
+     throw new Error('todayStr cannot be empty when explicitly provided');
+   }
+ 
+-  if (paidRounded >= totalRounded && totalRounded > 0) return 'paid';
++  if (paidRounded >= totalRounded) return 'paid';
++  if (paidRounded > 0) return 'partially_paid';
+ 
+   if (
+     normalizedDueDate &&
+@@ -746,6 +747,5 @@ export function deriveInvoiceStatusFromDueDate(params: {
+   ) {
+     return 'overdue';
+   }
+-  if (paidRounded > 0) return 'partially_paid';
+   return 'unpaid';
+ }
+diff --git a/tally-sync-agent/app/data_transformer.py b/tally-sync-agent/app/data_transformer.py
+index 7b4ee31..b1b94c7 100644
+--- a/tally-sync-agent/app/data_transformer.py
++++ b/tally-sync-agent/app/data_transformer.py
+@@ -173,6 +173,16 @@ class TallyDataTransformer:
+         subtotal = round(max(0.0, total_amount - tax_amount), 2)
+         cust_ext_id = ledger_guid_map.get(party_name.lower()) if ledger_guid_map else None
+ 
++        external_version: Optional[int] = None
++        raw_alter = raw.get("alter_id")
++        if raw_alter is not None and not isinstance(raw_alter, bool) and str(raw_alter).strip() != "":
++            try:
++                parsed_alter = int(str(raw_alter).strip())
++                if parsed_alter >= 0:
++                    external_version = parsed_alter
++            except (ValueError, TypeError):
++                external_version = None
++
+         payload = {
+             "external_id": str(raw.get("guid") or inv_num).strip(),
+             "invoice_number": inv_num,
+@@ -190,6 +200,7 @@ class TallyDataTransformer:
+             "is_cancelled": is_cancelled,
+         }
+         payload["source_hash"] = compute_source_hash(payload)
++        payload["external_version"] = external_version
+         return payload
+ 
+     @staticmethod
+diff --git a/tally-sync-agent/tests/test_tally_agent.py b/tally-sync-agent/tests/test_tally_agent.py
+index 8791c50..df24a95 100644
+--- a/tally-sync-agent/tests/test_tally_agent.py
++++ b/tally-sync-agent/tests/test_tally_agent.py
+@@ -232,6 +232,7 @@ class TestTallySyncAgent(unittest.TestCase):
+         self.assertEqual(t_sale["total_amount"], 30680.0)
+         self.assertEqual(t_sale["tax_amount"], 4680.0)
+         self.assertEqual(t_sale["due_date"], "2027-01-13")
++        self.assertEqual(t_sale["external_version"], 101)
+ 
+         receipts = extractor.fetch_vouchers("Receipt", "UttarwarTraders")
+         t_rcpt = TallyDataTransformer.transform_receipt_voucher(receipts[0])
+@@ -648,6 +649,33 @@ class TestTallySyncAgent(unittest.TestCase):
+         self.assertGreater(len(rp.get("seen_payment_external_ids", [])), 0)
+         self.assertEqual(complete_calls[-1]["status"], "completed")
+ 
++    def test_sales_voucher_external_version_extraction(self):
++        base = {
++            "guid": "vch-ext-ver-1",
++            "voucher_number": "INV-VER-1",
++            "date": "20261215",
++            "party_name": "Aditya",
++            "amount": 1000.0,
++            "tax_amount": 0.0,
++            "is_cancelled": False,
++        }
++
++        v_zero = TallyDataTransformer.transform_sales_voucher({**base, "alter_id": "0"})
++        self.assertEqual(v_zero["external_version"], 0)
++
++        v_high = TallyDataTransformer.transform_sales_voucher({**base, "alter_id": 425})
++        self.assertEqual(v_high["external_version"], 425)
++        self.assertEqual(v_zero["source_hash"], v_high["source_hash"])
++
++        v_missing = TallyDataTransformer.transform_sales_voucher({**base, "alter_id": ""})
++        self.assertIsNone(v_missing["external_version"])
++
++        v_negative = TallyDataTransformer.transform_sales_voucher({**base, "alter_id": "-3"})
++        self.assertIsNone(v_negative["external_version"])
++
++        v_non_numeric = TallyDataTransformer.transform_sales_voucher({**base, "alter_id": "abc"})
++        self.assertIsNone(v_non_numeric["external_version"])
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

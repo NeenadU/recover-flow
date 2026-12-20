@@ -24,7 +24,8 @@ import {
 } from 'lucide-react';
 
 export const FollowUpsPage: React.FC = () => {
-  const { currentBusiness } = useAuth();
+  const { currentBusiness, settings } = useAuth();
+  const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [followUps, setFollowUps] = useState<FollowUp[]>([]);
   const [loading, setLoading] = useState(true);
@@ -48,6 +49,7 @@ export const FollowUpsPage: React.FC = () => {
         .eq('business_id', currentBusiness.id)
         .neq('status', 'paid')
         .neq('status', 'cancelled')
+        .neq('status', 'draft')
         .order('due_date', { ascending: true });
 
       if (invErr) throw invErr;
@@ -93,7 +95,7 @@ export const FollowUpsPage: React.FC = () => {
         return;
       }
 
-      const days = getOverdueDays(inv.due_date);
+      const days = getOverdueDays(inv.due_date, businessTimeZone);
 
       if (days === 0) {
         dueToday.push(inv);
@@ -116,7 +118,7 @@ export const FollowUpsPage: React.FC = () => {
       overdue30plus,
       missingDueDate,
     };
-  }, [invoices]);
+  }, [invoices, businessTimeZone]);
 
   const handleLaunchReminder = (inv: Invoice) => {
     if (!inv.customer) {
@@ -150,7 +152,7 @@ export const FollowUpsPage: React.FC = () => {
       <div className="divide-y divide-slate-100">
         {filtered.map((inv) => {
           const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-          const days = getOverdueDays(inv.due_date);
+          const days = getOverdueDays(inv.due_date, businessTimeZone);
 
           // Count other pending invoices for this customer
           const customerPending = invoices.filter(

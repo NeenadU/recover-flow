@@ -5,7 +5,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { BusinessSettings, Customer, Invoice, InvoiceItem, InvoiceStatus } from '@/types/database';
 import { extractErrorMessage } from '@/lib/auth/onboardingRouting';
 import { buildInvoiceFormDefaults, calculateEditedInvoiceTotals, calculateInvoiceTotals, resolveCreateInvoiceNumberPayload } from '@/lib/invoiceNumbering';
-import { formatCurrency, formatDate, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '@/lib/formatters';
+import { deriveCanonicalInvoiceStatus, formatCurrency, formatDate, getBusinessLocalDateStr, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate, isInvoiceOverdue } from '@/lib/formatters';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
 import { CsvImportModal } from '@/components/modals/CsvImportModal';
 import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
@@ -52,6 +52,7 @@ import {
 
 export const InvoicesPage: React.FC = () => {
   const { currentBusiness, settings, refreshBusiness } = useAuth();
+  const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [invoices, setInvoices] = useState<Invoice[]>([]);
@@ -137,25 +138,12 @@ export const InvoicesPage: React.FC = () => {
 
       if (custErr) throw custErr;
 
-      // Update overdue status dynamically
-      const todayStr = new Date().toISOString().split('T')[0];
-      const updatedInvoices = ((invData || []) as Invoice[]).map((inv) => {
-        let derivedStatus = inv.status;
-        const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-
-        if (inv.status !== 'cancelled') {
-          if (remaining <= 0) {
-            derivedStatus = 'paid';
-          } else if (hasReliableDueDate(inv) && inv.due_date! < todayStr) {
-            derivedStatus = 'overdue';
-          } else if (Number(inv.paid_amount) > 0) {
-            derivedStatus = 'partially_paid';
-          } else {
-            derivedStatus = 'unpaid';
-          }
-        }
-        return { ...inv, status: derivedStatus };
-      });
+      // Normalize canonical invoice status in business timezone
+      const todayStr = getBusinessLocalDateStr(businessTimeZone);
+      const updatedInvoices = ((invData || []) as Invoice[]).map((inv) => ({
+        ...inv,
+        status: deriveCanonicalInvoiceStatus(inv, businessTimeZone, todayStr),
+      }));
 
       setInvoices(updatedInvoices);
       setCustomers((custData || []) as Customer[]);
@@ -194,13 +182,12 @@ export const InvoicesPage: React.FC = () => {
     setSuggestedInvoiceNumber(defaults.suggestedInvoiceNumber);
     setInvoiceNumber(defaults.suggestedInvoiceNumber);
 
-    const today = new Date();
-    const todayStr = today.toISOString().split('T')[0];
+    const todayStr = getBusinessLocalDateStr(businessTimeZone);
     setInvoiceDate(todayStr);
 
-    const due = new Date();
-    due.setDate(today.getDate() + defaults.defaultPaymentTermsDays);
-    setDueDate(due.toISOString().split('T')[0]);
+    const baseDate = new Date(`${todayStr}T00:00:00.000Z`);
+    baseDate.setUTCDate(baseDate.getUTCDate() + defaults.defaultPaymentTermsDays);
+    setDueDate(baseDate.toISOString().split('T')[0]);
 
     setCustomerId(customers[0]?.id || '');
     setDiscount(0);
@@ -606,9 +593,10 @@ export const InvoicesPage: React.FC = () => {
       if (!matchesSearch) return false;
 
       if (statusFilter === 'all') return true;
+      if (statusFilter === 'overdue') return isInvoiceOverdue(inv, businessTimeZone);
       return inv.status === statusFilter;
     });
-  }, [invoices, searchQuery, statusFilter]);
+  }, [invoices, searchQuery, statusFilter, businessTimeZone]);
 
   // Multi-select helpers for combined WhatsApp reminders
   const openFilteredInvoices = useMemo(
@@ -689,6 +677,7 @@ export const InvoicesPage: React.FC = () => {
                 customers,
                 invoices,
                 payments: [],
+                businessTimeZone,
               });
               exportSheetsToFile(sheets, 'RecoverFlow_Invoices', 'xlsx');
               toast.success('Invoices exported to Excel (.xlsx)');
@@ -873,7 +862,7 @@ export const InvoicesPage: React.FC = () => {
                 ) : (
                   filteredInvoices.map((inv) => {
                     const remaining = Math.max(0, Number(inv.total_amount) - Number(inv.paid_amount));
-                    const days = getInvoiceOverdueDays(inv);
+                    const days = getInvoiceOverdueDays(inv, businessTimeZone);
                     const reliableDue = hasReliableDueDate(inv);
                     const isSelectable = remaining > 0 && inv.status !== 'cancelled';
                     const isSelected = selectedInvoiceIds.includes(inv.id);

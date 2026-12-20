@@ -70,7 +70,7 @@ export function getBusinessLocalDateStr(
   businessTimeZone?: string,
   referenceNow: Date = new Date()
 ): string {
-  const tz = (businessTimeZone ?? 'UTC').trim();
+  const tz = (businessTimeZone ?? 'Asia/Kolkata').trim();
   if (!tz) {
     throw new Error('Invalid business timezone: empty string');
   }
@@ -736,7 +736,8 @@ export function deriveInvoiceStatusFromDueDate(params: {
     throw new Error('todayStr cannot be empty when explicitly provided');
   }
 
-  if (paidRounded >= totalRounded && totalRounded > 0) return 'paid';
+  if (paidRounded >= totalRounded) return 'paid';
+  if (paidRounded > 0) return 'partially_paid';
 
   if (
     normalizedDueDate &&
@@ -746,6 +747,5 @@ export function deriveInvoiceStatusFromDueDate(params: {
   ) {
     return 'overdue';
   }
-  if (paidRounded > 0) return 'partially_paid';
   return 'unpaid';
 }

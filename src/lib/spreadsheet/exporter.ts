@@ -2,7 +2,7 @@ import * as XLSX from 'xlsx';
 import Papa from 'papaparse';
 import { format } from 'date-fns';
 import { Customer, CustomerOpeningBalance, Invoice, Payment } from '../../types/database';
-import { formatDate, getAgingBucket, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '../formatters';
+import { formatDate, getAgingBucket, getBusinessLocalDateStr, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate, isInvoiceOverdue } from '../formatters';
 
 export type ExportFormat = 'xlsx' | 'csv';
 export type ExportCategory =
@@ -21,6 +21,7 @@ export interface ExportDataInput {
   invoices: Invoice[];
   payments: Payment[];
   openingBalances?: CustomerOpeningBalance[];
+  businessTimeZone?: string;
 }
 
 export interface SheetSpec {
@@ -117,8 +118,8 @@ export function buildExportSheets(
   category: ExportCategory,
   data: ExportDataInput
 ): SheetSpec[] {
-  const { customers, invoices, payments, openingBalances = [] } = data;
-  const todayStr = new Date().toISOString().split('T')[0];
+  const { customers, invoices, payments, openingBalances = [], businessTimeZone = 'Asia/Kolkata' } = data;
+  const todayStr = getBusinessLocalDateStr(businessTimeZone);
 
   const customerMap = new Map<string, Customer>();
   customers.forEach((c) => customerMap.set(c.id, c));
@@ -130,7 +131,7 @@ export function buildExportSheets(
       const totalPaid = custInvs.reduce((s, i) => s + Number(i.paid_amount), 0);
       const outstanding = Math.max(0, totalInvoiced - totalPaid);
       const overdue = custInvs
-        .filter((i) => hasReliableDueDate(i) && i.due_date! < todayStr && Number(i.total_amount) - Number(i.paid_amount) > 0)
+        .filter((i) => isInvoiceOverdue(i, businessTimeZone, todayStr))
         .reduce((s, i) => s + (Number(i.total_amount) - Number(i.paid_amount)), 0);
 
       return {
@@ -345,10 +346,7 @@ export function buildExportSheets(
 
   if (category === 'overdue_invoices') {
     const rows = invoices
-      .filter((i) => {
-        const rem = Number(i.total_amount) - Number(i.paid_amount);
-        return i.status !== 'cancelled' && rem > 0 && hasReliableDueDate(i) && getInvoiceOverdueDays(i) > 0;
-      })
+      .filter((i) => isInvoiceOverdue(i, businessTimeZone, todayStr))
       .map((i) => {
         const cust = i.customer || customerMap.get(i.customer_id);
         const rem = Number(i.total_amount) - Number(i.paid_amount);
@@ -358,8 +356,8 @@ export function buildExportSheets(
           'Customer Phone': cust?.phone || '',
           'Invoice Date': formatDate(i.invoice_date),
           'Due Date': formatDate(i.due_date),
-          'Days Overdue': getOverdueDays(i.due_date),
-          'Aging Bucket': getAgingBucket(i.due_date),
+          'Days Overdue': getOverdueDays(i.due_date, businessTimeZone, todayStr),
+          'Aging Bucket': getAgingBucket(i.due_date, businessTimeZone, todayStr),
           'Total Amount': Number(i.total_amount),
           'Paid Amount': Number(i.paid_amount),
           'Overdue Balance': rem,
@@ -382,13 +380,13 @@ export function buildExportSheets(
         const cust = i.customer || customerMap.get(i.customer_id);
         const rem = Number(i.total_amount) - Number(i.paid_amount);
         const reliable = hasReliableDueDate(i);
-        const bucket = reliable ? getAgingBucket(i.due_date) : null;
+        const bucket = reliable ? getAgingBucket(i.due_date, businessTimeZone, todayStr) : null;
         return {
           'Customer Name': cust?.name || '',
           Phone: cust?.phone || '',
           'Invoice Number': i.invoice_number,
           'Due Date': reliable ? formatDate(i.due_date) : i.due_date_status === 'unknown' ? 'Unverified' : 'Missing',
-          'Days Past Due': reliable ? Math.max(0, getOverdueDays(i.due_date)) : 0,
+          'Days Past Due': reliable ? Math.max(0, getOverdueDays(i.due_date, businessTimeZone, todayStr)) : 0,
           Current: bucket === 'current' ? rem : 0,
           '1-30 Days': bucket === '1-30' ? rem : 0,
           '31-60 Days': bucket === '31-60' ? rem : 0,

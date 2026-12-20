@@ -53,6 +53,7 @@ export interface BusinessSettings {
   default_tax_rate: number;
   whatsapp_template: string;
   signature_text: string;
+  timezone?: string;
   updated_at: string;
 }
 

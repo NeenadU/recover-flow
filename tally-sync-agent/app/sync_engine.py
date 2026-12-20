@@ -1,5 +1,6 @@
+import math
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .api_client import ApiClientError, RecoverFlowApiClient
 from .checkpoint_manager import CheckpointManager
@@ -10,6 +11,116 @@ from .data_transformer import TallyDataTransformer, normalize_tally_date
 from .retry_manager import NonRetryableError, RetryManager
 
 SAFE_SYNC_FAILED_MESSAGE = "Tally sync failed. Check local agent logs for details."
+_PERMANENT_RECONCILIATION_ERROR_CODES = frozenset({
+    "INVALID_REQUEST",
+    "INVALID_RECORD",
+    "BALANCE_NOT_REGISTERED",
+    "BALANCE_RECORD_MISMATCH",
+    "CUSTOMER_MAPPING_MISSING",
+    "CUSTOMER_MAPPING_CHANGED",
+    "CUSTOMER_NOT_FOUND",
+    "RECONCILIATION_INCOMPLETE",
+    "SYNC_RUN_NOT_ACTIVE",
+    "ENTITY_BATCH_FAILED",
+    "TALLY_COMPANY_UNBOUND",
+    "TALLY_COMPANY_MISMATCH",
+})
+_TRANSIENT_RECONCILIATION_ERROR_CODES = frozenset({
+    "TRANSIENT_PROCESSING_ERROR",
+    "TRANSIENT_FINALIZATION_ERROR",
+})
+
+
+def _customer_balance_batches(
+    records: List[Dict[str, Any]],
+    configured_batch_size: int,
+) -> List[Tuple[List[Dict[str, Any]], bool]]:
+    batch_size = min(max(1, configured_batch_size), 500)
+    batches = [
+        records[index : index + batch_size]
+        for index in range(0, len(records), batch_size)
+    ] or [[]]
+    return [
+        (batch, index == len(batches) - 1)
+        for index, batch in enumerate(batches)
+    ]
+
+
+def _validate_customer_balance_response(
+    response: Any,
+    final_batch: bool,
+) -> Dict[str, Any]:
+    if not isinstance(response, dict):
+        raise NonRetryableError("Malformed customer balance reconciliation response")
+
+    count_fields = ("processed", "matched", "mismatched", "resolved", "failed")
+    errors = response.get("errors")
+    if (
+        not isinstance(response.get("ok"), bool)
+        or any(
+            not isinstance(response.get(field), int)
+            or isinstance(response.get(field), bool)
+            or response[field] < 0
+            for field in count_fields
+        )
+        or not isinstance(errors, list)
+        or not isinstance(response.get("reconciliation_completed"), bool)
+    ):
+        raise NonRetryableError("Malformed customer balance reconciliation response")
+
+    failed = response["failed"]
+    if response["ok"] is True:
+        if failed != 0 or errors:
+            raise NonRetryableError("Malformed customer balance reconciliation response")
+        if final_batch and response["reconciliation_completed"] is not True:
+            raise NonRetryableError(
+                "Server did not confirm final customer balance reconciliation"
+            )
+        if not final_batch and response["reconciliation_completed"] is not False:
+            raise NonRetryableError(
+                "Server unexpectedly completed reconciliation before the final batch"
+            )
+        return response
+
+    if failed == 0 or not errors or response["reconciliation_completed"]:
+        raise NonRetryableError("Malformed customer balance reconciliation response")
+
+    error_codes = []
+    for error in errors:
+        if (
+            not isinstance(error, dict)
+            or not isinstance(error.get("code"), str)
+            or not isinstance(error.get("message"), str)
+        ):
+            raise NonRetryableError("Malformed customer balance reconciliation error")
+        error_codes.append(error["code"])
+
+    if any(code in _PERMANENT_RECONCILIATION_ERROR_CODES for code in error_codes):
+        raise NonRetryableError("Customer balance reconciliation rejected the request")
+
+    if any(code not in _TRANSIENT_RECONCILIATION_ERROR_CODES for code in error_codes):
+        raise NonRetryableError("Unknown customer balance reconciliation error code")
+
+    raise ApiClientError("Customer balance reconciliation batch reported failure")
+
+
+def _retry_customer_balance_batch(
+    reconcile_call: Callable[[], Any],
+    retry_manager: RetryManager,
+    logger,
+    operation_name: str,
+    final_batch: bool,
+) -> Dict[str, Any]:
+    def send_and_validate() -> Dict[str, Any]:
+        response = reconcile_call()
+        return _validate_customer_balance_response(response, final_batch)
+
+    return retry_manager.execute(
+        send_and_validate,
+        retry_exceptions=(ApiClientError,),
+        logger=logger,
+        operation_name=operation_name,
+    )
 
 
 class SyncEngine:
@@ -242,6 +353,68 @@ class SyncEngine:
                         "Skipping missing-voucher reconciliation and withholding voucher checkpoints because batch failures occurred"
                     )
 
+            # Compare customer closing balances only after all three entity batches have finished.
+            # Replaying this action is safe: it upserts current mismatches and resolves matching ones.
+            all_batches_succeeded = (
+                ledger_stats["failed"] == 0
+                and sales_stats["failed"] == 0
+                and receipt_stats["failed"] == 0
+            )
+            balance_records = []
+            for ledger in ledgers:
+                external_id = str(ledger.get("external_id") or "").strip()
+                name = str(ledger.get("name") or external_id or "<unknown>")
+                closing_balance = ledger.get("closing_balance")
+                closing_direction = ledger.get("closing_direction")
+                if (
+                    not external_id
+                    or not isinstance(closing_balance, (int, float))
+                    or isinstance(closing_balance, bool)
+                    or not math.isfinite(float(closing_balance))
+                    or closing_balance < 0
+                    or closing_direction not in ("debit", "credit")
+                ):
+                    raise ValueError(
+                        f"Customer ledger '{name}' cannot be reconciled because its closing balance or external ID is invalid"
+                    )
+                balance_records.append({
+                    "external_id": external_id,
+                    "name": name,
+                    "closing_balance": closing_balance,
+                    "closing_direction": closing_direction,
+                })
+
+            if all_batches_succeeded:
+                try:
+                    # The Edge Function accepts at most 500 records per request.
+                    balance_batches = _customer_balance_batches(
+                        balance_records,
+                        self.config.batch_size,
+                    )
+                    for batch_index, (balance_batch, final_batch) in enumerate(balance_batches):
+                        _retry_customer_balance_batch(
+                            lambda b=balance_batch, final=final_batch: self.api_client.reconcile_customer_balances(
+                                sync_log_id=sync_log_id,
+                                external_company_id=company.id,
+                                records=b,
+                                final_batch=final,
+                            ),
+                            self.retry_manager,
+                            logger=self.logger,
+                            operation_name=f"reconcile_customer_balances_batch_{batch_index + 1}",
+                            final_batch=final_batch,
+                        )
+                except NonRetryableError:
+                    raise
+                except Exception as balance_exc:
+                    reconciliation_failed = True
+                    self.logger.error(f"Customer closing-balance reconciliation failed: {balance_exc}")
+            elif not all_batches_succeeded:
+                reconciliation_failed = True
+                self.logger.error(
+                    "Skipping customer closing-balance reconciliation because one or more entity batches failed"
+                )
+
             total_failed = ledger_stats["failed"] + sales_stats["failed"] + receipt_stats["failed"]
             final_status = "completed" if (total_failed == 0 and not reconciliation_failed) else "partial"
 
@@ -255,13 +428,21 @@ class SyncEngine:
                 "receipt_vouchers": receipt_stats,
                 "reconciliation_failed": reconciliation_failed,
             }
-        except Exception:
+        except Exception as sync_error:
             try:
-                self.api_client.complete_sync_run(
-                    sync_log_id,
-                    status="failed",
-                    error_message=SAFE_SYNC_FAILED_MESSAGE,
+                self.retry_manager.execute(
+                    lambda: self.api_client.complete_sync_run(
+                        sync_log_id,
+                        status="failed",
+                        error_message=SAFE_SYNC_FAILED_MESSAGE,
+                    ),
+                    retry_exceptions=(ApiClientError,),
+                    logger=self.logger,
+                    operation_name="complete_failed_sync_run",
                 )
-            except Exception:
-                pass
+            except Exception as completion_error:
+                self.logger.error(
+                    f"Failed to finalize sync run {sync_log_id} after sync error "
+                    f"{sync_error.__class__.__name__}: {completion_error}"
+                )
             raise

@@ -50,7 +50,10 @@ class TallyDataExtractor:
     </DESC>
   </BODY>
 </ENVELOPE>"""
-        root = self.client.request_xml(xml_req)
+        root = self.client.request_xml(
+            xml_req,
+            operation="ledger extraction",
+        )
         return self.parse_ledgers_xml(root)
 
     def _is_customer_group(self, parent_group: str) -> bool:
@@ -67,6 +70,7 @@ class TallyDataExtractor:
             guid = (elem.findtext("GUID") or name).strip()
             address_lines = [a.text.strip() for a in elem.findall(".//ADDRESS.LIST/ADDRESS") if a.text and a.text.strip()]
             phone = (elem.findtext("LEDGERMOBILE") or elem.findtext("LEDGERPHONE") or "").strip()
+            closing_balance = elem.findtext("CLOSINGBALANCE")
 
             results.append({
                 "guid": guid,
@@ -77,7 +81,7 @@ class TallyDataExtractor:
                 "email": (elem.findtext("EMAIL") or "").strip(),
                 "gstin": (elem.findtext("PARTYGSTIN") or elem.findtext("GSTIN") or "").strip(),
                 "opening_balance": (elem.findtext("OPENINGBALANCE") or "0").strip(),
-                "closing_balance": (elem.findtext("CLOSINGBALANCE") or "0").strip(),
+                "closing_balance": closing_balance.strip() if closing_balance is not None else None,
                 "credit_period": (elem.findtext("CREDITPERIOD") or "").strip(),
             })
         return results
@@ -132,7 +136,10 @@ class TallyDataExtractor:
     </DESC>
   </BODY>
 </ENVELOPE>"""
-        root = self.client.request_xml(xml_req)
+        root = self.client.request_xml(
+            xml_req,
+            operation=f"{voucher_type} voucher extraction",
+        )
         return self.parse_vouchers_xml(root, expected_type=voucher_type)
 
     @staticmethod
@@ -224,7 +231,10 @@ class TallyDataExtractor:
     </DESC>
   </BODY>
 </ENVELOPE>"""
-        root = self.client.request_xml(xml_req)
+        root = self.client.request_xml(
+            xml_req,
+            operation="outstanding bill extraction",
+        )
         return self.parse_bills_xml(root)
 
     @staticmethod

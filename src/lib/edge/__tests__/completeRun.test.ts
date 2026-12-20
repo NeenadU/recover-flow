@@ -21,6 +21,7 @@ interface MockDbState {
   reconciliation_issues: Array<Record<string, unknown>>;
   sync_field_conflicts: Array<Record<string, unknown>>;
   recordedUpdates: Array<{ table: string; payload: Record<string, unknown>; filters: FilterOp[] }>;
+  recordedRpcs?: Array<{ fn: string; args: Record<string, unknown> }>;
   failOn?: {
     syncLogsUpdate?: string;
     reconciliationCount?: string;
@@ -30,6 +31,86 @@ interface MockDbState {
 
 function createMockSupabaseAdmin(state: MockDbState) {
   return {
+    rpc(fn: string, args: Record<string, unknown>) {
+      if (!state.recordedRpcs) state.recordedRpcs = [];
+      state.recordedRpcs.push({ fn, args });
+      if (fn === 'sync_complete_run') {
+        if (state.failOn?.syncLogsUpdate) {
+          return Promise.resolve({ data: null, error: { message: state.failOn.syncLogsUpdate } });
+        }
+        if (state.failOn?.reconciliationCount) {
+          return Promise.resolve({ data: null, error: { message: state.failOn.reconciliationCount } });
+        }
+        if (state.failOn?.connectionsUpdate) {
+          return Promise.resolve({ data: null, error: { message: state.failOn.connectionsUpdate } });
+        }
+        const log = state.sync_logs.find(
+          (l) =>
+            l.id === args.p_sync_log_id &&
+            l.business_id === args.p_business_id &&
+            l.connection_id === args.p_connection_id
+        );
+        const conn = state.integration_connections.find(
+          (c) => c.id === args.p_connection_id && c.business_id === args.p_business_id
+        );
+        if (!log || !conn) {
+          return Promise.resolve({ data: { status: 'not_found' }, error: null });
+        }
+        const runStatus = String(args.p_status || '');
+        if (log.status !== 'running') {
+          if (log.status === runStatus) {
+            const openIssues = state.reconciliation_issues.filter(
+              (r) => r.business_id === args.p_business_id && r.status === 'open'
+            ).length;
+            const pendingConflicts = state.sync_field_conflicts.filter(
+              (r) => r.business_id === args.p_business_id && r.status === 'pending'
+            ).length;
+            const nextConnStatus =
+              runStatus === 'failed'
+                ? 'sync_failed'
+                : openIssues + pendingConflicts > 0
+                  ? 'reconciliation_required'
+                  : 'connected';
+            return Promise.resolve({
+              data: { status: 'ok', idempotent: true, connection_status: nextConnStatus },
+              error: null,
+            });
+          }
+          return Promise.resolve({
+            data: {
+              status: 'conflict',
+              existing_status: log.status,
+              requested_status: runStatus,
+            },
+            error: null,
+          });
+        }
+        log.status = runStatus;
+        log.completed_at = new Date().toISOString();
+        const openIssues = state.reconciliation_issues.filter(
+          (r) => r.business_id === args.p_business_id && r.status === 'open'
+        ).length;
+        const pendingConflicts = state.sync_field_conflicts.filter(
+          (r) => r.business_id === args.p_business_id && r.status === 'pending'
+        ).length;
+        const nextConnStatus =
+          runStatus === 'failed'
+            ? 'sync_failed'
+            : openIssues + pendingConflicts > 0
+              ? 'reconciliation_required'
+              : 'connected';
+        conn.status = nextConnStatus;
+        conn.last_error =
+          runStatus === 'failed' ? 'Tally sync failed. Check the local agent logs for details.' : null;
+        if (runStatus !== 'failed') conn.last_sync_at = new Date().toISOString();
+        conn.updated_at = new Date().toISOString();
+        return Promise.resolve({
+          data: { status: 'ok', connection_status: nextConnStatus },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: null, error: { message: `Unexpected RPC: ${fn}` } });
+    },
     from(table: string) {
       const filters: FilterOp[] = [];
       let action: 'select' | 'update' = 'select';
@@ -378,6 +459,28 @@ test('complete_run clears last_error on completed and partial statuses and sets 
   assert.equal(state.sync_logs[0].status, 'partial');
 });
 
+test('complete_run allows identical duplicate completion and rejects conflicting terminal status', async () => {
+  const state = createFixtureState();
+  state.sync_logs[0].status = 'completed';
+  const handler = loadTallySyncHandler(() => state);
+
+  const duplicate = await invokeCompleteRun(handler, {
+    sync_log_id: 'log-1',
+    status: 'completed',
+  });
+  assert.equal(duplicate.status, 200);
+  assert.equal(duplicate.json.connection_status, 'connected');
+  assert.equal(state.sync_logs[0].status, 'completed');
+
+  const conflict = await invokeCompleteRun(handler, {
+    sync_log_id: 'log-1',
+    status: 'partial',
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.json.existing_status, 'completed');
+  assert.equal(state.sync_logs[0].status, 'completed');
+});
+
 test('complete_run rejects unsupported statuses with HTTP 400 and preserves existing DB state', async () => {
   const state = createFixtureState();
   const handler = loadTallySyncHandler(() => state);
@@ -452,16 +555,11 @@ test('complete_run preserves strict business_id and connection_id scoping and sa
   assert.equal(state.integration_connections[0].status, 'connected');
   assert.equal(state.integration_connections[0].last_error, null);
 
-  const syncLogUpdate = state.recordedUpdates.find((u) => u.table === 'sync_logs');
-  assert.ok(syncLogUpdate);
-  assert.ok(syncLogUpdate.filters.some((f) => f.col === 'id' && f.val === 'log-1'));
-  assert.ok(syncLogUpdate.filters.some((f) => f.col === 'business_id' && f.val === 'biz-1'));
-  assert.ok(syncLogUpdate.filters.some((f) => f.col === 'connection_id' && f.val === 'conn-1'));
-
-  const connUpdate = state.recordedUpdates.find((u) => u.table === 'integration_connections');
-  assert.ok(connUpdate);
-  assert.ok(connUpdate.filters.some((f) => f.col === 'id' && f.val === 'conn-1'));
-  assert.ok(connUpdate.filters.some((f) => f.col === 'business_id' && f.val === 'biz-1'));
+  const rpcCall = state.recordedRpcs?.find((r) => r.fn === 'sync_complete_run');
+  assert.ok(rpcCall);
+  assert.equal(rpcCall.args.p_sync_log_id, 'log-1');
+  assert.equal(rpcCall.args.p_business_id, 'biz-1');
+  assert.equal(rpcCall.args.p_connection_id, 'conn-1');
 
   // 2. DB errors return HTTP 500 without leaking raw Postgres details
   state = createFixtureState({
@@ -469,12 +567,13 @@ test('complete_run preserves strict business_id and connection_id scoping and sa
   });
   const syncErrResp = await invokeCompleteRun(handler, { sync_log_id: 'log-1', status: 'completed' });
   assert.equal(syncErrResp.status, 500);
-  assert.equal(syncErrResp.json.error, 'Failed to update sync run log');
+  assert.equal(String(syncErrResp.json.error).includes('permission denied'), false);
+  assert.equal(String(syncErrResp.json.error).includes('sync_logs'), false);
 
   state = createFixtureState({
     failOn: { connectionsUpdate: 'violates constraint "integration_connections_pkey" on postgres' },
   });
   const connErrResp = await invokeCompleteRun(handler, { sync_log_id: 'log-1', status: 'failed' });
   assert.equal(connErrResp.status, 500);
-  assert.equal(connErrResp.json.error, 'Failed to update integration connection status');
+  assert.equal(String(connErrResp.json.error).includes('integration_connections_pkey'), false);
 });

@@ -27,8 +27,8 @@ interface LedgerPayload {
   opening_balance?: number;
   opening_direction?: 'debit' | 'credit';
   opening_date?: string | null;
-  closing_balance?: number;
-  closing_direction?: 'debit' | 'credit';
+  closing_balance: number;
+  closing_direction: 'debit' | 'credit';
   source_hash: string;
 }
 
@@ -74,6 +74,29 @@ interface ReceiptVoucherPayload {
   source_hash: string;
 }
 
+type CustomerBalanceReconciliationErrorCode =
+  | 'INVALID_RECORD'
+  | 'BALANCE_NOT_REGISTERED'
+  | 'BALANCE_RECORD_MISMATCH'
+  | 'CUSTOMER_MAPPING_MISSING'
+  | 'CUSTOMER_MAPPING_CHANGED'
+  | 'CUSTOMER_NOT_FOUND'
+  | 'RECONCILIATION_INCOMPLETE'
+  | 'SYNC_RUN_NOT_ACTIVE'
+  | 'ENTITY_BATCH_FAILED'
+  | 'TRANSIENT_PROCESSING_ERROR'
+  | 'TRANSIENT_FINALIZATION_ERROR';
+
+class CustomerBalanceReconciliationError extends Error {
+  constructor(
+    public readonly code: CustomerBalanceReconciliationErrorCode,
+    message: string
+  ) {
+    super(message);
+    this.name = 'CustomerBalanceReconciliationError';
+  }
+}
+
 function resolveBoundCompany(
   persistedCompanyId: string | null,
   requestedCompanyId: unknown
@@ -82,7 +105,10 @@ function resolveBoundCompany(
   if (!boundCompanyId) {
     return {
       errorResponse: jsonResponse(
-        { error: 'Tally company selection required. Select a company in RecoverFlow Settings before syncing.' },
+        {
+          code: 'TALLY_COMPANY_UNBOUND',
+          error: 'Tally company selection required. Select a company in RecoverFlow Settings before syncing.',
+        },
         409
       ),
     };
@@ -90,14 +116,22 @@ function resolveBoundCompany(
 
   if (requestedCompanyId !== undefined && requestedCompanyId !== null) {
     if (typeof requestedCompanyId !== 'string') {
-      return { errorResponse: jsonResponse({ error: 'external_company_id must be a string' }, 400) };
+      return {
+        errorResponse: jsonResponse({
+          code: 'INVALID_REQUEST',
+          error: 'external_company_id must be a string',
+        }, 400),
+      };
     }
 
     const requested = requestedCompanyId.trim();
     if (requested && requested !== boundCompanyId) {
       return {
         errorResponse: jsonResponse(
-          { error: 'Tally company mismatch. Re-select the authorized company in RecoverFlow Settings.' },
+          {
+            code: 'TALLY_COMPANY_MISMATCH',
+            error: 'Tally company mismatch. Re-select the authorized company in RecoverFlow Settings.',
+          },
           409
         ),
       };
@@ -350,6 +384,7 @@ interface SyncLogRowSummary {
   sync_type: string | null;
   status: string | null;
   records_failed: number | null;
+  customer_balance_reconciliation_status: string | null;
 }
 
 async function fetchAllByKeyset<T extends { id: string }>(
@@ -439,7 +474,7 @@ async function verifySyncLogOwnership(
 
   const { data: syncLogRow, error: syncLogErr } = await supabaseAdmin
     .from('sync_logs')
-    .select('id, sync_type, status, records_failed')
+    .select('id, sync_type, status, records_failed, customer_balance_reconciliation_status')
     .eq('id', syncLogId)
     .eq('business_id', businessId)
     .eq('connection_id', connectionId)
@@ -477,15 +512,23 @@ async function upsertOpenIssue(
   }
 ) {
   const issueStatus = params.status || 'open';
-  const { data: existing, error: lookupErr } = await supabaseAdmin
+  let lookup = supabaseAdmin
     .from('reconciliation_issues')
     .select('id')
     .eq('business_id', params.business_id)
+    .eq('connection_id', params.connection_id)
     .eq('issue_type', params.issue_type)
     .eq('entity_type', params.entity_type)
     .eq('external_id', params.external_id)
-    .eq('status', issueStatus)
-    .maybeSingle();
+    .eq('status', issueStatus);
+  if (params.internal_record_id) {
+    lookup = lookup.eq('internal_record_id', params.internal_record_id);
+  }
+  const externalCompanyId = params.details?.external_company_id;
+  if (typeof externalCompanyId === 'string') {
+    lookup = lookup.contains('details', { external_company_id: externalCompanyId });
+  }
+  const { data: existing, error: lookupErr } = await lookup.maybeSingle();
 
   if (lookupErr) throw lookupErr;
 
@@ -538,7 +581,8 @@ async function resolveOpenIssue(
   issueType: string,
   entityType: string,
   externalId: string,
-  connectionId?: string
+  connectionId?: string,
+  scope?: { internalRecordId: string; externalCompanyId: string }
 ) {
   let query = supabaseAdmin
     .from('reconciliation_issues')
@@ -550,6 +594,11 @@ async function resolveOpenIssue(
     .eq('status', 'open');
   if (connectionId) {
     query = query.eq('connection_id', connectionId);
+  }
+  if (scope) {
+    query = query
+      .eq('internal_record_id', scope.internalRecordId)
+      .contains('details', { external_company_id: scope.externalCompanyId });
   }
   const { error } = await query;
   if (error) throw error;
@@ -740,6 +789,9 @@ Deno.serve(async (req: Request) => {
         connectionId
       );
       if (syncLogCheck.errorResponse) return syncLogCheck.errorResponse;
+      if (syncLogCheck.syncLog?.status !== 'running') {
+        return jsonResponse({ error: 'Batches can only be pushed during a running sync' }, 409);
+      }
       const syncLogId = syncLogCheck.syncLogId;
 
       const { data: bizRow, error: bizErr } = await supabaseAdmin
@@ -764,6 +816,18 @@ Deno.serve(async (req: Request) => {
         for (const rec of records as LedgerPayload[]) {
           processed++;
           try {
+            if (
+              typeof rec.external_id !== 'string' ||
+              !rec.external_id.trim() ||
+              rec.external_id !== rec.external_id.trim() ||
+              typeof rec.closing_balance !== 'number' ||
+              !Number.isFinite(rec.closing_balance) ||
+              rec.closing_balance < 0 ||
+              !['debit', 'credit'].includes(rec.closing_direction)
+            ) {
+              throw new Error('Ledger requires a valid external ID and closing balance');
+            }
+
             let ledgerOutcome: 'none' | 'created' | 'updated' = 'none';
 
             const { data: mapping, error: mappingErr } = await supabaseAdmin
@@ -1210,70 +1274,23 @@ Deno.serve(async (req: Request) => {
               }
             }
 
-            // Reconcile Customer Closing Balance (non-destructive)
-            if (typeof rec.closing_balance === 'number') {
-              const [custInvsRes, unallocPaysRes, opRowsRes] = await Promise.all([
-                supabaseAdmin
-                  .from('invoices')
-                  .select('total_amount, paid_amount')
-                  .eq('business_id', businessId)
-                  .eq('customer_id', targetCustomerId)
-                  .neq('status', 'cancelled'),
-                supabaseAdmin
-                  .from('payments')
-                  .select('unallocated_amount')
-                  .eq('business_id', businessId)
-                  .eq('customer_id', targetCustomerId)
-                  .eq('is_cancelled', false)
-                  .gt('unallocated_amount', 0),
-                supabaseAdmin
-                  .from('customer_opening_balances')
-                  .select('amount, direction')
-                  .eq('business_id', businessId)
-                  .eq('customer_id', targetCustomerId),
-              ]);
-              if (custInvsRes.error) throw custInvsRes.error;
-              if (unallocPaysRes.error) throw unallocPaysRes.error;
-              if (opRowsRes.error) throw opRowsRes.error;
-
-              const custInvs = custInvsRes.data;
-              const unallocPays = unallocPaysRes.data;
-              const opRows = opRowsRes.data;
-
-              const opNet = (opRows || []).reduce(
-                (s, o) => s + (o.direction === 'debit' ? Number(o.amount) : -Number(o.amount)),
-                0
-              );
-              const invNet = (custInvs || []).reduce(
-                (s, i) => s + Math.max(0, Number(i.total_amount) - Number(i.paid_amount)),
-                0
-              );
-              const unallocNet = (unallocPays || []).reduce(
-                (s, p) => s + Number(p.unallocated_amount || 0),
-                0
-              );
-              const rfNet = Math.round((opNet + invNet - unallocNet) * 100) / 100;
-              const tallySigned =
-                rec.closing_direction === 'credit' ? -rec.closing_balance : rec.closing_balance;
-
-              if (Math.abs(rfNet - tallySigned) > 1) {
-                await upsertOpenIssue(supabaseAdmin, {
+            const { error: balanceItemErr } = await supabaseAdmin
+              .from('sync_customer_balance_reconciliation_items')
+              .upsert(
+                {
+                  sync_log_id: syncLogId,
                   business_id: businessId,
                   connection_id: connectionId,
-                  sync_log_id: syncLogId,
-                  issue_type: 'balance_mismatch',
-                  entity_type: 'customer',
-                  internal_record_id: targetCustomerId,
+                  external_company_id: companyId,
                   external_id: rec.external_id,
-                  external_reference: rec.name,
-                  description: `Customer "${rec.name}" balance differs between TallyPrime (${tallySigned}) and RecoverFlow (${rfNet}).`,
-                  expected_value: tallySigned,
-                  actual_value: rfNet,
-                });
-              } else {
-                await resolveOpenIssue(supabaseAdmin, businessId, 'balance_mismatch', 'customer', rec.external_id);
-              }
-            }
+                  internal_record_id: targetCustomerId,
+                  closing_balance: rec.closing_balance,
+                  closing_direction: rec.closing_direction,
+                  reconciled_at: null,
+                },
+                { onConflict: 'sync_log_id,external_company_id,external_id' }
+              );
+            if (balanceItemErr) throw balanceItemErr;
 
             if (ledgerOutcome === 'created') created++;
             else if (ledgerOutcome === 'updated') updated++;
@@ -2595,6 +2612,285 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    if (action === 'reconcile_customer_balances') {
+      const companyBinding = resolveBoundCompany(connection.external_company_id, body?.external_company_id);
+      if ('errorResponse' in companyBinding) return companyBinding.errorResponse;
+      const companyId = companyBinding.companyId;
+      const records = Array.isArray(body?.records) ? body.records : null;
+      if (!records || records.length > 500 || typeof body?.final_batch !== 'boolean' || (records.length === 0 && !body.final_batch)) {
+        return jsonResponse({
+          code: 'INVALID_REQUEST',
+          error: 'records must contain at most 500 balances and final_batch must be boolean',
+        }, 400);
+      }
+
+      const syncLogCheck = await verifySyncLogOwnership(
+        supabaseAdmin,
+        body?.sync_log_id,
+        businessId,
+        connectionId
+      );
+      if (syncLogCheck.errorResponse) return syncLogCheck.errorResponse;
+      if (!syncLogCheck.syncLog || syncLogCheck.syncLog.status !== 'running') {
+        return jsonResponse({
+          code: 'SYNC_RUN_NOT_ACTIVE',
+          error: 'Customer balances can only be reconciled during a running sync',
+        }, 409);
+      }
+      if (Number(syncLogCheck.syncLog.records_failed || 0) > 0) {
+        return jsonResponse({
+          code: 'ENTITY_BATCH_FAILED',
+          error: 'Customer balances cannot be reconciled after a failed entity batch',
+        }, 409);
+      }
+
+      let processed = 0;
+      let matched = 0;
+      let mismatched = 0;
+      let resolved = 0;
+      let failed = 0;
+      const errors: Array<{
+        external_id: string;
+        code: CustomerBalanceReconciliationErrorCode;
+        message: string;
+      }> = [];
+
+      for (const rawRecord of records) {
+        const externalId = typeof rawRecord?.external_id === 'string' ? rawRecord.external_id.trim() : '';
+        const name = typeof rawRecord?.name === 'string' ? rawRecord.name.trim() : externalId;
+        const closingBalance = rawRecord?.closing_balance;
+        const closingDirection = rawRecord?.closing_direction;
+        if (!externalId || typeof closingBalance !== 'number' || !Number.isFinite(closingBalance) || closingBalance < 0 || !['debit', 'credit'].includes(closingDirection)) {
+          failed++;
+          errors.push({
+            external_id: externalId || '(missing)',
+            code: 'INVALID_RECORD',
+            message: 'Invalid customer closing-balance record',
+          });
+          continue;
+        }
+
+        processed++;
+        try {
+          const { data: expectedBalance, error: expectedErr } = await supabaseAdmin
+            .from('sync_customer_balance_reconciliation_items')
+            .select('internal_record_id, closing_balance, closing_direction')
+            .eq('sync_log_id', syncLogCheck.syncLogId)
+            .eq('business_id', businessId)
+            .eq('connection_id', connectionId)
+            .eq('external_company_id', companyId)
+            .eq('external_id', externalId)
+            .maybeSingle();
+          if (expectedErr) throw expectedErr;
+          if (!expectedBalance) {
+            throw new CustomerBalanceReconciliationError(
+              'BALANCE_NOT_REGISTERED',
+              'Customer balance was not registered by the ledger batch'
+            );
+          }
+          if (
+            typeof expectedBalance.internal_record_id !== 'string' ||
+            roundCurrency(Number(expectedBalance.closing_balance)) !== roundCurrency(closingBalance) ||
+            expectedBalance.closing_direction !== closingDirection
+          ) {
+            throw new CustomerBalanceReconciliationError(
+              'BALANCE_RECORD_MISMATCH',
+              'Customer balance does not match the successful ledger batch'
+            );
+          }
+
+          const { data: mapping, error: mappingErr } = await supabaseAdmin
+            .from('source_mappings')
+            .select('internal_record_id')
+            .eq('business_id', businessId)
+            .eq('connection_id', connectionId)
+            .eq('external_company_id', companyId)
+            .eq('entity_type', 'customer')
+            .eq('external_id', externalId)
+            .maybeSingle();
+          if (mappingErr) throw mappingErr;
+          if (!mapping?.internal_record_id) {
+            throw new CustomerBalanceReconciliationError(
+              'CUSTOMER_MAPPING_MISSING',
+              'Customer source mapping is missing for this Tally company'
+            );
+          }
+
+          const customerId = String(mapping.internal_record_id);
+          if (customerId !== expectedBalance.internal_record_id) {
+            throw new CustomerBalanceReconciliationError(
+              'CUSTOMER_MAPPING_CHANGED',
+              'Customer source mapping changed after the ledger batch'
+            );
+          }
+          const { data: customer, error: customerErr } = await supabaseAdmin
+            .from('customers')
+            .select('id, name')
+            .eq('id', customerId)
+            .eq('business_id', businessId)
+            .maybeSingle();
+          if (customerErr) throw customerErr;
+          if (!customer) {
+            throw new CustomerBalanceReconciliationError(
+              'CUSTOMER_NOT_FOUND',
+              'Mapped customer record not found'
+            );
+          }
+
+          const [custInvsRes, unallocPaysRes, opRowsRes] = await Promise.all([
+            supabaseAdmin
+              .from('invoices')
+              .select('total_amount, paid_amount')
+              .eq('business_id', businessId)
+              .eq('customer_id', customerId)
+              .neq('status', 'cancelled'),
+            supabaseAdmin
+              .from('payments')
+              .select('unallocated_amount')
+              .eq('business_id', businessId)
+              .eq('customer_id', customerId)
+              .eq('is_cancelled', false)
+              .gt('unallocated_amount', 0),
+            supabaseAdmin
+              .from('customer_opening_balances')
+              .select('amount, direction')
+              .eq('business_id', businessId)
+              .eq('customer_id', customerId),
+          ]);
+          if (custInvsRes.error) throw custInvsRes.error;
+          if (unallocPaysRes.error) throw unallocPaysRes.error;
+          if (opRowsRes.error) throw opRowsRes.error;
+
+          const opNet = (opRowsRes.data || []).reduce(
+            (sum, row) => sum + (row.direction === 'debit' ? Number(row.amount) : -Number(row.amount)),
+            0
+          );
+          const invoiceNet = (custInvsRes.data || []).reduce(
+            (sum, invoice) => sum + Math.max(0, Number(invoice.total_amount) - Number(invoice.paid_amount)),
+            0
+          );
+          const unallocatedNet = (unallocPaysRes.data || []).reduce(
+            (sum, payment) => sum + Number(payment.unallocated_amount || 0),
+            0
+          );
+          const recoverFlowSigned = roundCurrency(opNet + invoiceNet - unallocatedNet);
+          const tallySigned = closingDirection === 'credit' ? -closingBalance : closingBalance;
+
+          if (Math.abs(recoverFlowSigned - tallySigned) > 1) {
+            mismatched++;
+            await upsertOpenIssue(supabaseAdmin, {
+              business_id: businessId,
+              connection_id: connectionId,
+              sync_log_id: syncLogCheck.syncLogId,
+              issue_type: 'balance_mismatch',
+              entity_type: 'customer',
+              internal_record_id: customerId,
+              external_id: externalId,
+              external_reference: name || customer.name,
+              description: `Customer "${name || customer.name}" balance differs between TallyPrime (${tallySigned}) and RecoverFlow (${recoverFlowSigned}).`,
+              expected_value: tallySigned,
+              actual_value: recoverFlowSigned,
+              details: { external_company_id: companyId, reconciliation_phase: 'post_voucher_batches' },
+            });
+          } else {
+            await resolveOpenIssue(
+              supabaseAdmin,
+              businessId,
+              'balance_mismatch',
+              'customer',
+              externalId,
+              connectionId,
+              { internalRecordId: customerId, externalCompanyId: companyId }
+            );
+            resolved++;
+            matched++;
+          }
+
+          const { error: itemUpdateErr } = await supabaseAdmin
+            .from('sync_customer_balance_reconciliation_items')
+            .update({ reconciled_at: new Date().toISOString() })
+            .eq('sync_log_id', syncLogCheck.syncLogId)
+            .eq('business_id', businessId)
+            .eq('connection_id', connectionId)
+            .eq('external_company_id', companyId)
+            .eq('external_id', externalId)
+            .eq('internal_record_id', customerId);
+          if (itemUpdateErr) throw itemUpdateErr;
+        } catch (error) {
+          failed++;
+          errors.push({
+            external_id: externalId,
+            code: error instanceof CustomerBalanceReconciliationError
+              ? error.code
+              : 'TRANSIENT_PROCESSING_ERROR',
+            message: sanitizeErrorMessage(error, 'Customer balance reconciliation failed'),
+          });
+        }
+      }
+
+      let reconciliationCompleted = false;
+      if (body.final_batch === true && failed === 0) {
+        const { data: pendingItems, error: pendingItemsErr } = await supabaseAdmin
+          .from('sync_customer_balance_reconciliation_items')
+          .select('external_id')
+          .eq('sync_log_id', syncLogCheck.syncLogId)
+          .eq('business_id', businessId)
+          .eq('connection_id', connectionId)
+          .eq('external_company_id', companyId)
+          .is('reconciled_at', null)
+          .limit(1);
+        if (pendingItemsErr) {
+          failed++;
+          errors.push({
+            external_id: '(finalize)',
+            code: 'TRANSIENT_FINALIZATION_ERROR',
+            message: sanitizeErrorMessage(pendingItemsErr, 'Unable to verify reconciliation completeness'),
+          });
+        } else if (pendingItems?.length) {
+          failed++;
+          errors.push({
+            external_id: '(finalize)',
+            code: 'RECONCILIATION_INCOMPLETE',
+            message: 'Customer balance reconciliation is incomplete',
+          });
+        } else {
+          const { data: completedLog, error: completeLogErr } = await supabaseAdmin
+            .from('sync_logs')
+            .update({ customer_balance_reconciliation_status: 'completed' })
+            .eq('id', syncLogCheck.syncLogId)
+            .eq('business_id', businessId)
+            .eq('connection_id', connectionId)
+            .eq('status', 'running')
+            .eq('records_failed', 0)
+            .select('id')
+            .maybeSingle();
+          if (completeLogErr || !completedLog) {
+            failed++;
+            errors.push({
+              external_id: '(finalize)',
+              code: completeLogErr ? 'TRANSIENT_FINALIZATION_ERROR' : 'SYNC_RUN_NOT_ACTIVE',
+              message: completeLogErr
+                ? sanitizeErrorMessage(completeLogErr, 'Unable to finalize customer balance reconciliation')
+                : 'Sync run is no longer active',
+            });
+          } else {
+            reconciliationCompleted = true;
+          }
+        }
+      }
+
+      return jsonResponse({
+        ok: failed === 0 && (body.final_batch !== true || reconciliationCompleted),
+        processed,
+        matched,
+        mismatched,
+        resolved,
+        failed,
+        errors,
+        reconciliation_completed: body.final_batch === true && reconciliationCompleted,
+      });
+    }
+
     if (action === 'complete_run') {
       const ALLOWED_COMPLETE_STATUSES = new Set(['completed', 'partial', 'failed']);
 
@@ -2631,6 +2927,12 @@ Deno.serve(async (req: Request) => {
             error: 'Sync run is already in a conflicting terminal state',
             existing_status: completeRes.existing_status,
           },
+          409
+        );
+      }
+      if (completeRes.status === 'reconciliation_incomplete') {
+        return jsonResponse(
+          { error: 'Sync run cannot complete because entity batches or customer balance reconciliation are incomplete' },
           409
         );
       }

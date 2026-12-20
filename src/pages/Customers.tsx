@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Customer, CustomerOpeningBalance, Invoice, Payment, FollowUp } from '@/types/database';
-import { formatCurrency, formatDate, formatDateTime, hasReliableDueDate } from '@/lib/formatters';
+import { formatCurrency, formatDate, formatDateTime, getBusinessLocalDateStr, isInvoiceOverdue } from '@/lib/formatters';
 import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
 import { CsvImportModal } from '@/components/modals/CsvImportModal';
@@ -47,7 +47,8 @@ import {
 } from 'lucide-react';
 
 export const CustomersPage: React.FC = () => {
-  const { currentBusiness } = useAuth();
+  const { currentBusiness, settings } = useAuth();
+  const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -121,18 +122,18 @@ export const CustomersPage: React.FC = () => {
       }
 
       // Compute live balances per customer from ledger
-      const todayStr = new Date().toISOString().split('T')[0];
+      const todayStr = getBusinessLocalDateStr(businessTimeZone);
       const computedList = ((custData || []) as Customer[]).map((c) => {
         let totalInv = 0;
         let totalPaid = 0;
         let overdueAmt = 0;
 
         (invData || []).forEach((inv) => {
-          if (inv.customer_id === c.id && inv.status !== 'cancelled') {
+          if (inv.customer_id === c.id && inv.status !== 'cancelled' && inv.status !== 'draft') {
             totalInv += Number(inv.total_amount);
             totalPaid += Number(inv.paid_amount);
             const remaining = Number(inv.total_amount) - Number(inv.paid_amount);
-            if (remaining > 0 && hasReliableDueDate(inv) && inv.due_date! < todayStr) {
+            if (isInvoiceOverdue(inv, businessTimeZone, todayStr)) {
               overdueAmt += remaining;
             }
           }
@@ -284,6 +285,11 @@ export const CustomersPage: React.FC = () => {
   };
 
   const handleDeleteCustomer = async (customer: Customer) => {
+    if (customer.source === 'tally' || customer.source === 'tally_agent') {
+      toast.error('Tally-synced customer accounts cannot be deleted manually.');
+      return;
+    }
+
     const hasInvoices = invoices.some((i) => i.customer_id === customer.id);
     if (hasInvoices) {
       toast.error('Cannot delete customer with existing invoices. Cancel or delete their invoices first to protect ledger integrity.');
@@ -445,6 +451,7 @@ export const CustomersPage: React.FC = () => {
                 invoices,
                 payments,
                 openingBalances,
+                businessTimeZone,
               });
               exportSheetsToFile(sheets, 'RecoverFlow_Customers', 'xlsx');
               toast.success('Customers exported to Excel (.xlsx)');
@@ -641,13 +648,24 @@ export const CustomersPage: React.FC = () => {
                                   <Edit className="w-3.5 h-3.5 mr-2" />
                                   Edit Customer Details
                                 </DropdownMenuItem>
-                                <DropdownMenuItem
-                                  onClick={() => handleDeleteCustomer(cust)}
-                                  className="text-rose-600"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5 mr-2" />
-                                  Delete Account
-                                </DropdownMenuItem>
+                                {cust.source !== 'tally' && cust.source !== 'tally_agent' ? (
+                                  <DropdownMenuItem
+                                    onClick={() => handleDeleteCustomer(cust)}
+                                    className="text-rose-600"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5 mr-2" />
+                                    Delete Account
+                                  </DropdownMenuItem>
+                                ) : (
+                                  <DropdownMenuItem
+                                    disabled
+                                    className="text-slate-400"
+                                    title="Managed by Tally sync"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5 mr-2" />
+                                    Delete Locked (Tally)
+                                  </DropdownMenuItem>
+                                )}
                               </DropdownMenuContent>
                             </DropdownMenu>
                           </div>

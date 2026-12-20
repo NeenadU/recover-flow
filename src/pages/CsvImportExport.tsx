@@ -146,7 +146,8 @@ const TEMPLATE_CARDS: Array<{
 ];
 
 export const CsvImportExport: React.FC = () => {
-  const { currentBusiness } = useAuth();
+  const { currentBusiness, settings } = useAuth();
+  const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
   const [searchParams, setSearchParams] = useSearchParams();
 
   const initialTab = searchParams.get('tab') || 'import';
@@ -218,6 +219,7 @@ export const CsvImportExport: React.FC = () => {
         invoices: (invRes.data || []) as Invoice[],
         payments: (payRes.data || []) as Payment[],
         openingBalances: (opRes.error ? [] : opRes.data || []) as CustomerOpeningBalance[],
+        businessTimeZone,
       });
 
       exportSheetsToFile(sheets, `recoverflow_${category}`, fmt);

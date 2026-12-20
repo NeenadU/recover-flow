@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -70,6 +71,29 @@ def parse_tally_amount(raw: Any, default_negative_is_debit: bool = True) -> Tupl
     return round(abs(num), 2), direction
 
 
+def _parse_required_tally_amount(raw: Any) -> Tuple[float, str]:
+    if raw is None or isinstance(raw, bool):
+        raise ValueError("closing balance is missing or invalid")
+
+    if isinstance(raw, (int, float)):
+        numeric_value = float(raw)
+    else:
+        text = str(raw).strip()
+        if not text:
+            raise ValueError("closing balance is missing or invalid")
+        text = re.sub(r"\b(?:dr|cr)\.?$", "", text, flags=re.IGNORECASE).strip()
+        cleaned = re.sub(r"[₹,\s]", "", text)
+        try:
+            numeric_value = float(cleaned)
+        except ValueError as exc:
+            raise ValueError("closing balance is not a valid amount") from exc
+
+    if not math.isfinite(numeric_value):
+        raise ValueError("closing balance is not a finite amount")
+
+    return parse_tally_amount(raw)
+
+
 def compute_source_hash(payload: Dict[str, Any]) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -104,7 +128,13 @@ class TallyDataTransformer:
     @staticmethod
     def transform_ledger(raw: Dict[str, Any], company_opening_date: Optional[str] = None) -> Dict[str, Any]:
         op_amt, op_dir = parse_tally_amount(raw.get("opening_balance"))
-        cl_amt, cl_dir = parse_tally_amount(raw.get("closing_balance"))
+        ledger_label = str(raw.get("name") or raw.get("guid") or "<unknown>").strip()
+        try:
+            cl_amt, cl_dir = _parse_required_tally_amount(raw.get("closing_balance"))
+        except ValueError as exc:
+            raise ValueError(
+                f"Customer ledger '{ledger_label}' has a missing or invalid closing balance: {exc}"
+            ) from exc
 
         core = {
             "external_id": str(raw.get("guid") or raw.get("name") or "").strip(),
@@ -173,6 +203,16 @@ class TallyDataTransformer:
         subtotal = round(max(0.0, total_amount - tax_amount), 2)
         cust_ext_id = ledger_guid_map.get(party_name.lower()) if ledger_guid_map else None
 
+        external_version: Optional[int] = None
+        raw_alter = raw.get("alter_id")
+        if raw_alter is not None and not isinstance(raw_alter, bool) and str(raw_alter).strip() != "":
+            try:
+                parsed_alter = int(str(raw_alter).strip())
+                if parsed_alter >= 0:
+                    external_version = parsed_alter
+            except (ValueError, TypeError):
+                external_version = None
+
         payload = {
             "external_id": str(raw.get("guid") or inv_num).strip(),
             "invoice_number": inv_num,
@@ -190,6 +230,7 @@ class TallyDataTransformer:
             "is_cancelled": is_cancelled,
         }
         payload["source_hash"] = compute_source_hash(payload)
+        payload["external_version"] = external_version
         return payload
 
     @staticmethod

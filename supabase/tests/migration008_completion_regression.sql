@@ -31,7 +31,8 @@ BEGIN
 
   INSERT INTO public.sync_logs(
     id, business_id, connection_id, sync_type, status,
-    records_processed, records_created, records_updated, records_failed, error_details
+    records_processed, records_created, records_updated, records_failed,
+    error_details
   )
   VALUES (
     v_sync_log_id, v_business_id, v_connection_id, 'manual', 'running',

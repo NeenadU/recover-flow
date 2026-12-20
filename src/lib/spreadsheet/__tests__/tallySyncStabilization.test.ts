@@ -976,9 +976,19 @@ test('Group E. Invoice status derivation handles boundaries, explicit business t
       paidAmount: 200,
       dueDate: '2026-12-16',
       dueDateStatus: 'estimated',
-      todayStr: '2026-12-17', // past due date + partially paid -> overdue
+      todayStr: '2026-12-17', // past due date + partially paid -> partially_paid under S1 canonical precedence
     }),
-    'overdue'
+    'partially_paid'
+  );
+  assert.equal(
+    deriveInvoiceStatusFromDueDate({
+      totalAmount: 0,
+      paidAmount: 0,
+      dueDate: '2026-12-16',
+      dueDateStatus: 'actual',
+      todayStr: '2026-12-17', // 0/0 zero-value invoice -> paid
+    }),
+    'paid'
   );
 
   // 2. Paid and cancelled precedence beat overdue

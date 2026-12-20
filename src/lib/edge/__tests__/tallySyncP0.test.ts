@@ -46,7 +46,7 @@ function matchIlike(value: unknown, pattern: string): boolean {
 }
 
 interface FilterOp {
-  type: 'eq' | 'neq' | 'gt' | 'in' | 'is' | 'ilike' | 'or';
+  type: 'eq' | 'neq' | 'gt' | 'in' | 'is' | 'ilike' | 'contains' | 'or';
   col: string;
   val: unknown;
 }
@@ -64,6 +64,7 @@ interface MockDbState {
   payment_allocations: Array<Record<string, unknown>>;
   source_mappings: Array<Record<string, unknown>>;
   reconciliation_issues: Array<Record<string, unknown>>;
+  sync_customer_balance_reconciliation_items: Array<Record<string, unknown>>;
   sync_field_conflicts: Array<Record<string, unknown>>;
   tally_reprocessing_grants?: Array<Record<string, unknown>>;
   editedConflictResponse?: Record<string, unknown>;
@@ -221,6 +222,7 @@ function createMockSupabaseAdmin(state: MockDbState, nextSeq = () => Math.floor(
           records_created: 0,
           records_updated: 0,
           records_failed: 0,
+          customer_balance_reconciliation_status: 'pending',
         });
         let claimedGrantId: string | null = null;
         if (syncType === 'reconciliation' || syncType === 'manual') {
@@ -258,6 +260,18 @@ function createMockSupabaseAdmin(state: MockDbState, nextSeq = () => Math.floor(
             l.connection_id === args.p_connection_id
         );
         if (!log) return Promise.resolve({ data: { status: 'not_found' }, error: null });
+        if (
+          args.p_status === 'completed' &&
+          (
+            Number(log.records_failed || 0) > 0 ||
+            log.customer_balance_reconciliation_status !== 'completed' ||
+            state.sync_customer_balance_reconciliation_items.some(
+              (item) => item.sync_log_id === args.p_sync_log_id && item.reconciled_at == null
+            )
+          )
+        ) {
+          return Promise.resolve({ data: { status: 'reconciliation_incomplete' }, error: null });
+        }
         log.status = args.p_status;
         return Promise.resolve({ data: { status: 'ok', connection_status: 'connected' }, error: null });
       }
@@ -619,6 +633,13 @@ function createMockSupabaseAdmin(state: MockDbState, nextSeq = () => Math.floor(
             }
             if (f.type === 'in') return Array.isArray(f.val) && f.val.includes(row[f.col]);
             if (f.type === 'ilike') return matchIlike(row[f.col], String(f.val));
+            if (f.type === 'contains') {
+              const value = row[f.col];
+              return typeof value === 'object' && value !== null &&
+                Object.entries(f.val as Record<string, unknown>).every(([key, expected]) =>
+                  (value as Record<string, unknown>)[key] === expected
+                );
+            }
             return true;
           })
         );
@@ -753,6 +774,10 @@ function createMockSupabaseAdmin(state: MockDbState, nextSeq = () => Math.floor(
         },
         ilike(col: string, val: string) {
           filters.push({ type: 'ilike', col, val });
+          return builder;
+        },
+        contains(col: string, val: unknown) {
+          filters.push({ type: 'contains', col, val });
           return builder;
         },
         or(expr: string) {
@@ -893,10 +918,12 @@ function makeBaseState(overrides?: Partial<MockDbState>): MockDbState {
         id: SYNC_LOG_ID,
         business_id: BIZ_ID,
         connection_id: CONN_ID,
+        status: 'running',
         records_processed: 0,
         records_created: 0,
         records_updated: 0,
         records_failed: 0,
+        customer_balance_reconciliation_status: 'pending',
         error_details: [],
       },
       {
@@ -1008,6 +1035,7 @@ function makeBaseState(overrides?: Partial<MockDbState>): MockDbState {
       },
     ],
     reconciliation_issues: [],
+    sync_customer_balance_reconciliation_items: [],
     sync_field_conflicts: [],
     recordedQueries: [],
     recordedRpcs: [],
@@ -1026,6 +1054,29 @@ function syncReq(body: Record<string, unknown>): Request {
   });
 }
 
+function addExpectedCustomerBalance(
+  state: MockDbState,
+  options: {
+    externalId?: string;
+    companyId?: string;
+    customerId?: string;
+    closingBalance?: number;
+    closingDirection?: 'debit' | 'credit';
+  } = {}
+) {
+  state.sync_customer_balance_reconciliation_items.push({
+    sync_log_id: SYNC_LOG_ID,
+    business_id: BIZ_ID,
+    connection_id: CONN_ID,
+    external_company_id: options.companyId || COMPANY_ID,
+    external_id: options.externalId || 'cust-ext-1',
+    internal_record_id: options.customerId || 'cust-1',
+    closing_balance: options.closingBalance ?? 600,
+    closing_direction: options.closingDirection || 'debit',
+    reconciled_at: null,
+  });
+}
+
 test('Tally sync actions reject unbound connections and agent-supplied company mismatches', async () => {
   const actions: Array<{ action: string; extra: Record<string, unknown> }> = [
     { action: 'start_run', extra: {} },
@@ -1041,7 +1092,9 @@ test('Tally sync actions reject unbound connections and agent-supplied company m
       syncReq({ action, ...extra })
     );
     assert.equal(unboundRes.status, 409, `${action} must reject an unbound connection`);
-    assert.match((await unboundRes.json() as { error: string }).error, /company selection required/i);
+    const unboundBody = await unboundRes.json() as { code: string; error: string };
+    assert.equal(unboundBody.code, 'TALLY_COMPANY_UNBOUND');
+    assert.match(unboundBody.error, /company selection required/i);
     assert.equal(unboundState.recordedRpcs.length, 0, `${action} must not reach a database RPC`);
     assert.equal(
       unboundState.recordedQueries.some((query) => query.action === 'insert' || query.action === 'update'),
@@ -1054,7 +1107,9 @@ test('Tally sync actions reject unbound connections and agent-supplied company m
       syncReq({ action, external_company_id: 'AGENT-ONLY-COMPANY', ...extra })
     );
     assert.equal(mismatchRes.status, 409, `${action} must reject a mismatched company`);
-    assert.match((await mismatchRes.json() as { error: string }).error, /company mismatch/i);
+    const mismatchBody = await mismatchRes.json() as { code: string; error: string };
+    assert.equal(mismatchBody.code, 'TALLY_COMPANY_MISMATCH');
+    assert.match(mismatchBody.error, /company mismatch/i);
     assert.equal(mismatchState.recordedRpcs.length, 0, `${action} must not reach a database RPC`);
     assert.equal(
       mismatchState.recordedQueries.some((query) => query.action === 'insert' || query.action === 'update'),
@@ -1297,7 +1352,7 @@ test('failed entity write or source_mapping insert does not advance source_hash,
   assert.equal(mapFailState.sync_logs[0].records_failed, 1);
 });
 
-test('opening-balance and closing-balance failures do not increment ledger success counters', async () => {
+test('opening-balance failure fails the ledger batch and closing-balance failure blocks completion', async () => {
   // 1. Opening-balance insert fails on new ledger
   const opFailState = makeBaseState({
     failOn: { openingBalancesInsert: 'opening balance write failed' },
@@ -1316,6 +1371,8 @@ test('opening-balance and closing-balance failures do not increment ledger succe
           phone: '9888877777',
           opening_balance: 500,
           opening_direction: 'debit',
+          closing_balance: 500,
+          closing_direction: 'debit',
           source_hash: 'hash-op-fail',
         },
       ],
@@ -1329,12 +1386,28 @@ test('opening-balance and closing-balance failures do not increment ledger succe
   assert.equal(opFailState.sync_logs[0].records_created, 0);
   assert.equal(opFailState.sync_logs[0].records_failed, 1);
   assert.equal(opFailState.sync_checkpoints.length, 0);
+  const opFailHandler = loadTallySyncHandler(() => opFailState);
+  const rReconcileAfterBatchFailure = await opFailHandler(
+    syncReq({
+      action: 'reconcile_customer_balances',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      records: [],
+      final_batch: true,
+    })
+  );
+  assert.equal(rReconcileAfterBatchFailure.status, 409);
+  const rCompleteAfterBatchFailure = await opFailHandler(
+    syncReq({ action: 'complete_run', sync_log_id: SYNC_LOG_ID, status: 'completed' })
+  );
+  assert.equal(rCompleteAfterBatchFailure.status, 409);
 
-  // 2. Closing-balance check fails on updated mapped ledger
+  // Closing balances are registered by the ledger batch and reconciled later.
   const closeFailState = makeBaseState({
-    failOn: { openingBalancesSelect: 'closing balance query failed' },
+    failOn: { invoicesSelect: 'closing balance query failed' },
   });
-  const rClose = await loadTallySyncHandler(() => closeFailState)(
+  const handler = loadTallySyncHandler(() => closeFailState);
+  const rLedger = await handler(
     syncReq({
       action: 'push_batch',
       external_company_id: COMPANY_ID,
@@ -1346,21 +1419,437 @@ test('opening-balance and closing-balance failures do not increment ledger succe
           external_id: 'cust-ext-1',
           name: 'Acme Buyer Updated',
           phone: '9876543210',
-          closing_balance: 900,
+          closing_balance: 600,
           closing_direction: 'debit',
-          source_hash: 'hash-close-fail',
+          source_hash: 'cust-hash-1',
         },
       ],
     })
   );
+  assert.equal(rLedger.status, 200);
+  assert.equal((await rLedger.json() as { failed: number }).failed, 0);
+  assert.equal(closeFailState.sync_customer_balance_reconciliation_items.length, 1);
+
+  const rClose = await handler(
+    syncReq({
+      action: 'reconcile_customer_balances',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      records: [{
+        external_id: 'cust-ext-1',
+        name: 'Acme Buyer',
+        closing_balance: 600,
+        closing_direction: 'debit',
+      }],
+      final_batch: true,
+    })
+  );
   assert.equal(rClose.status, 200);
-  const bClose = (await rClose.json()) as { created: number; updated: number; failed: number };
-  assert.equal(bClose.created, 0);
-  assert.equal(bClose.updated, 0);
-  assert.equal(bClose.failed, 1);
-  assert.equal(closeFailState.sync_logs[0].records_updated, 0);
-  assert.equal(closeFailState.sync_logs[0].records_failed, 1);
-  assert.equal(closeFailState.sync_checkpoints.length, 0);
+  const closeBody = await rClose.json() as {
+    ok: boolean;
+    errors: Array<{ code: string; message: string }>;
+  };
+  assert.equal(closeBody.ok, false);
+  assert.equal(closeBody.errors[0].code, 'TRANSIENT_PROCESSING_ERROR');
+  assert.match(closeBody.errors[0].message, /closing balance query failed/i);
+  assert.equal(closeFailState.sync_logs[0].customer_balance_reconciliation_status, 'pending');
+
+  const rComplete = await handler(
+    syncReq({ action: 'complete_run', sync_log_id: SYNC_LOG_ID, status: 'completed' })
+  );
+  assert.equal(rComplete.status, 409);
+  assert.equal(closeFailState.sync_logs[0].status, 'running');
+});
+
+test('missing customer mappings leave reconciliation incomplete and block completed status', async () => {
+  const state = makeBaseState();
+  addExpectedCustomerBalance(state);
+  state.source_mappings = state.source_mappings.filter((mapping) => mapping.entity_type !== 'customer');
+  const handler = loadTallySyncHandler(() => state);
+
+  const res = await handler(
+    syncReq({
+      action: 'reconcile_customer_balances',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      records: [{
+        external_id: 'cust-ext-1',
+        name: 'Acme Buyer',
+        closing_balance: 600,
+        closing_direction: 'debit',
+      }],
+      final_batch: true,
+    })
+  );
+  const body = await res.json() as {
+    ok: boolean;
+    failed: number;
+    errors: Array<{ code: string; message: string }>;
+    reconciliation_completed: boolean;
+  };
+  assert.equal(res.status, 200);
+  assert.equal(body.ok, false);
+  assert.equal(body.failed, 1);
+  assert.equal(body.errors[0].code, 'CUSTOMER_MAPPING_MISSING');
+  assert.match(body.errors[0].message, /source mapping is missing/i);
+  assert.equal(body.reconciliation_completed, false);
+  assert.equal(state.sync_logs[0].customer_balance_reconciliation_status, 'pending');
+
+  const complete = await handler(
+    syncReq({ action: 'complete_run', sync_log_id: SYNC_LOG_ID, status: 'completed' })
+  );
+  assert.equal(complete.status, 409);
+  assert.equal(state.sync_logs[0].status, 'running');
+});
+
+test('customer balance reconciliation returns stable structured error codes', async () => {
+  const validRecord = {
+    external_id: 'cust-ext-1',
+    name: 'Acme Buyer',
+    closing_balance: 600,
+    closing_direction: 'debit',
+  };
+  const cases: Array<{
+    code: string;
+    state: MockDbState;
+    records?: Array<Record<string, unknown>>;
+  }> = [];
+
+  cases.push({
+    code: 'INVALID_RECORD',
+    state: makeBaseState(),
+    records: [{ ...validRecord, closing_balance: -1 }],
+  });
+  cases.push({
+    code: 'BALANCE_NOT_REGISTERED',
+    state: makeBaseState(),
+    records: [validRecord],
+  });
+
+  const mismatchState = makeBaseState();
+  addExpectedCustomerBalance(mismatchState);
+  cases.push({
+    code: 'BALANCE_RECORD_MISMATCH',
+    state: mismatchState,
+    records: [{ ...validRecord, closing_balance: 700 }],
+  });
+
+  const missingMappingState = makeBaseState();
+  addExpectedCustomerBalance(missingMappingState);
+  missingMappingState.source_mappings = missingMappingState.source_mappings.filter(
+    (mapping) => mapping.entity_type !== 'customer'
+  );
+  cases.push({
+    code: 'CUSTOMER_MAPPING_MISSING',
+    state: missingMappingState,
+    records: [validRecord],
+  });
+
+  const changedMappingState = makeBaseState();
+  addExpectedCustomerBalance(changedMappingState);
+  changedMappingState.source_mappings.find((mapping) => mapping.entity_type === 'customer')!
+    .internal_record_id = 'cust-changed';
+  cases.push({
+    code: 'CUSTOMER_MAPPING_CHANGED',
+    state: changedMappingState,
+    records: [validRecord],
+  });
+
+  const missingCustomerState = makeBaseState();
+  addExpectedCustomerBalance(missingCustomerState, { customerId: 'cust-missing' });
+  missingCustomerState.source_mappings.find((mapping) => mapping.entity_type === 'customer')!
+    .internal_record_id = 'cust-missing';
+  cases.push({
+    code: 'CUSTOMER_NOT_FOUND',
+    state: missingCustomerState,
+    records: [validRecord],
+  });
+
+  const incompleteState = makeBaseState();
+  addExpectedCustomerBalance(incompleteState);
+  addExpectedCustomerBalance(incompleteState, { externalId: 'cust-ext-2' });
+  cases.push({
+    code: 'RECONCILIATION_INCOMPLETE',
+    state: incompleteState,
+    records: [validRecord],
+  });
+
+  const inactiveRunState = makeBaseState();
+  inactiveRunState.sync_logs[0].status = 'completed';
+  cases.push({ code: 'SYNC_RUN_NOT_ACTIVE', state: inactiveRunState, records: [validRecord] });
+
+  const failedBatchState = makeBaseState();
+  failedBatchState.sync_logs[0].records_failed = 1;
+  cases.push({ code: 'ENTITY_BATCH_FAILED', state: failedBatchState, records: [validRecord] });
+
+  const processingFailureState = makeBaseState({
+    failOn: { invoicesSelect: 'temporary database timeout' },
+  });
+  addExpectedCustomerBalance(processingFailureState);
+  cases.push({
+    code: 'TRANSIENT_PROCESSING_ERROR',
+    state: processingFailureState,
+    records: [validRecord],
+  });
+
+  const finalizationFailureState = makeBaseState({
+    failOn: { syncLogsUpdate: 'temporary sync log timeout' },
+  });
+  addExpectedCustomerBalance(finalizationFailureState);
+  cases.push({
+    code: 'TRANSIENT_FINALIZATION_ERROR',
+    state: finalizationFailureState,
+    records: [validRecord],
+  });
+
+  for (const testCase of cases) {
+    const response = await loadTallySyncHandler(() => testCase.state)(
+      syncReq({
+        action: 'reconcile_customer_balances',
+        external_company_id: COMPANY_ID,
+        sync_log_id: SYNC_LOG_ID,
+        records: testCase.records,
+        final_batch: true,
+      })
+    );
+    const body = await response.json() as {
+      code?: string;
+      errors?: Array<{ code: string; message: string }>;
+    };
+    const code = body.errors?.[0]?.code || body.code;
+
+    assert.equal(code, testCase.code, testCase.code);
+  }
+});
+
+test('same external ID in another company cannot have its issue overwritten', async () => {
+  const state = makeBaseState({
+    reconciliation_issues: [
+      {
+        id: 'issue-company-b',
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        issue_type: 'balance_mismatch',
+        entity_type: 'customer',
+        internal_record_id: 'cust-1',
+        external_id: 'cust-ext-1',
+        status: 'open',
+        details: { external_company_id: 'COMPANY-B' },
+        description: 'Company B issue',
+      },
+    ],
+  });
+  addExpectedCustomerBalance(state, { closingBalance: 900 });
+  const handler = loadTallySyncHandler(() => state);
+
+  const res = await handler(
+    syncReq({
+      action: 'reconcile_customer_balances',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      records: [{
+        external_id: 'cust-ext-1',
+        name: 'Acme Buyer',
+        closing_balance: 900,
+        closing_direction: 'debit',
+      }],
+      final_batch: true,
+    })
+  );
+
+  assert.equal(res.status, 200);
+  assert.equal((await res.json() as { ok: boolean }).ok, true);
+  assert.equal(state.reconciliation_issues.length, 2);
+  assert.equal(state.reconciliation_issues[0].description, 'Company B issue');
+  assert.equal(state.reconciliation_issues[0].status, 'open');
+  const newIssueDetails = state.reconciliation_issues[1].details as Record<string, unknown>;
+  assert.equal(newIssueDetails.external_company_id, COMPANY_ID);
+  assert.equal(newIssueDetails.reconciliation_phase, 'post_voucher_batches');
+});
+
+test('final customer balance is checked after voucher imports', async () => {
+  const state = makeBaseState();
+  addExpectedCustomerBalance(state, { closingBalance: 600 });
+  const handler = loadTallySyncHandler(() => state);
+
+  const beforeVoucher = await handler(
+    syncReq({
+      action: 'reconcile_customer_balances',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      records: [{
+        external_id: 'cust-ext-1',
+        name: 'Acme Buyer',
+        closing_balance: 600,
+        closing_direction: 'debit',
+      }],
+      final_batch: false,
+    })
+  );
+  const beforeVoucherBody = await beforeVoucher.json() as {
+    ok: boolean;
+    processed: number;
+    matched: number;
+    mismatched: number;
+    resolved: number;
+    failed: number;
+    errors: unknown[];
+    reconciliation_completed: boolean;
+  };
+  assert.deepEqual(Object.keys(beforeVoucherBody).sort(), [
+    'errors',
+    'failed',
+    'matched',
+    'mismatched',
+    'ok',
+    'processed',
+    'reconciliation_completed',
+    'resolved',
+  ]);
+  assert.equal(beforeVoucherBody.ok, true);
+  assert.equal(beforeVoucherBody.processed, 1);
+  assert.equal(beforeVoucherBody.matched, 1);
+  assert.equal(beforeVoucherBody.mismatched, 0);
+  assert.equal(beforeVoucherBody.resolved, 1);
+  assert.equal(beforeVoucherBody.failed, 0);
+  assert.deepEqual(beforeVoucherBody.errors, []);
+  assert.equal(beforeVoucherBody.reconciliation_completed, false);
+  assert.equal(state.reconciliation_issues.length, 0);
+
+  const voucher = await handler(
+    syncReq({
+      action: 'push_batch',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      entity_type: 'sales_vouchers',
+      records: [{
+        external_id: 'inv-ext-1',
+        invoice_number: 'INV-001',
+        customer_external_id: 'cust-ext-1',
+        customer_name: 'Acme Buyer',
+        invoice_date: '2026-12-01',
+        due_date: '2026-12-31',
+        total_amount: 1200,
+        source_hash: 'inv-hash-v2',
+      }],
+    })
+  );
+  assert.equal((await voucher.json() as { failed: number }).failed, 0);
+  assert.equal(state.invoices[0].total_amount, 1200);
+
+  const afterVoucher = await handler(
+    syncReq({
+      action: 'reconcile_customer_balances',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      records: [{
+        external_id: 'cust-ext-1',
+        name: 'Acme Buyer',
+        closing_balance: 600,
+        closing_direction: 'debit',
+      }],
+      final_batch: true,
+    })
+  );
+  assert.equal((await afterVoucher.json() as { mismatched: number }).mismatched, 1);
+  const balanceMismatchIssues = state.reconciliation_issues.filter(
+    (issue) => issue.issue_type === 'balance_mismatch'
+  );
+  assert.equal(balanceMismatchIssues.length, 1);
+  assert.equal(balanceMismatchIssues[0].expected_value, 600);
+  assert.equal(balanceMismatchIssues[0].actual_value, 800);
+});
+
+test('matching final balance resolves only the exact open company/customer issue', async () => {
+  const state = makeBaseState({
+    reconciliation_issues: [
+      {
+        id: 'issue-current-open',
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        issue_type: 'balance_mismatch',
+        entity_type: 'customer',
+        internal_record_id: 'cust-1',
+        external_id: 'cust-ext-1',
+        status: 'open',
+        details: { external_company_id: COMPANY_ID },
+      },
+      {
+        id: 'issue-other-company',
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        issue_type: 'balance_mismatch',
+        entity_type: 'customer',
+        internal_record_id: 'cust-1',
+        external_id: 'cust-ext-1',
+        status: 'open',
+        details: { external_company_id: 'COMPANY-B' },
+      },
+      {
+        id: 'issue-acknowledged',
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        issue_type: 'balance_mismatch',
+        entity_type: 'customer',
+        internal_record_id: 'cust-1',
+        external_id: 'cust-ext-1',
+        status: 'acknowledged',
+        details: { external_company_id: COMPANY_ID },
+      },
+      {
+        id: 'issue-ignored',
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        issue_type: 'balance_mismatch',
+        entity_type: 'customer',
+        internal_record_id: 'cust-1',
+        external_id: 'cust-ext-1',
+        status: 'ignored',
+        details: { external_company_id: COMPANY_ID },
+      },
+    ],
+  });
+  addExpectedCustomerBalance(state);
+  const handler = loadTallySyncHandler(() => state);
+
+  const res = await handler(
+    syncReq({
+      action: 'reconcile_customer_balances',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      records: [{
+        external_id: 'cust-ext-1',
+        name: 'Acme Buyer',
+        closing_balance: 600,
+        closing_direction: 'debit',
+      }],
+      final_batch: true,
+    })
+  );
+
+  const responseBody = await res.json() as {
+    ok: boolean;
+    processed: number;
+    matched: number;
+    mismatched: number;
+    resolved: number;
+    failed: number;
+    errors: unknown[];
+    reconciliation_completed: boolean;
+  };
+  assert.equal(responseBody.ok, true);
+  assert.equal(responseBody.processed, 1);
+  assert.equal(responseBody.matched, 1);
+  assert.equal(responseBody.mismatched, 0);
+  assert.equal(responseBody.resolved, 1);
+  assert.equal(responseBody.failed, 0);
+  assert.deepEqual(responseBody.errors, []);
+  assert.equal(responseBody.reconciliation_completed, true);
+  assert.equal(state.reconciliation_issues.find((issue) => issue.id === 'issue-current-open')?.status, 'resolved');
+  assert.equal(state.reconciliation_issues.find((issue) => issue.id === 'issue-other-company')?.status, 'open');
+  assert.equal(state.reconciliation_issues.find((issue) => issue.id === 'issue-acknowledged')?.status, 'acknowledged');
+  assert.equal(state.reconciliation_issues.find((issue) => issue.id === 'issue-ignored')?.status, 'ignored');
+  assert.equal(state.sync_logs[0].customer_balance_reconciliation_status, 'completed');
 });
 
 test('customer update failure and sync_logs update failure are handled safely', async () => {
@@ -1378,6 +1867,8 @@ test('customer update failure and sync_logs update failure are handled safely', 
           external_id: 'cust-ext-1',
           name: 'Should Not Persist',
           phone: '9876543210',
+          closing_balance: 600,
+          closing_direction: 'debit',
           source_hash: 'cust-hash-2',
         },
       ],
@@ -1541,6 +2032,8 @@ test('opening balance lookup uses safe equality queries (no .or()) and prevents 
           name: '100%* Real_Name\\Ltd',
           gstin: '27%*_\\1234',
           phone: '9999999999',
+          closing_balance: 0,
+          closing_direction: 'debit',
           opening_balance: 500,
           opening_direction: 'debit',
           opening_date: '2026-04-01',
@@ -1550,12 +2043,16 @@ test('opening balance lookup uses safe equality queries (no .or()) and prevents 
           external_id: 'cust-ext-wildcard-star',
           name: '*',
           phone: '9000000001',
+          closing_balance: 0,
+          closing_direction: 'debit',
           source_hash: 'hash-star',
         },
         {
           external_id: 'cust-ext-exact-special',
           name: 'star* 100%_\\buyer',
           phone: '9111122222',
+          closing_balance: 0,
+          closing_direction: 'debit',
           source_hash: 'hash-exact-special',
         },
       ],

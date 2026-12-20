@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Customer, Invoice, Payment } from '@/types/database';
-import { formatCurrency, formatDate, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate } from '@/lib/formatters';
+import { formatCurrency, formatDate, getBusinessLocalDateStr, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate, isInvoiceOverdue } from '@/lib/formatters';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -35,7 +35,8 @@ import {
 } from 'recharts';
 
 export const DashboardPage: React.FC = () => {
-  const { currentBusiness, loadDemoData } = useAuth();
+  const { currentBusiness, settings, loadDemoData } = useAuth();
+  const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
   const navigate = useNavigate();
 
   const [loading, setLoading] = useState(true);
@@ -95,18 +96,18 @@ export const DashboardPage: React.FC = () => {
     let totalOverdue = 0;
     let pendingInvoiceCount = 0;
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getBusinessLocalDateStr(businessTimeZone);
     const currentMonthPrefix = todayStr.substring(0, 7); // YYYY-MM
 
     // Invoices calculation
     invoices.forEach((inv) => {
-      if (inv.status === 'cancelled') return;
+      if (inv.status === 'cancelled' || inv.status === 'draft') return;
       const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
       if (unpaid > 0) {
         totalOutstanding += unpaid;
         pendingInvoiceCount++;
         // Only classify as overdue when due date is reliably known
-        if (hasReliableDueDate(inv) && inv.due_date! < todayStr) {
+        if (isInvoiceOverdue(inv, businessTimeZone, todayStr)) {
           totalOverdue += unpaid;
         }
       }
@@ -127,7 +128,7 @@ export const DashboardPage: React.FC = () => {
       pendingInvoiceCount,
       activeCustomerCount: customers.length,
     };
-  }, [invoices, payments, customers]);
+  }, [invoices, payments, customers, businessTimeZone]);
 
   // Aging Breakdown calculation
   const agingData = useMemo(() => {
@@ -137,12 +138,12 @@ export const DashboardPage: React.FC = () => {
     let b90plus = 0;
 
     invoices.forEach((inv) => {
-      if (inv.status === 'cancelled') return;
+      if (inv.status === 'cancelled' || inv.status === 'draft') return;
       if (!hasReliableDueDate(inv)) return;
       const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
       if (unpaid <= 0) return;
 
-      const days = getInvoiceOverdueDays(inv);
+      const days = getInvoiceOverdueDays(inv, businessTimeZone);
       if (days <= 30) {
         b0to30 += unpaid;
       } else if (days <= 60) {
@@ -160,7 +161,7 @@ export const DashboardPage: React.FC = () => {
       { name: '61-90 Days', amount: b61to90, color: '#F97316' },
       { name: '90+ Days', amount: b90plus, color: '#EF4444' },
     ];
-  }, [invoices]);
+  }, [invoices, businessTimeZone]);
 
   // Collection History Chart (group payments by date)
   const collectionTrendData = useMemo(() => {
@@ -192,19 +193,19 @@ export const DashboardPage: React.FC = () => {
   const followUpQueue = useMemo(() => {
     return invoices
       .filter((inv) => {
-        if (inv.status === 'cancelled' || inv.status === 'paid') return false;
+        if (inv.status === 'cancelled' || inv.status === 'draft' || inv.status === 'paid') return false;
         if (!hasReliableDueDate(inv)) return false;
         const unpaid = Number(inv.total_amount) - Number(inv.paid_amount);
         return unpaid > 0;
       })
       .map((inv) => ({
         ...inv,
-        overdueDays: getInvoiceOverdueDays(inv),
+        overdueDays: getInvoiceOverdueDays(inv, businessTimeZone),
         unpaid: Number(inv.total_amount) - Number(inv.paid_amount),
       }))
       .sort((a, b) => b.overdueDays - a.overdueDays)
       .slice(0, 5);
-  }, [invoices]);
+  }, [invoices, businessTimeZone]);
 
   const handleOpenReminder = (inv: Invoice) => {
     if (inv.customer) {
@@ -539,7 +540,7 @@ export const DashboardPage: React.FC = () => {
               onClick={() => navigate('/follow-ups')}
               className="text-xs text-blue-600 hover:text-blue-700 hover:bg-blue-50 font-medium"
             >
-              View All ({invoices.filter((i) => i.status === 'overdue' || (i.due_date <= new Date().toISOString().split('T')[0] && i.status !== 'paid')).length})
+              View All ({invoices.filter((i) => isInvoiceOverdue(i, businessTimeZone)).length})
               <ChevronRight className="w-3.5 h-3.5 ml-1" />
             </Button>
           </CardHeader>
