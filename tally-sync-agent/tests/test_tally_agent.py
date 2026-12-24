@@ -1430,6 +1430,242 @@ class TestTallySyncAgent(unittest.TestCase):
         )
         self.assertIsNone(v_non_numeric["external_version"])
 
+    def test_pending_batch_replay_failure_partial_and_recovery_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AgentConfig(
+                max_retries=0,
+                state_db_path=str(Path(tmpdir) / "state.db"),
+                bound_company_id="comp-guid-001",
+            )
+            ckpt_mgr = CheckpointManager(cfg.state_db_path)
+            ckpt_mgr.enqueue_failed_batch(
+                "comp-guid-001",
+                "sales_vouchers",
+                [{"external_id": "inv-replay-1", "invoice_number": "INV-R1"}],
+                "initial failure",
+            )
+            ckpt_mgr.enqueue_failed_batch(
+                "comp-guid-001",
+                "receipt_vouchers",
+                [{"external_id": "rcpt-replay-1", "voucher_number": "RCPT-R1"}],
+                "initial failure",
+            )
+
+            mode = {"step": "partial_exception"}
+            recorded_calls = []
+
+            def mock_post(url, headers, payload, timeout):
+                recorded_calls.append(payload)
+                action = payload.get("action")
+                if action == "report_companies":
+                    return {"ok": True}
+                if action == "start_run":
+                    return {"sync_log_id": f"log-{mode['step']}", "checkpoints": []}
+                if action == "push_batch":
+                    recs = payload.get("records", [])
+                    ext_ids = {r.get("external_id") for r in recs}
+                    if "inv-replay-1" in ext_ids and mode["step"] == "fail_response":
+                        return {"ok": True, "processed": 1, "created": 0, "updated": 0, "failed": 1}
+                    if "rcpt-replay-1" in ext_ids and mode["step"] == "partial_exception":
+                        raise ApiClientError("Transient replay 503")
+                    return {
+                        "ok": True,
+                        "processed": len(recs),
+                        "created": len(recs),
+                        "updated": 0,
+                        "failed": 0,
+                    }
+                if action == "reconcile_customer_balances":
+                    return {
+                        "ok": True,
+                        "processed": len(payload.get("records", [])),
+                        "matched": len(payload.get("records", [])),
+                        "mismatched": 0,
+                        "resolved": 0,
+                        "failed": 0,
+                        "errors": [],
+                        "reconciliation_completed": bool(payload.get("final_batch")),
+                    }
+                if action == "reconcile_missing":
+                    return {"ok": True, "missing_flagged": 0}
+                if action == "complete_run":
+                    return {"ok": True}
+                return {}
+
+            engine = SyncEngine(
+                cfg,
+                TallyClient(transport_fn=self._mock_tally_transport),
+                RecoverFlowApiClient(
+                    "https://example.com/functions/v1",
+                    "anon",
+                    "rfa_test",
+                    http_post_fn=mock_post,
+                ),
+                ckpt_mgr,
+                logging.getLogger("test_replay_lifecycle"),
+            )
+
+            # 1. Partial replay: sales pending batch succeeds and is cleared; receipt pending batch raises
+            res_partial = engine.run_sync("incremental")
+            json.dumps(res_partial)  # Ensure summary remains JSON-serializable
+            self.assertEqual(res_partial["status"], "partial")
+            self.assertTrue(res_partial["reconciliation_failed"])
+            self.assertGreater(res_partial["pending_replay"]["failed"], 0)
+            self.assertEqual(res_partial["pending_replay"]["replayed_batches"], 1)
+            self.assertEqual(res_partial["pending_replay"]["failed_batches"], 1)
+            self.assertIsNotNone(ckpt_mgr.get_checkpoint("comp-guid-001", "sales_vouchers"))
+            self.assertIsNone(ckpt_mgr.get_checkpoint("comp-guid-001", "receipt_vouchers"))
+            self.assertFalse(
+                any(
+                    c["action"] == "reconcile_customer_balances"
+                    and c.get("sync_log_id") == "log-partial_exception"
+                    for c in recorded_calls
+                )
+            )
+            self.assertEqual(
+                [c["status"] for c in recorded_calls if c["action"] == "complete_run"][-1],
+                "partial",
+            )
+            remaining = ckpt_mgr.list_pending_batches("comp-guid-001")
+            self.assertEqual(len(remaining), 1)
+            self.assertEqual(remaining[0]["entity_type"], "receipt_vouchers")
+            self.assertEqual(remaining[0]["attempts"], 2)
+
+            # 2. Recovery run: previously cleared sales batch is NOT re-sent; receipt batch clears and run completes
+            recorded_calls.clear()
+            mode["step"] = "recover_all"
+            res_ok = engine.run_sync("incremental")
+            self.assertEqual(res_ok["status"], "completed")
+            self.assertFalse(res_ok["reconciliation_failed"])
+            self.assertEqual(res_ok["pending_replay"]["failed"], 0)
+            self.assertEqual(res_ok["pending_replay"]["replayed_batches"], 1)
+            self.assertEqual(len(ckpt_mgr.list_pending_batches("comp-guid-001")), 0)
+            self.assertIsNotNone(ckpt_mgr.get_checkpoint("comp-guid-001", "receipt_vouchers"))
+            replayed_sales_again = [
+                c
+                for c in recorded_calls
+                if c["action"] == "push_batch"
+                and any(r.get("external_id") == "inv-replay-1" for r in c.get("records", []))
+            ]
+            self.assertEqual(len(replayed_sales_again), 0)
+            self.assertEqual(
+                [c["status"] for c in recorded_calls if c["action"] == "complete_run"][-1],
+                "completed",
+            )
+
+            # 3. Replay returning failed > 0 in response keeps batch recoverable and withholds checkpoint/completion
+            ckpt_mgr.enqueue_failed_batch(
+                "comp-guid-001",
+                "sales_vouchers",
+                [{"external_id": "inv-replay-1", "invoice_number": "INV-R1"}],
+                "seed for resp failure",
+            )
+            recorded_calls.clear()
+            mode["step"] = "fail_response"
+            res_resp_fail = engine.run_sync("reconciliation")
+            self.assertEqual(res_resp_fail["status"], "partial")
+            self.assertTrue(res_resp_fail["reconciliation_failed"])
+            self.assertEqual(res_resp_fail["pending_replay"]["failed_batches"], 1)
+            self.assertEqual(res_resp_fail["pending_replay"]["failed"], 1)
+            retained = ckpt_mgr.list_pending_batches("comp-guid-001")
+            self.assertEqual(len(retained), 1)
+            self.assertEqual(retained[0]["attempts"], 2)
+            self.assertFalse(
+                any(c["action"] == "reconcile_missing" for c in recorded_calls)
+            )
+            self.assertFalse(
+                any(c["action"] == "reconcile_customer_balances" for c in recorded_calls)
+            )
+            self.assertEqual(
+                [c["status"] for c in recorded_calls if c["action"] == "complete_run"][-1],
+                "partial",
+            )
+
+    def test_unknown_pending_entity_replay_failure_withholds_all_checkpoints_and_reconciliation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AgentConfig(
+                max_retries=0,
+                state_db_path=str(Path(tmpdir) / "state.db"),
+                bound_company_id="comp-guid-001",
+            )
+            ckpt_mgr = CheckpointManager(cfg.state_db_path)
+            ckpt_mgr.enqueue_failed_batch(
+                "comp-guid-001",
+                "unknown_custom_entity",
+                [{"external_id": "unk-1"}],
+                "initial unknown entity failure",
+            )
+
+            recorded_calls = []
+
+            def mock_post(url, headers, payload, timeout):
+                recorded_calls.append(payload)
+                action = payload.get("action")
+                if action == "report_companies":
+                    return {"ok": True}
+                if action == "start_run":
+                    return {"sync_log_id": "log-unknown-replay", "checkpoints": []}
+                if action == "push_batch":
+                    if payload.get("entity_type") == "unknown_custom_entity":
+                        raise ApiClientError("Unknown entity replay failed")
+                    recs = payload.get("records", [])
+                    return {
+                        "ok": True,
+                        "processed": len(recs),
+                        "created": len(recs),
+                        "updated": 0,
+                        "failed": 0,
+                    }
+                if action in ("reconcile_missing", "reconcile_customer_balances"):
+                    raise AssertionError(f"{action} must not be called when replay failed")
+                if action == "complete_run":
+                    return {"ok": True}
+                return {}
+
+            engine = SyncEngine(
+                cfg,
+                TallyClient(transport_fn=self._mock_tally_transport),
+                RecoverFlowApiClient(
+                    "https://example.com/functions/v1",
+                    "anon",
+                    "rfa_test",
+                    http_post_fn=mock_post,
+                ),
+                ckpt_mgr,
+                logging.getLogger("test_unknown_entity_replay"),
+            )
+
+            res = engine.run_sync("incremental")
+            self.assertEqual(res["status"], "partial")
+            self.assertTrue(res["reconciliation_failed"])
+            self.assertEqual(res["pending_replay"]["failed_batches"], 1)
+            self.assertEqual(res["pending_replay"]["failed"], 1)
+            self.assertEqual(res["pending_replay"]["failed_entities"], ["unknown_custom_entity"])
+
+            for entity in ("ledgers", "sales_vouchers", "receipt_vouchers", "unknown_custom_entity"):
+                self.assertIsNone(ckpt_mgr.get_checkpoint("comp-guid-001", entity))
+
+            self.assertFalse(
+                any(
+                    c["action"] == "push_batch" and c.get("checkpoint") is not None
+                    for c in recorded_calls
+                )
+            )
+            self.assertFalse(
+                any(
+                    c["action"] in ("reconcile_missing", "reconcile_customer_balances")
+                    for c in recorded_calls
+                )
+            )
+            self.assertEqual(
+                [c["status"] for c in recorded_calls if c["action"] == "complete_run"][-1],
+                "partial",
+            )
+            retained = ckpt_mgr.list_pending_batches("comp-guid-001")
+            self.assertEqual(len(retained), 1)
+            self.assertEqual(retained[0]["entity_type"], "unknown_custom_entity")
+            self.assertEqual(retained[0]["attempts"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

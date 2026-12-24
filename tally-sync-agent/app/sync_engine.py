@@ -208,23 +208,65 @@ class SyncEngine:
 
         return totals
 
-    def _replay_pending_batches(self, sync_log_id: str, company_id: str) -> None:
+    def _replay_pending_batches(self, sync_log_id: str, company_id: str) -> Dict[str, Any]:
+        stats: Dict[str, Any] = {
+            "processed": 0,
+            "created": 0,
+            "updated": 0,
+            "failed": 0,
+            "replayed_batches": 0,
+            "failed_batches": 0,
+            "failed_entities": [],
+        }
         pending = self.checkpoints.list_pending_batches(company_id)
         for item in pending:
+            records = item.get("records") or []
+            entity_type = str(item.get("entity_type") or "")
             try:
-                self.api_client.push_batch(
+                resp = self.api_client.push_batch(
                     sync_log_id=sync_log_id,
                     external_company_id=company_id,
-                    entity_type=item["entity_type"],
-                    records=item["records"],
+                    entity_type=entity_type,
+                    records=records,
                 )
-                self.checkpoints.mark_batch_succeeded(item["id"])
-                self.logger.info(f"Replayed failed batch #{item['id']} ({item['entity_type']})")
+                batch_failed = int(resp.get("failed", 0)) if isinstance(resp, dict) else 0
+                batch_ok = not (isinstance(resp, dict) and resp.get("ok") is False)
+                processed_count = (
+                    int(resp.get("processed", len(records)))
+                    if isinstance(resp, dict)
+                    else len(records)
+                )
+                created_count = int(resp.get("created", 0)) if isinstance(resp, dict) else 0
+                updated_count = int(resp.get("updated", 0)) if isinstance(resp, dict) else 0
+
+                stats["processed"] += processed_count
+                stats["created"] += created_count
+                stats["updated"] += updated_count
+
+                if not batch_ok or batch_failed > 0:
+                    err_msg = f"Replay batch #{item['id']} ({entity_type}) reported {batch_failed or 'batch'} failure(s)"
+                    self.checkpoints.increment_batch_attempt(item["id"], err_msg)
+                    stats["failed"] += batch_failed if batch_failed > 0 else max(1, len(records))
+                    stats["failed_batches"] += 1
+                    if entity_type not in stats["failed_entities"]:
+                        stats["failed_entities"].append(entity_type)
+                    self.logger.warning(err_msg)
+                else:
+                    self.checkpoints.mark_batch_succeeded(item["id"])
+                    stats["replayed_batches"] += 1
+                    self.logger.info(f"Replayed failed batch #{item['id']} ({entity_type})")
             except NonRetryableError:
                 raise
             except Exception as exc:
                 self.checkpoints.increment_batch_attempt(item["id"], str(exc))
+                stats["processed"] += len(records)
+                stats["failed"] += max(1, len(records))
+                stats["failed_batches"] += 1
+                if entity_type not in stats["failed_entities"]:
+                    stats["failed_entities"].append(entity_type)
                 self.logger.warning(f"Failed to replay batch #{item['id']}: {exc}")
+
+        return stats
 
     def run_sync(self, sync_type: str = "incremental") -> Dict[str, Any]:
         # 1. Verify backend binding & active Tally company
@@ -258,7 +300,12 @@ class SyncEngine:
 
         try:
             # 2. Replay any previously failed batches first
-            self._replay_pending_batches(sync_log_id, company.id)
+            replay_stats = self._replay_pending_batches(sync_log_id, company.id)
+            failed_replay_entities = set(replay_stats["failed_entities"])
+            has_unknown_replay_failure = any(
+                e not in ("ledgers", "sales_vouchers", "receipt_vouchers")
+                for e in failed_replay_entities
+            )
 
             # 3. Extract ledgers & bills outstanding
             raw_ledgers = self.extractor.fetch_ledgers(company.name)
@@ -305,27 +352,47 @@ class SyncEngine:
 
             today_ymd = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             is_full_reconcile = sync_type in ("initial", "reconciliation")
-            ledger_stats = self._push_with_retry_and_recovery(sync_log_id, company.id, "ledgers", ledgers, today_ymd)
+            ledger_ckpt_out = (
+                None if ("ledgers" in failed_replay_entities or has_unknown_replay_failure) else today_ymd
+            )
+            sales_ckpt_out = (
+                None
+                if (is_full_reconcile or "sales_vouchers" in failed_replay_entities or has_unknown_replay_failure)
+                else today_ymd
+            )
+            receipt_ckpt_out = (
+                None
+                if (is_full_reconcile or "receipt_vouchers" in failed_replay_entities or has_unknown_replay_failure)
+                else today_ymd
+            )
+            ledger_stats = self._push_with_retry_and_recovery(
+                sync_log_id, company.id, "ledgers", ledgers, ledger_ckpt_out
+            )
             sales_stats = self._push_with_retry_and_recovery(
                 sync_log_id,
                 company.id,
                 "sales_vouchers",
                 sales,
-                None if is_full_reconcile else today_ymd,
+                sales_ckpt_out,
             )
             receipt_stats = self._push_with_retry_and_recovery(
                 sync_log_id,
                 company.id,
                 "receipt_vouchers",
                 receipts,
-                None if is_full_reconcile else today_ymd,
+                receipt_ckpt_out,
             )
 
             reconciliation_failed = False
             # On full initial/reconciliation scans, check for previously synced vouchers missing from Tally
             # and advance voucher checkpoints only after full reconciliation succeeds.
             if is_full_reconcile:
-                if sales_stats["failed"] == 0 and receipt_stats["failed"] == 0:
+                if (
+                    replay_stats["failed"] == 0
+                    and replay_stats["failed_batches"] == 0
+                    and sales_stats["failed"] == 0
+                    and receipt_stats["failed"] == 0
+                ):
                     try:
                         # Single combined server-side reconciliation processes both invoices and payments
                         # and persists both backend checkpoints atomically only after both succeed.
@@ -356,7 +423,9 @@ class SyncEngine:
             # Compare customer closing balances only after all three entity batches have finished.
             # Replaying this action is safe: it upserts current mismatches and resolves matching ones.
             all_batches_succeeded = (
-                ledger_stats["failed"] == 0
+                replay_stats["failed"] == 0
+                and replay_stats["failed_batches"] == 0
+                and ledger_stats["failed"] == 0
                 and sales_stats["failed"] == 0
                 and receipt_stats["failed"] == 0
             )
@@ -415,14 +484,30 @@ class SyncEngine:
                     "Skipping customer closing-balance reconciliation because one or more entity batches failed"
                 )
 
-            total_failed = ledger_stats["failed"] + sales_stats["failed"] + receipt_stats["failed"]
-            final_status = "completed" if (total_failed == 0 and not reconciliation_failed) else "partial"
+            remaining_pending = len(self.checkpoints.list_pending_batches(company.id))
+            total_failed = (
+                replay_stats["failed"]
+                + ledger_stats["failed"]
+                + sales_stats["failed"]
+                + receipt_stats["failed"]
+            )
+            final_status = (
+                "completed"
+                if (
+                    total_failed == 0
+                    and replay_stats["failed_batches"] == 0
+                    and not reconciliation_failed
+                    and remaining_pending == 0
+                )
+                else "partial"
+            )
 
             self.api_client.complete_sync_run(sync_log_id, status=final_status)
             return {
                 "sync_log_id": sync_log_id,
                 "company": company.name,
                 "status": final_status,
+                "pending_replay": replay_stats,
                 "ledgers": ledger_stats,
                 "sales_vouchers": sales_stats,
                 "receipt_vouchers": receipt_stats,

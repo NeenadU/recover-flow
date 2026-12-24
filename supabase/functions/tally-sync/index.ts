@@ -1601,7 +1601,9 @@ Deno.serve(async (req: Request) => {
                 failed++;
                 errors.push({
                   external_id: v.externalId,
-                  message: `Cancelled voucher ${v.invoiceNumber} conflicts with manual edits`,
+                  message: isKnownCancellationConflict
+                    ? `Cancelled voucher ${v.invoiceNumber} conflicts with manual edits`
+                    : `Invoice ${v.invoiceNumber} returned an edited-conflict response that requires review`,
                 });
                 break;
               }

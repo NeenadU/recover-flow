@@ -647,3 +647,75 @@ repository remains the source of truth.
 - The separately staged `supabase/functions/tally-sync/syncLogic.ts` change
   remains untouched and excluded from this milestone.
 - Staging and Production remain unchanged. No push or deployment occurred.
+
+------------------------------------------------------------------------
+
+# 11. Inbound stabilization & lock-order audit (2026-12-24)
+
+## Repository & environment state verified
+
+- Current branch: `recoverflow-security-fixes` at local commit `f869091`
+  (`ahead 1` of `origin/recoverflow-security-fixes`; the earlier
+  uncommitted/staged Stage 1 work, `.patch` artifacts,
+  `baseline_schema.sql.txt`, and `20261219000011` milestone files were
+  already included in `f869091`).
+- Read-only `npx supabase migration list --remote` against Staging
+  (`oxmxzisoysquoabnvlwu`): migrations `20261214000000`--`20261218000010`
+  (`000`--`010`) are applied; `20261219000011_customer_balance_reconciliation_guard.sql`
+  is present locally and **not yet applied** to Staging.
+- TallyPrime local connectivity status corrected: `127.0.0.1:9000` was
+  verified reachable with HTTP 200 XML communication and company
+  discovery succeeding. Outbound TallyPrime Receipt voucher `Import`
+  remains unimplemented and untested.
+- `src/pages/Settings.tsx` (`SaaS Plan` tab) remains a static UI
+  placeholder without database billing/entitlement enforcement.
+
+## Changes made (local working tree only, uncommitted)
+
+1. **`supabase/functions/tally-sync/index.ts` (`edited_conflict` fix)**:
+   - Updated `case 'edited_conflict':` error array push so
+     `manual_edit_vs_cancel` reports
+     `Cancelled voucher <invoice_number> conflicts with manual edits`,
+     while unsupported or missing conflict reasons report
+     `Invoice <invoice_number> returned an edited-conflict response that requires review`.
+2. **`tally-sync-agent/app/sync_engine.py` &
+   `tally-sync-agent/tests/test_tally_agent.py` (pending-batch replay completion guard)**:
+   - Updated `_replay_pending_batches()` to inspect `push_batch` return
+     counts/status (`ok === False` or `failed > 0`), retain failed batches
+     in SQLite (`increment_batch_attempt`) instead of discarding or
+     ignoring failures, clear succeeded batches (`mark_batch_succeeded`)
+     for idempotency, and return a JSON-safe `pending_replay` summary.
+   - Updated `run_sync()` so replay failures withhold entity checkpoints,
+     skip `reconcile_missing` and `reconcile_customer_balances`, force
+     `status = "partial"` (also checking remaining SQLite pending batches),
+     and report `pending_replay` in the returned summary.
+
+## Independent lock-order audit (read-only; no schema change applied)
+
+- **`reverse_invoice_payment(p_payment_id)` (`20261217000008` L2319--2392)
+  vs `reverse_payment_with_allocations(p_payment_id)` (`20261217000008` L2113--2317)**:
+  - `reverse_payment_with_allocations` safely locks `L1 (businesses FOR KEY SHARE)`
+    -> `L6 (payments FOR UPDATE)` -> `L8 (payment_allocations FOR UPDATE)`
+    -> `L9 (invoices FOR UPDATE)`.
+  - `reverse_invoice_payment` acquires `L6 (payments FOR UPDATE)` at
+    L2349 **before** delegating to `reverse_payment_with_allocations`,
+    which then acquires `L1 (businesses FOR KEY SHARE)` at L2144.
+  - Because `cascade_business_financial_cleanup()` (`BEFORE DELETE ON public.businesses`)
+    holds `L1` tuple delete lock and locks `L6 (payments FOR UPDATE)` at
+    L1410, a genuine **L1 <-> L6 deadlock cycle (`40P01`)** is possible
+    between concurrent business deletion and a direct call to
+    `reverse_invoice_payment`.
+  - Recommended forward-only fix (for the next approved migration):
+    acquire `L1 (businesses FOR KEY SHARE)` in `reverse_invoice_payment`
+    before locking `L6`, with a 2-session barrier concurrency test
+    against `DELETE FROM public.businesses`.
+
+## Verification performed (2026-12-24)
+
+- Targeted Edge test (`deno test --no-check --allow-env --allow-read --filter "edited_conflict preserves reason semantics and financial context" src/lib/edge/__tests__/tallySyncP0.test.ts`): **1 passed, 0 failed**.
+- Deno type-check (`deno check supabase/functions/tally-sync/index.ts`): **passed**.
+- Edge regression suites (`deno test --no-check --allow-env --allow-read src/lib/edge/__tests__/completeRun.test.ts src/lib/edge/__tests__/tallySyncP0.test.ts`): **40 passed, 0 failed**.
+- Focused Python replay lifecycle test (`test_pending_batch_replay_failure_partial_and_recovery_lifecycle`): **1 passed, 0 failed**.
+- Full Python agent suite (`cd tally-sync-agent && python -m unittest discover -s tests -v`): **36 passed, 0 failed**.
+- Not rerun in this task: PostgreSQL `migration008_completion_regression.sql` / `migration011_customer_balance_reconciliation.sql` (no DB container started; Staging M011 still unapplied) and frontend Vite build.
+- Database/deployment state changed: **none** (no Staging push, no Edge deployment, no Production access, no Git stage/commit/push).
