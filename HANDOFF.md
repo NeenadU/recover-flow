@@ -1,14 +1,18 @@
 # RecoverFlow --- Engineering Handoff
 
-> Last updated: 2026-12-18\
+> Last updated: 2026-12-24\
 > Branch: `recoverflow-security-fixes`\
-> Latest commit: `8f9c738` ---
-> `Enforce Tally company binding and payment integrity`\
-> Remote push: confirmed\
+> Latest commit: `d582e38` ---
+> `fix: stabilize Tally sync replay and conflict handling`\
+> Remote status: ahead of `origin/recoverflow-security-fixes` by 2 commits at last verified check\
 > Staging migrations: `000`--`010` applied\
+> Local-only migrations (unapplied to Staging): `011` (committed), `012` (uncommitted)\
 > Staging Edge Functions: `tally-pair` and `tally-sync` deployed\
 > Production: untouched; do not deploy without explicit owner
 > authorization.
+
+*Historical baseline snapshot (superseded): 2026-12-18, commit `8f9c738` ---
+`Enforce Tally company binding and payment integrity`, remote push confirmed.*
 
 ## Mandatory instructions for future coding agents
 
@@ -705,10 +709,11 @@ repository remains the source of truth.
     L1410, a genuine **L1 <-> L6 deadlock cycle (`40P01`)** is possible
     between concurrent business deletion and a direct call to
     `reverse_invoice_payment`.
-  - Recommended forward-only fix (for the next approved migration):
-    acquire `L1 (businesses FOR KEY SHARE)` in `reverse_invoice_payment`
-    before locking `L6`, with a 2-session barrier concurrency test
-    against `DELETE FROM public.businesses`.
+  - Recommended forward-only fix (subsequently implemented locally as
+    Migration 012; see Section 12): acquire
+    `L1 (businesses FOR KEY SHARE)` in `reverse_invoice_payment` before
+    locking `L6`, with a 2-session barrier concurrency test against
+    `DELETE FROM public.businesses`.
 
 ## Verification performed (2026-12-24)
 
@@ -719,3 +724,69 @@ repository remains the source of truth.
 - Full Python agent suite (`cd tally-sync-agent && python -m unittest discover -s tests -v`): **36 passed, 0 failed**.
 - Not rerun in this task: PostgreSQL `migration008_completion_regression.sql` / `migration011_customer_balance_reconciliation.sql` (no DB container started; Staging M011 still unapplied) and frontend Vite build.
 - Database/deployment state changed: **none** (no Staging push, no Edge deployment, no Production access, no Git stage/commit/push).
+
+------------------------------------------------------------------------
+
+# 12. Migration 012 --- `reverse_invoice_payment` lock-order fix (local only; unapplied & uncommitted)
+
+## Changes implemented
+
+1. **`supabase/migrations/20261224000012_fix_reverse_invoice_payment_lock_order.sql`**:
+   - Forward-only `CREATE OR REPLACE FUNCTION public.reverse_invoice_payment(p_payment_id UUID)`
+     eliminating the `L6 -> L1` lock-order inversion identified in Section 11.
+   - Performs an unlocked lookup on `public.payments` to resolve `v_business_id`,
+     enforces `is_service_role_request()` / `user_can_write_business(v_business_id)`,
+     then acquires `L1` (`SELECT 1 FROM public.businesses WHERE id = v_business_id FOR KEY SHARE`)
+     **before** `L6` (`SELECT * FROM public.payments WHERE id = p_payment_id FOR UPDATE`,
+     re-verifying existence and `business_id` match), followed by deterministic `L8`
+     (`public.payment_allocations WHERE payment_id = p_payment_id ORDER BY invoice_id, id FOR UPDATE`)
+     before delegating to `public.reverse_payment_with_allocations(p_payment_id)`.
+   - Preserves `SECURITY DEFINER`, `SET search_path = pg_catalog, public, private`,
+     `REVOKE ALL ... FROM PUBLIC, anon`, `GRANT EXECUTE ... TO authenticated, service_role`,
+     and the exact existing JSONB return contract (including `already_cancelled` idempotency).
+2. **`supabase/tests/migration012_reverse_invoice_payment_lock_order.sql`**:
+   - SQL regression suite verifying privilege/search_path hardening, lock statement ordering
+     (`L1 -> L6 -> L8 -> delegate`), NULL/missing non-oracle error handling, viewer/outsider
+     isolation, single-invoice / multi-invoice / unallocated / `record_invoice_payment` reversals,
+     idempotent replays, and post-reversal `DELETE FROM public.businesses` cleanup.
+   - Hardened SQL regression suite verifying privilege/search_path hardening, formatting-independent
+     exact lock-clause checks (`public.businesses ... FOR KEY SHARE`, `public.payments ... FOR UPDATE`,
+     `public.payment_allocations ... ORDER BY invoice_id, id FOR UPDATE`) in strict order
+     `L1 -> L6 -> L8 -> delegate`, NULL/missing non-oracle error handling, viewer/outsider
+     rejection with zero side effects on payment/allocations/invoices, single-invoice / multi-invoice /
+     unallocated / `record_invoice_payment` reversals, idempotent replays, and post-reversal
+     `DELETE FROM public.businesses` cleanup across `businesses`, `payments`, `payment_allocations`,
+     and `invoices`.
+
+## Verification performed (Migration 012, disposable local PostgreSQL 17)
+
+- Fresh `postgres:17` container (restricted Supabase-compatible role/auth bootstrap) + full sequential
+  replay of migrations `000`--`012` + idempotent re-apply of `20261224000012_fix_reverse_invoice_payment_lock_order.sql`: **passed**.
+- Current SQL regression suites executed cleanly against `000`--`012`:
+  - `supabase/tests/migration008_payment_regression.sql`: **passed**.
+  - `supabase/tests/migration011_customer_balance_reconciliation.sql`: **passed**.
+  - `supabase/tests/migration012_reverse_invoice_payment_lock_order.sql`: **passed**.
+- **Latest test-hardening run (2026-12-24)**:
+  - Fresh `postgres:17` container (restricted Supabase-compatible role/auth bootstrap) + sequential
+    replay of migrations `000`--`012` + idempotent re-apply of Migration 012: **re-verified in this pass**.
+  - `supabase/tests/migration008_payment_regression.sql`: **re-verified**.
+  - `supabase/tests/migration011_customer_balance_reconciliation.sql`: **re-verified**.
+  - `supabase/tests/migration012_reverse_invoice_payment_lock_order.sql` (hardened assertions): **re-verified**.
+  - Note: legacy `supabase/tests/migration008_completion_regression.sql` fails with
+    `{"status": "reconciliation_incomplete", ...}` because Migration 011 intentionally changed
+    `sync_complete_run` to require customer-balance reconciliation completion (tested in `migration011_customer_balance_reconciliation.sql`).
+- Genuine 2-session PostgreSQL 17 barrier concurrency tests (`psql` separate connections, zero SQLSTATE `40P01`):
+  - **Scenario A**: `reverse_invoice_payment` acquires `L1 (FOR KEY SHARE)` first across a barrier while concurrent `DELETE FROM public.businesses` waits on `L1`; both sessions commit cleanly and remove the business/payments/allocations/invoices.
+  - **Scenario B**: `DELETE FROM public.businesses` path holds exclusive `L1` first across a barrier before `L6` cleanup while concurrent `reverse_invoice_payment` blocks at `L1` and exits cleanly with non-oracle `Permission denied or record not found`.
+  - **Scenario C**: 5 unpadded race trials (`0..16 ms` stagger) between `DELETE FROM public.businesses` and `reverse_invoice_payment`: **0 deadlocks**.
+  - **Scenario D**: Concurrent double `reverse_invoice_payment` on the same payment: serialized cleanly (`already_cancelled: false` then `true`, invoice `paid_amount = 0.00`, `status = 'unpaid'`).
+- Node/TS checks: `src/lib/spreadsheet/__tests__/securityAndPaymentIntegrity.test.ts` (**11/11 passed**) and `npx tsc --noEmit` (**passed**).
+- Remote/Git state: **M011 and M012 remain local-only (not applied to Staging `oxmxzisoysquoabnvlwu` or Production `xboxpmihpscndexsxytq`, and uncommitted).**
+- **Prior verification (initial Migration 012 implementation; NOT rerun in this test-hardening pass)**:
+  - Genuine 2-session PostgreSQL 17 barrier concurrency tests (`psql` separate connections, zero SQLSTATE `40P01`):
+    - **Scenario A**: `reverse_invoice_payment` acquires `L1 (FOR KEY SHARE)` first across a barrier while concurrent `DELETE FROM public.businesses` waits on `L1`; both sessions commit cleanly and remove the business/payments/allocations/invoices.
+    - **Scenario B**: `DELETE FROM public.businesses` path holds exclusive `L1` first across a barrier before `L6` cleanup while concurrent `reverse_invoice_payment` blocks at `L1` and exits cleanly with non-oracle `Permission denied or record not found`.
+    - **Scenario C**: 5 unpadded race trials (`0..16 ms` stagger) between `DELETE FROM public.businesses` and `reverse_invoice_payment`: **0 deadlocks**.
+    - **Scenario D**: Concurrent double `reverse_invoice_payment` on the same payment: serialized cleanly (`already_cancelled: false` then `true`, invoice `paid_amount = 0.00`, `status = 'unpaid'`).
+  - Node/TS checks: `src/lib/spreadsheet/__tests__/securityAndPaymentIntegrity.test.ts` (**11/11 passed**) and `npx tsc --noEmit` (**passed**).
+- Remote/Git state: **M011 (local-only, unapplied to Staging) and M012 (local-only, unapplied to Staging, uncommitted) have not been applied to Staging `oxmxzisoysquoabnvlwu` or Production `xboxpmihpscndexsxytq`.**
