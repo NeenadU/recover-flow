@@ -1,13 +1,13 @@
 # RecoverFlow --- Engineering Handoff
 
-> Last updated: 2026-12-24\
+> Last updated: 2026-12-25\
 > Branch: `recoverflow-security-fixes`\
-> Latest commit: `d582e38` ---
-> `fix: stabilize Tally sync replay and conflict handling`\
-> Remote status: ahead of `origin/recoverflow-security-fixes` by 2 commits at last verified check\
+> Latest commit: `51817ae` ---
+> `fix: correct reverse invoice payment lock ordering`\
+> Remote status: ahead of `origin/recoverflow-security-fixes` by 3 commits at last verified check\
 > Staging migrations: `000`--`010` applied\
-> Local-only migrations (unapplied to Staging): `011` (committed), `012` (uncommitted)\
-> Staging Edge Functions: `tally-pair` and `tally-sync` deployed\
+> Local-only migrations (unapplied to Staging): `011`, `012` (committed), `013`, `014` (untracked/local-only)\
+> Staging Edge Functions: `tally-pair` and `tally-sync` deployed (`tally-outbound` local-only, undeployed)\
 > Production: untouched; do not deploy without explicit owner
 > authorization.
 
@@ -790,3 +790,112 @@ repository remains the source of truth.
     - **Scenario D**: Concurrent double `reverse_invoice_payment` on the same payment: serialized cleanly (`already_cancelled: false` then `true`, invoice `paid_amount = 0.00`, `status = 'unpaid'`).
   - Node/TS checks: `src/lib/spreadsheet/__tests__/securityAndPaymentIntegrity.test.ts` (**11/11 passed**) and `npx tsc --noEmit` (**passed**).
 - Remote/Git state: **M011 (local-only, unapplied to Staging) and M012 (local-only, unapplied to Staging, uncommitted) have not been applied to Staging `oxmxzisoysquoabnvlwu` or Production `xboxpmihpscndexsxytq`.**
+
+------------------------------------------------------------------------
+
+# 13. Outbound TallyPrime Receipt Voucher Foundation (2026-12-25; local only)
+
+## Repository & deployment state
+
+- **Migration 013 (`supabase/migrations/20261224000013_tally_outbound_receipts_foundation.sql`)**
+  and **`supabase/tests/migration013_tally_outbound_receipts.sql`** remain
+  local-only and unapplied to Staging (`oxmxzisoysquoabnvlwu`).
+- **Edge Function `supabase/functions/tally-outbound/index.ts`** remains
+  local-only and undeployed.
+- **Entitlement remains fail-closed**: `private.is_tally_outbound_entitled()`
+  returns `false` (`TALLY_OUTBOUND_ENABLED` in `tally-outbound/index.ts`
+  acts strictly as an additional kill switch and never grants access).
+- **Modified tracked files**: `tally-sync-agent/app/api_client.py`,
+  `tally-sync-agent/app/main.py`, `tally-sync-agent/app/tally_client.py`.
+- **Three newly accepted outbound Python files remain untracked**:
+  - `tally-sync-agent/app/outbound_xml.py`
+  - `tally-sync-agent/app/outbound_worker.py`
+  - `tally-sync-agent/tests/test_outbound_receipt.py`
+- **Staging and Production** have not been changed.
+
+## Outbound compatibility & worker hardening
+
+1. **`tally-sync-agent/app/outbound_xml.py`**:
+   - `build_find_receipt_by_remote_id_xml()` now uses the narration-only
+     `$Narration Containing "[RF-KEY:...]"` lookup predicate; the failing
+     combined `$RemoteID = ... OR $Narration Containing ...` filter has been
+     removed.
+   - Retains explicit dotted `FETCH` paths
+     (`ALLLEDGERENTRIES.BILLALLOCATIONS.NAME,BILLTYPE,AMOUNT`), strict exact
+     correlation matching in `parse_receipt_lookup_xml()`, and no arbitrary
+     `<GUID>` insertion on Create.
+2. **`tally-sync-agent/app/outbound_worker.py`**:
+   - `run_once()` now verifies the active Tally company via shared
+     `_verify_active_company()` (`CompanyDetector.verify_company()`) before
+     claiming outbound operations (`claim_outbound_operations()`),
+     matching `dry_run()`.
+   - Preserves strict isolation from inbound `SyncEngine` and SQLite
+     checkpoints.
+3. **`tally-sync-agent/tests/test_outbound_receipt.py`**:
+   - Includes `test_run_once_company_mismatch_or_unavailable_prevents_claim_and_import`
+     and narration-marker / nested bill-allocation / duplicate-conflict
+     regression tests.
+
+## Verification & remaining unverified items
+
+- **Targeted outbound tests**: `python -m unittest tests/test_outbound_receipt.py -v`
+  — **17/17 passed** (`0.007s`).
+- **`git diff --check`**: **passed** (exit code `0`).
+- **Live `[RF-KEY:...]` marker round-trip** (`Create` → `$Narration Containing "[RF-KEY:...]"` read-back → `verify_receipt_voucher()`): **live-verified** on 2026-12-25 (see subsection below).
+- **Full ambiguous-timeout / ack-failure recovery** (`claim` → `begin_export`
+  → timeout/ack failure → lease recovery → lookup → `ack`) **remains unverified**
+  against a live Staging/TallyPrime environment.
+
+### Live Tally marker round-trip --- 2026-12-25
+
+- **Active company & GUID**: `RecoverFlow Test` (`4d846d77-d006-48ca-9e0c-d6835b048b6c`).
+- **Prerequisite ₹1.00 Sales Voucher**: Voucher number `3`, `MASTERID` `4`, `GUID` `4d846d77-d006-48ca-9e0c-d6835b048b6c-00000004`, bill reference `RF-TEST-BILL-002` (`New Ref`, `-1.00`).
+- **Outbound ₹1.00 Receipt Voucher**: Voucher number `2`, `MASTERID` `5`, `GUID` `4d846d77-d006-48ca-9e0c-d6835b048b6c-00000005`, `idempotency_key` `rf-marker-test-20270331-001`, marker `[RF-KEY:rf-marker-test-20270331-001]`, allocation `RF-TEST-BILL-002` (`Agst Ref`, `₹1.00`).
+- **Marker-only query predicate**: `$Narration Containing "[RF-KEY:rf-marker-test-20270331-001]"`.
+- **Read-back verification**:
+  - Exactly **1** voucher matched; `matched_by_correlation_marker=true`.
+  - `verify_receipt_voucher()` returned `VERIFY_OK=True`, `VERIFY_REASONS=[]`.
+  - `RF-TEST-BILL-002` pending balance dropped to **₹0.00** (`0` pending bill nodes).
+- **Ledger balances (before → after)**:
+  - `RF Test Customer 1`: `-1000.00` → `-1000.00` (net `0.00`).
+  - `RF Test Sales`: `500.00` → `501.00` (`+1.00 Cr`).
+  - `RF Test Bank 1`: `-500.00` → `-501.00` (`+1.00 Dr`).
+- **Existing test records unchanged**: Receipt Voucher `1` (`MASTERID` `3`, `500.00`), `RF-TEST-BILL-001`, and Sales Vouchers `1` and `2` remained untouched.
+- **Test boundaries**: Exactly **2** vouchers created with **0** retries; no Staging or Production access; no source, configuration, migration, or deployment changes during the live test.
+- **Receipt import task exit code 1 root cause (established)**: Caused solely by the one-off diagnostic runner script's `json.dumps(...)` failing on a nested `Decimal` inside `bill_allocations[0]["amount"]` (`TypeError: Object of type Decimal is not JSON serializable`) **after** both `import_receipt_voucher()` (`created: 1, errors: 0`) and `find_receipt_voucher_by_remote_id()` (`1` match) had already succeeded. Neither `outbound_xml.py`, `tally_client.py`, `outbound_worker.py`, nor `main.py` serializes raw parsed `Decimal` dicts to JSON, so no code change was required.
+
+------------------------------------------------------------------------
+
+# 14. Migration 014 --- Staging-only outbound allowlist entitlement (2026-12-25; local only)
+
+## Changes implemented
+
+1. **`supabase/migrations/20261225000014_tally_outbound_staging_allowlist.sql`**:
+   - Creates `private.tally_outbound_staging_allowlist` with single-row cap (`id BOOLEAN PRIMARY KEY DEFAULT true CHECK (id = true)`), `business_id UUID REFERENCES public.businesses(id) ON DELETE CASCADE`, `environment TEXT NOT NULL CHECK (environment = 'staging')`, and `project_ref TEXT NOT NULL DEFAULT 'oxmxzisoysquoabnvlwu' CHECK (project_ref = 'oxmxzisoysquoabnvlwu')`.
+   - Leaves the allowlist **empty by default** (zero rows inserted).
+   - Enables RLS with zero permissive policies and revokes all table privileges from `PUBLIC`, `anon`, `authenticated`, and `service_role`.
+   - Updates `private.is_tally_outbound_entitled(uuid)` (`SECURITY DEFINER`, `SET search_path = pg_catalog, public, private`, all privileges revoked) to fail closed unless the allowlist row matches AND `request.jwt.claims` (verified by PostgREST) carries Staging identity (`ref = 'oxmxzisoysquoabnvlwu'` or `iss LIKE 'https://oxmxzisoysquoabnvlwu.supabase.co/%'`), using `COALESCE(..., false)` to prevent SQL three-valued logic bypasses when `ref` is null. Missing, malformed, or Production (`xboxpmihpscndexsxytq`) JWT claims return `false` even if an allowlist row exists.
+   - Updates `public.get_tally_outbound_entitlement_status(uuid)` to report `'staging_allowlist_enabled'` when enabled and `'outbound_entitlement_not_configured'` when disabled.
+2. **`supabase/tests/migration014_tally_outbound_staging_allowlist.sql`**:
+   - Verifies empty allowlist by default, fail-closed `enqueue`/`claim` when empty, `authenticated` and `service_role` inability to read/insert/execute private allowlist/entitlement objects, single-row / `environment = 'staging'` / `project_ref = 'oxmxzisoysquoabnvlwu'` constraints, Production `service_role` and `authenticated` JWTs + missing/malformed `request.jwt.claims` failing closed even with an allowlist row present, designated business `enqueue` → `claim` → `begin_export` success under Staging JWTs, and non-designated business / cross-business rejection.
+
+## Verification performed (disposable local PostgreSQL 17)
+
+- Full sequential replay of migrations `000`--`014` (`15` migrations) + idempotent re-apply of Migration 014: **passed**.
+- `supabase/tests/migration013_tally_outbound_receipts.sql`: **passed**.
+- `supabase/tests/migration014_tally_outbound_staging_allowlist.sql`: **passed**.
+- `SELECT COUNT(*) FROM private.tally_outbound_staging_allowlist`: **`0`** (empty by default).
+- **Verified trust boundary (PostgreSQL 17)**:
+  - Over **PostgREST / Supabase HTTP APIs** (the untrusted-client entry point), PostgREST verifies the JWT signature and overwrites `request.jwt.claims` per request, so genuine Production JWTs (`xboxpmihpscndexsxytq`) and missing/malformed claims **fail closed (`false`)** even if an allowlist row exists.
+  - **Direct-SQL limitation (verified by test)**: `request.jwt.claims` is a PostgreSQL `USERSET` custom GUC. In a direct SQL session bypassing PostgREST, `SET LOCAL ROLE service_role` + `set_config('request.jwt.claims', '{"role":"service_role","ref":"oxmxzisoysquoabnvlwu"}', true)` **can** satisfy the GUC check if an allowlist row exists in that database. Therefore, the JWT check is a **PostgREST-boundary guard**, not unconditional database-level Production isolation: keeping `private.tally_outbound_staging_allowlist` empty in Production (and never deploying Migration 014 or inserting allowlist rows in Production) remains mandatory, alongside the platform-env `SUPABASE_URL` check in Edge Functions.
+- Remote state: Migrations `011`--`014` and `tally-outbound` remain local-only and unapplied/undeployed on Staging (`oxmxzisoysquoabnvlwu`); Production (`xboxpmihpscndexsxytq`) untouched.
+
+### Edge Function Staging-environment guard (2026-12-25; local only)
+
+- **`supabase/functions/tally-outbound/index.ts`**:
+  - Added `isAllowedStagingEnvironment()` reading platform-injected `Deno.env.get('SUPABASE_URL')` and permitting execution only when the normalized URL strictly equals `https://oxmxzisoysquoabnvlwu.supabase.co` (`https:`, exact origin, no credentials/path/query/fragment).
+  - Enforced before `authenticateAgent(req)`, DB access, or RPC execution, returning HTTP `403` (`Outbound Tally synchronization is restricted to Staging.`) without exposing environment values or secrets.
+- **`src/lib/edge/__tests__/tallyOutbound.test.ts`**:
+  - Added 8 focused Deno tests verifying Staging URL acceptance and HTTP `403` fail-closed rejection (with zero auth, DB, or RPC calls) for Production URL (`xboxpmihpscndexsxytq`), missing/empty/malformed URLs, non-HTTPS URL, unexpected project URL, and lookalike subdomain.
+- **Validation**: `deno check supabase/functions/tally-outbound/index.ts` (**passed**), `deno test --no-check --allow-env --allow-read src/lib/edge/__tests__/tallyOutbound.test.ts` (**8 passed, 0 failed**), `git diff --check` (**passed**).
+- **Remaining deployment prerequisites**: Owner approval to push Migrations `011`--`014` to Staging (`oxmxzisoysquoabnvlwu`), deploy `tally-outbound` to Staging, insert the single designated Staging test business UUID into `private.tally_outbound_staging_allowlist`, and configure `tally_ledger_mappings`.

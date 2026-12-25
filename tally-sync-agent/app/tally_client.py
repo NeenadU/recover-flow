@@ -327,3 +327,33 @@ class TallyClient:
             "protocol": "xml",
             "companies_detected": len(companies),
         }
+
+    def import_receipt_voucher(self, xml_payload: str) -> Dict[str, Any]:
+        """Submit a Receipt Voucher Import Data XML envelope and parse Tally response tags."""
+        from .outbound_xml import parse_import_response_xml
+
+        raw = self.send_raw(xml_payload)
+        sanitized_raw = _sanitize_invalid_numeric_character_references(raw)
+        try:
+            root = ET.fromstring(sanitized_raw.strip())
+        except ET.ParseError as exc:
+            raise TallyProtocolError(
+                f"Invalid XML returned by TallyPrime during 'receipt voucher import': {exc}"
+            ) from exc
+
+        return parse_import_response_xml(root)
+
+    def find_receipt_voucher_by_remote_id(
+        self,
+        remote_id: str,
+        company_name: str = "",
+    ) -> list[Dict[str, Any]]:
+        """Query TallyPrime for existing Receipt voucher(s) matching deterministic REMOTEID."""
+        from .outbound_xml import build_find_receipt_by_remote_id_xml, parse_receipt_lookup_xml
+
+        query_xml = build_find_receipt_by_remote_id_xml(
+            remote_id=remote_id,
+            company_name=company_name or None,
+        )
+        root = self.request_xml(query_xml, operation="receipt voucher lookup")
+        return parse_receipt_lookup_xml(root, remote_id=remote_id)

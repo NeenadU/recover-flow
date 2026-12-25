@@ -195,3 +195,91 @@ class RecoverFlowApiClient:
                 "scan_complete": bool(scan_complete),
             },
         )
+
+    def claim_outbound_operations(
+        self,
+        limit: int = 5,
+        lease_seconds: int = 120,
+        external_company_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "action": "claim_operations",
+            "limit": int(limit),
+            "lease_seconds": int(lease_seconds),
+        }
+        if external_company_id:
+            payload["external_company_id"] = external_company_id
+        return self._post(
+            "tally-outbound",
+            payload,
+            additional_non_retryable_statuses=(400, 404, 422),
+        )
+
+    def begin_outbound_export(
+        self,
+        operation_id: str,
+        claim_token: str,
+        lease_seconds: int = 120,
+        external_company_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "action": "begin_export",
+            "operation_id": operation_id,
+            "claim_token": claim_token,
+            "lease_seconds": int(lease_seconds),
+        }
+        if external_company_id:
+            payload["external_company_id"] = external_company_id
+        return self._post(
+            "tally-outbound",
+            payload,
+            additional_non_retryable_statuses=(400, 404, 422),
+        )
+
+    def ack_outbound_operation(
+        self,
+        operation_id: str,
+        claim_token: str,
+        tally_voucher_guid: str,
+        tally_voucher_master_id: Optional[str] = None,
+        tally_voucher_number: Optional[str] = None,
+        created_in_tally: bool = True,
+        verified_in_tally: bool = True,
+    ) -> Dict[str, Any]:
+        return self._post(
+            "tally-outbound",
+            {
+                "action": "ack_operation",
+                "operation_id": operation_id,
+                "claim_token": claim_token,
+                "tally_voucher_guid": tally_voucher_guid,
+                "tally_voucher_master_id": tally_voucher_master_id,
+                "tally_voucher_number": tally_voucher_number,
+                "created_in_tally": bool(created_in_tally),
+                "verified_in_tally": bool(verified_in_tally),
+            },
+            additional_non_retryable_statuses=(400, 404, 422),
+        )
+
+    def fail_outbound_operation(
+        self,
+        operation_id: str,
+        claim_token: str,
+        error_code: str,
+        error_message: str,
+        permanent: bool = False,
+        retry_after_seconds: int = 60,
+    ) -> Dict[str, Any]:
+        return self._post(
+            "tally-outbound",
+            {
+                "action": "fail_operation",
+                "operation_id": operation_id,
+                "claim_token": claim_token,
+                "error_code": error_code,
+                "error_message": error_message,
+                "permanent": bool(permanent),
+                "retry_after_seconds": int(retry_after_seconds),
+            },
+            additional_non_retryable_statuses=(400, 404, 422),
+        )

@@ -12,6 +12,7 @@ from .company_detector import CompanyDetector
 from .config import AgentConfig, ConfigValidationError, CredentialStore, StoredCredentials
 from .health_monitor import HealthMonitor
 from .logger import get_logger
+from .outbound_worker import OutboundReceiptWorker
 from .sync_engine import SyncEngine
 from .tally_client import TallyClient
 
@@ -41,13 +42,25 @@ def main(argv=None) -> int:
     sub.add_parser("companies", help="List available TallyPrime companies")
     sync_cmd = sub.add_parser("sync-once", help="Run a single synchronization cycle")
     sync_cmd.add_argument("--type", choices=["initial", "incremental"], default="incremental")
+    out_cmd = sub.add_parser("push-outbound-once", help="Process outbound Receipt Voucher operations once")
+    out_cmd.add_argument("--limit", type=int, default=5, help="Maximum outbound operations to claim")
+    out_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Read-only preflight: verify heartbeat binding, active Tally company, optional snapshot XML, and REMOTEID lookup without importing or mutating backend state",
+    )
+    out_cmd.add_argument(
+        "--snapshot-file",
+        default=None,
+        help="Optional JSON file containing a payload_snapshot to validate during --dry-run",
+    )
     sub.add_parser("daemon", help="Run continuous heartbeat & scheduled synchronization")
     sub.add_parser("status", help="Check Tally and RecoverFlow backend health")
     sub.add_parser("disconnect", help="Remove local device credentials")
 
     args = parser.parse_args(argv)
     try:
-        require_backend = args.command in ("pair", "status", "sync-once", "daemon")
+        require_backend = args.command in ("pair", "status", "sync-once", "push-outbound-once", "daemon")
         cfg = AgentConfig.load(args.config, require_file=require_backend)
         cfg.validate(require_backend=require_backend)
     except ConfigValidationError as exc:
@@ -119,6 +132,20 @@ def main(argv=None) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
+    outbound_worker = OutboundReceiptWorker(cfg, tally_client, api, logger)
+
+    if args.command == "push-outbound-once":
+        if args.dry_run:
+            snapshot = None
+            if args.snapshot_file:
+                with open(args.snapshot_file, "r", encoding="utf-8") as fh:
+                    snapshot = json.load(fh)
+            summary = outbound_worker.dry_run(snapshot=snapshot)
+        else:
+            summary = outbound_worker.run_once(limit=args.limit)
+        print(json.dumps(summary, indent=2))
+        return 0
+
     if args.command == "daemon":
         logger.info("Starting TallyPrime sync daemon...")
         last_sync_at = 0.0
@@ -139,6 +166,14 @@ def main(argv=None) -> int:
                     result = engine.run_sync(sync_type="incremental")
                     last_sync_at = time.time()
                     logger.info(f"Sync cycle completed: {result.get('status')}")
+
+                if cfg.bound_company_id:
+                    try:
+                        out_res = outbound_worker.run_once()
+                        if out_res.get("claimed", 0) > 0:
+                            logger.info(f"Outbound cycle completed: {out_res.get('status')} (succeeded={out_res.get('succeeded', 0)})")
+                    except Exception as out_exc:
+                        logger.warning(f"Outbound cycle error (inbound unaffected): {out_exc}")
             except Exception as exc:
                 logger.error(f"Daemon cycle error: {exc}")
             time.sleep(cfg.heartbeat_interval_seconds)
