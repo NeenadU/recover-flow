@@ -157,12 +157,12 @@ BEGIN
      'manual', NULL);
 
   INSERT INTO public.source_mappings(
-    business_id, connection_id, entity_type, external_company_id, external_id, external_reference, internal_record_id
+    business_id, connection_id, entity_type, external_company_id, external_id, external_reference, tally_bill_ref, internal_record_id
   )
   VALUES
-    (v_biz_id, v_conn_id, 'customer', 'TALLY-CO-A', 'LEDGER-GUID-1', 'Mapped Customer Ledger', v_cust_id),
-    (v_biz_id, v_conn_id, 'invoice', 'TALLY-CO-A', 'INV-GUID-1', 'SALE/001', v_inv1_id),
-    (v_biz_id, v_conn_id, 'invoice', 'TALLY-CO-A', 'INV-GUID-2', 'SALE/002', v_inv2_id);
+    (v_biz_id, v_conn_id, 'customer', 'TALLY-CO-A', 'LEDGER-GUID-1', 'Mapped Customer Ledger', NULL, v_cust_id),
+    (v_biz_id, v_conn_id, 'invoice', 'TALLY-CO-A', 'INV-GUID-1', 'SALE/001', 'SALE/001', v_inv1_id),
+    (v_biz_id, v_conn_id, 'invoice', 'TALLY-CO-A', 'INV-GUID-2', 'SALE/002', 'SALE/002', v_inv2_id);
 
   -- 4. Entitlement status MUST be disabled (fail-closed)
   PERFORM set_config('request.jwt.claim.role', 'authenticated', true);

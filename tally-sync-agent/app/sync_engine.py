@@ -1,4 +1,5 @@
 import math
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -528,6 +529,207 @@ class SyncEngine:
             except Exception as completion_error:
                 self.logger.error(
                     f"Failed to finalize sync run {sync_log_id} after sync error "
+                    f"{sync_error.__class__.__name__}: {completion_error}"
+                )
+            raise
+
+    _GUID_COMPANY_PREFIX_RE = re.compile(
+        r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-",
+        re.IGNORECASE,
+    )
+
+    def _push_targeted_single_batch(
+        self,
+        sync_log_id: str,
+        company_id: str,
+        entity_type: str,
+        record: Dict[str, Any],
+    ) -> Dict[str, int]:
+        resp = self.retry_manager.execute(
+            lambda: self.api_client.push_batch(
+                sync_log_id=sync_log_id,
+                external_company_id=company_id,
+                entity_type=entity_type,
+                records=[record],
+                checkpoint=None,
+            ),
+            retry_exceptions=(ApiClientError,),
+            logger=self.logger,
+            operation_name=f"targeted_push_{entity_type}",
+        )
+        failed = int(resp.get("failed", 0)) if isinstance(resp, dict) else 0
+        ok = not (isinstance(resp, dict) and resp.get("ok") is False)
+        if not ok or failed > 0:
+            raise NonRetryableError(
+                f"Targeted {entity_type} batch reported failure (failed={failed})"
+            )
+        return {
+            "processed": int(resp.get("processed", 1)) if isinstance(resp, dict) else 1,
+            "created": int(resp.get("created", 0)) if isinstance(resp, dict) else 0,
+            "updated": int(resp.get("updated", 0)) if isinstance(resp, dict) else 0,
+            "failed": failed,
+        }
+
+    def sync_sales_voucher(self, voucher_guid: str) -> Dict[str, Any]:
+        """Targeted inbound sync for a single identified Tally Sales Voucher.
+
+        Never replays pending batches, never fetches/imports Receipt Vouchers,
+        never runs company-wide customer balance reconciliation, and never
+        advances full-sync checkpoints.
+        """
+        clean_guid = (voucher_guid or "").strip()
+        if not clean_guid:
+            raise ValueError("voucher_guid is required for targeted Sales voucher sync")
+
+        # 1. Require persisted Staging/backend company binding via heartbeat when unset.
+        if not self.config.bound_company_id:
+            hb = self.api_client.send_heartbeat()
+            ext_company_id = str(hb.get("external_company_id") or "").strip()
+            if not ext_company_id:
+                raise NonRetryableError("Tally company binding is required before targeted sync")
+            self.config.bound_company_id = ext_company_id
+            self.config.bound_company_name = str(hb.get("external_company_name") or "").strip()
+
+        # 2. Verify active TallyPrime company matches bound_company_id/name.
+        company: TallyCompany = self.detector.verify_company(
+            bound_company_id=self.config.bound_company_id or None,
+            bound_company_name=self.config.bound_company_name or None,
+        )
+
+        # Fail closed if the GUID encodes a different Tally company UUID prefix.
+        prefix_match = self._GUID_COMPANY_PREFIX_RE.match(clean_guid)
+        if prefix_match and prefix_match.group(1).lower() != company.id.strip().lower():
+            raise NonRetryableError(
+                f"Sales voucher GUID {clean_guid} belongs to a different Tally company than bound company {company.id}"
+            )
+
+        # 3. Extract ONLY the targeted Sales Voucher from the verified active company.
+        voucher_matches = self.extractor.fetch_sales_voucher_by_guid(
+            clean_guid,
+            company_name=company.name,
+        )
+        if not voucher_matches:
+            raise NonRetryableError(f"Sales voucher not found for GUID {clean_guid}")
+        if len(voucher_matches) > 1:
+            raise NonRetryableError(
+                f"Ambiguous Sales voucher GUID {clean_guid}: found {len(voucher_matches)} matches"
+            )
+
+        raw_voucher = voucher_matches[0]
+        raw_company_id = str(raw_voucher.get("company_id") or "").strip()
+        if raw_company_id and raw_company_id.lower() != company.id.strip().lower():
+            raise NonRetryableError(
+                f"Sales voucher {clean_guid} belongs to company {raw_company_id}, expected {company.id}"
+            )
+
+        party_name = str(raw_voucher.get("party_name") or "").strip()
+        if not party_name:
+            raise NonRetryableError(f"Sales voucher {clean_guid} is missing party_name")
+
+        # 4. Extract ONLY the single customer ledger required by this voucher.
+        ledger_matches = self.extractor.fetch_ledger_by_name(
+            party_name,
+            company_name=company.name,
+        )
+        if not ledger_matches:
+            raise NonRetryableError(
+                f"Customer ledger '{party_name}' not found in Sundry Debtors for {company.name}"
+            )
+        if len(ledger_matches) > 1:
+            raise NonRetryableError(
+                f"Ambiguous customer ledger '{party_name}': found {len(ledger_matches)} matches"
+            )
+
+        transformed_ledger = self.transformer.transform_ledger(
+            ledger_matches[0],
+            company.starting_from,
+        )
+        if not transformed_ledger.get("external_id") or not transformed_ledger.get("name"):
+            raise NonRetryableError(f"Customer ledger '{party_name}' has invalid identity")
+
+        ledger_guid_map = {
+            transformed_ledger["name"].lower(): transformed_ledger["external_id"]
+        }
+
+        # 5. Scoped outstanding bills for due-date resolution of this customer only.
+        raw_bills = self.extractor.fetch_bills_outstanding_for_party(
+            party_name,
+            company_name=company.name,
+        )
+        bill_due_map: Dict[str, str] = {}
+        for b in raw_bills:
+            ref = str(b.get("bill_ref") or "").strip().lower()
+            due = normalize_tally_date(b.get("due_date"))
+            if ref and due:
+                bill_due_map[ref] = due
+
+        transformed_sales = self.transformer.transform_sales_voucher(
+            raw_voucher,
+            bill_due_map,
+            ledger_guid_map,
+        )
+        if transformed_sales is None:
+            raise NonRetryableError(
+                f"Sales voucher {clean_guid} failed transformation validation"
+            )
+        if not transformed_sales.get("is_cancelled") and not transformed_sales.get("tally_bill_ref"):
+            raise NonRetryableError(
+                f"Sales voucher {clean_guid} is missing an unambiguous customer-side New Ref bill reference (tally_bill_ref)"
+            )
+
+        # 6. Start a bounded sync run and push ONLY the 1 customer + 1 Sales voucher (checkpoint=None).
+        run_info = self.api_client.start_sync_run(
+            external_company_id=company.id,
+            external_company_name=company.name,
+            sync_type="incremental",
+        )
+        sync_log_id = str(run_info["sync_log_id"])
+
+        try:
+            ledger_stats = self._push_targeted_single_batch(
+                sync_log_id,
+                company.id,
+                "ledgers",
+                transformed_ledger,
+            )
+            sales_stats = self._push_targeted_single_batch(
+                sync_log_id,
+                company.id,
+                "sales_vouchers",
+                transformed_sales,
+            )
+
+            # Complete with status="partial" so sync_complete_run does not require
+            # company-wide reconcile_customer_balances, while preserving connection status.
+            self.api_client.complete_sync_run(sync_log_id, status="partial")
+            return {
+                "sync_log_id": sync_log_id,
+                "company": company.name,
+                "company_id": company.id,
+                "voucher_guid": clean_guid,
+                "invoice_number": transformed_sales["invoice_number"],
+                "tally_bill_ref": transformed_sales.get("tally_bill_ref"),
+                "customer_name": transformed_ledger["name"],
+                "customer_external_id": transformed_ledger["external_id"],
+                "status": "completed",
+                "ledgers": ledger_stats,
+                "sales_vouchers": sales_stats,
+            }
+        except Exception as sync_error:
+            try:
+                self.retry_manager.execute(
+                    lambda: self.api_client.complete_sync_run(
+                        sync_log_id,
+                        status="failed",
+                        error_message=SAFE_SYNC_FAILED_MESSAGE,
+                    ),
+                    retry_exceptions=(ApiClientError,),
+                    logger=self.logger,
+                    operation_name="complete_failed_targeted_sync_run",
+                )
+            except Exception as completion_error:
+                self.logger.error(
+                    f"Failed to finalize targeted sync run {sync_log_id} after "
                     f"{sync_error.__class__.__name__}: {completion_error}"
                 )
             raise

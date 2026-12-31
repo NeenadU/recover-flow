@@ -461,7 +461,8 @@ export interface SkippedAllocationDetail {
 export function planReceiptAllocationResolution(
   receiptAmount: number,
   allocations: ReceiptAllocInput[],
-  invoicesByLowerNum: Map<string, InvoiceBalanceSnapshot>
+  invoicesByLowerNum: Map<string, InvoiceBalanceSnapshot>,
+  invoicesByLowerBillRef?: Map<string, InvoiceBalanceSnapshot | null>
 ): {
   resolved: Array<{ invoice_id: string; amount: number; external_allocation_id: string | null }>;
   remainingToAllocate: number;
@@ -503,7 +504,10 @@ export function planReceiptAllocationResolution(
 
   // Validate invoice snapshots strictly and track cumulative remaining per invoice
   const invoiceRemaining = new Map<string, number>();
-  invoicesByLowerNum.forEach((inv) => {
+  const registerInvoiceSnapshot = (inv: InvoiceBalanceSnapshot) => {
+    if (invoiceRemaining.has(inv.id)) {
+      return;
+    }
     const totalAmt = Number(inv.total_amount);
     const paidAmt = Number(inv.paid_amount);
     const priorCredit = Number(inv.prior_payment_credit ?? 0);
@@ -538,6 +542,13 @@ export function planReceiptAllocationResolution(
 
     const rem = roundCurrency(totalRounded - paidRounded + creditRounded);
     invoiceRemaining.set(inv.id, rem);
+  };
+
+  invoicesByLowerNum.forEach((inv) => registerInvoiceSnapshot(inv));
+  invoicesByLowerBillRef?.forEach((inv) => {
+    if (inv) {
+      registerInvoiceSnapshot(inv);
+    }
   });
 
   for (const alloc of allocations) {
@@ -559,7 +570,25 @@ export function planReceiptAllocationResolution(
       continue;
     }
 
-    const inv = invoicesByLowerNum.get(rawInvNum.toLowerCase());
+    const lookupKey = rawInvNum.toLowerCase();
+    let inv: InvoiceBalanceSnapshot | undefined;
+    if (invoicesByLowerBillRef && invoicesByLowerBillRef.has(lookupKey)) {
+      const matchedByBillRef = invoicesByLowerBillRef.get(lookupKey);
+      if (!matchedByBillRef) {
+        recordSkip(
+          rawInvNum,
+          alloc.amount,
+          extAllocId,
+          'invoice_not_found',
+          `Skipped allocation for ambiguous Tally bill reference "${rawInvNum}"`
+        );
+        continue;
+      }
+      inv = matchedByBillRef;
+    } else {
+      inv = invoicesByLowerNum.get(lookupKey);
+    }
+
     if (!inv) {
       recordSkip(
         rawInvNum,

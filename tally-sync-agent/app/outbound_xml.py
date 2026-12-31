@@ -416,3 +416,293 @@ def verify_receipt_voucher(
         reasons.append("bill_allocations_mismatch")
 
     return (len(reasons) == 0, reasons)
+
+
+def verify_existing_receipt_for_reconciliation(
+    matches: List[Dict[str, Any]],
+    snapshot: Dict[str, Any],
+    expected_company_id: str,
+    expected_voucher_guid: str,
+    expected_master_id: str,
+    expected_voucher_number: str,
+) -> Tuple[bool, List[str], Dict[str, Any]]:
+    """Strictly verify an existing Tally Receipt voucher for dead-letter reconciliation."""
+    reasons: List[str] = []
+    v = validate_receipt_snapshot(snapshot, expected_company_id=expected_company_id)
+
+    if len(matches) == 0:
+        reasons.append("voucher_not_found")
+        return (False, reasons, {"verified": False, "match_count": 0})
+    if len(matches) > 1:
+        reasons.append(f"duplicate_voucher_matches:{len(matches)}")
+        return (False, reasons, {"verified": False, "match_count": len(matches)})
+
+    voucher = matches[0]
+    actual_guid = str(voucher.get("guid") or "").strip()
+    actual_master = str(voucher.get("master_id") or "").strip()
+    actual_num = str(voucher.get("voucher_number") or "").strip()
+    marker_matched = bool(voucher.get("matched_by_correlation_marker"))
+
+    if not marker_matched:
+        reasons.append("correlation_marker_not_matched")
+    if actual_guid != expected_voucher_guid.strip():
+        reasons.append(f"guid_mismatch:{actual_guid!r}!={expected_voucher_guid.strip()!r}")
+    if actual_master != expected_master_id.strip():
+        reasons.append(f"master_id_mismatch:{actual_master!r}!={expected_master_id.strip()!r}")
+    if actual_num != expected_voucher_number.strip():
+        reasons.append(f"voucher_number_mismatch:{actual_num!r}!={expected_voucher_number.strip()!r}")
+
+    ok_vch, vch_reasons = verify_receipt_voucher(
+        voucher,
+        snapshot,
+        expected_company_id=expected_company_id,
+    )
+    if not ok_vch:
+        reasons.extend(vch_reasons)
+
+    actual_bills = [
+        {
+            "tally_bill_ref": str(a.get("tally_bill_ref") or "").strip(),
+            "bill_type": str(a.get("bill_type") or "").strip(),
+            "amount": f"{a['amount']:.2f}",
+        }
+        for a in voucher.get("bill_allocations", [])
+    ]
+    all_agst_ref = bool(actual_bills) and all(
+        b["bill_type"].lower() == "agst ref" for b in actual_bills
+    )
+
+    evidence = {
+        "verified": len(reasons) == 0,
+        "match_count": 1,
+        "marker_matched": marker_matched,
+        "bill_type_agst_ref": all_agst_ref,
+        "tally_voucher_guid": actual_guid,
+        "master_id": actual_master,
+        "voucher_number": actual_num,
+        "expected_company_id": expected_company_id.strip(),
+        "expected_bill_refs": [
+            {"tally_bill_ref": a["tally_bill_ref"], "bill_type": "Agst Ref", "amount": f"{a['amount']:.2f}"}
+            for a in v["allocations"]
+        ],
+        "actual_bill_refs": actual_bills,
+    }
+    return (len(reasons) == 0, reasons, evidence)
+
+
+_CUSTOMER_MARKER_PREFIX = "[RF-CUST-KEY:"
+_CUSTOMER_LEDGER_LOOKUP_FETCH = "NAME,GUID,PARENT,NARRATION,LEDGERMOBILE,LEDGERPHONE,EMAIL"
+
+
+def format_customer_correlation_marker(idempotency_key: str) -> str:
+    """Format deterministic RecoverFlow correlation marker stored in Tally LEDGER.NARRATION."""
+    clean = _INVALID_XML10_CHARS.sub("", idempotency_key.strip()).replace("\r", "").replace("\n", "")
+    if not clean or "]" in clean:
+        raise OutboundValidationError("idempotency_key contains invalid characters for customer correlation marker.")
+    marker = f"{_CUSTOMER_MARKER_PREFIX}{clean}{_CORRELATION_TAG_SUFFIX}"
+    if len(marker) > 500:
+        raise OutboundValidationError("idempotency_key exceeds maximum customer correlation marker length.")
+    return marker
+
+
+def validate_customer_snapshot(
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate Migration 019 customer payload_snapshot strictly before generating Tally XML."""
+    if not isinstance(snapshot, dict):
+        raise OutboundValidationError("Outbound customer payload_snapshot must be a JSON object.")
+
+    company_id = str(snapshot.get("external_company_id") or "").strip()
+    if not company_id:
+        raise OutboundValidationError("Missing external_company_id in customer payload_snapshot.")
+    if expected_company_id and company_id != expected_company_id.strip():
+        raise OutboundValidationError(
+            f"Company binding mismatch: snapshot={company_id!r}, agent={expected_company_id.strip()!r}"
+        )
+
+    idempotency_key = str(snapshot.get("idempotency_key") or "").strip()
+    if not idempotency_key:
+        raise OutboundValidationError("Missing idempotency_key in customer payload_snapshot.")
+
+    name = str(snapshot.get("name") or "").strip()
+    if not name:
+        raise OutboundValidationError("Missing customer name in customer payload_snapshot.")
+
+    phone = str(snapshot.get("phone") or "").strip()
+    if not phone:
+        raise OutboundValidationError("Missing customer phone in customer payload_snapshot.")
+
+    email = str(snapshot.get("email") or "").strip() or None
+    parent_group = str(snapshot.get("parent_group") or "Sundry Debtors").strip() or "Sundry Debtors"
+
+    return {
+        "external_company_id": company_id,
+        "idempotency_key": idempotency_key,
+        "name": name,
+        "phone": phone,
+        "email": email,
+        "parent_group": parent_group,
+    }
+
+
+def build_customer_ledger_import_xml(
+    snapshot: Dict[str, Any],
+    company_name: Optional[str] = None,
+    expected_company_id: Optional[str] = None,
+) -> str:
+    """Build TallyPrime Import Data XML (All Masters) for a Sundry Debtors Customer Ledger."""
+    c = validate_customer_snapshot(snapshot, expected_company_id=expected_company_id)
+    marker = format_customer_correlation_marker(c["idempotency_key"])
+    email_xml = f"\n            <EMAIL>{escape_xml(c['email'])}</EMAIL>" if c["email"] else ""
+
+    return f"""<ENVELOPE>
+  <HEADER>
+    <TALLYREQUEST>Import Data</TALLYREQUEST>
+  </HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC>
+        <REPORTNAME>All Masters</REPORTNAME>
+        <STATICVARIABLES>
+          {_company_var(company_name)}
+        </STATICVARIABLES>
+      </REQUESTDESC>
+      <REQUESTDATA>
+        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+          <LEDGER NAME="{escape_xml(c["name"])}" ACTION="Create">
+            <NAME.LIST>
+              <NAME>{escape_xml(c["name"])}</NAME>
+            </NAME.LIST>
+            <PARENT>{escape_xml(c["parent_group"])}</PARENT>
+            <LEDGERMOBILE>{escape_xml(c["phone"])}</LEDGERMOBILE>{email_xml}
+            <NARRATION>{escape_xml(marker)}</NARRATION>
+          </LEDGER>
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>"""
+
+
+def build_find_ledger_by_marker_xml(
+    idempotency_key: str,
+    company_name: Optional[str] = None,
+) -> str:
+    """Build TDL Collection Export query to locate a Customer Ledger by NARRATION marker."""
+    clean_id = _tdl_string_escape(idempotency_key)
+    if not clean_id:
+        raise OutboundValidationError("idempotency_key is required for Tally ledger lookup.")
+    marker = _tdl_string_escape(format_customer_correlation_marker(clean_id))
+    escaped_marker = escape_xml(marker)
+
+    return f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>RecoverFlowLedgerMarkerLookup</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        {_company_var(company_name)}
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="RecoverFlowLedgerMarkerLookup">
+            <TYPE>Ledger</TYPE>
+            <FILTER>RecoverFlowLedgerMarkerFilter</FILTER>
+            <FETCH>{_CUSTOMER_LEDGER_LOOKUP_FETCH}</FETCH>
+          </COLLECTION>
+          <SYSTEM TYPE="Formulae" NAME="RecoverFlowLedgerMarkerFilter">$Narration Containing "{escaped_marker}"</SYSTEM>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"""
+
+
+def parse_ledger_marker_lookup_xml(root: ET.Element, idempotency_key: str) -> List[Dict[str, Any]]:
+    """Parse TDL Ledger lookup XML, accepting only Ledgers with exact [RF-CUST-KEY:<id>] in NARRATION."""
+    target = idempotency_key.strip()
+    marker = format_customer_correlation_marker(target)
+    matches: List[Dict[str, Any]] = []
+
+    for elem in root.findall(".//LEDGER"):
+        narration = (elem.findtext("NARRATION") or "").strip()
+        if marker not in narration:
+            continue
+        name = (elem.get("NAME") or elem.findtext("NAME") or "").strip()
+        guid = (elem.findtext("GUID") or "").strip()
+        parent = (elem.findtext("PARENT") or "").strip()
+        phone = (elem.findtext("LEDGERMOBILE") or elem.findtext("LEDGERPHONE") or "").strip()
+        email = (elem.findtext("EMAIL") or "").strip() or None
+        matches.append({
+            "name": name,
+            "guid": guid,
+            "parent": parent,
+            "narration": narration,
+            "phone": phone,
+            "email": email,
+            "matched_by_correlation_marker": True,
+        })
+
+    return matches
+
+
+def _normalize_phone_for_compare(raw_phone: Any) -> str:
+    return re.sub(r"[\s\-()]+", "", str(raw_phone or "").strip())
+
+
+def _normalize_email_for_compare(raw_email: Any) -> Optional[str]:
+    clean = str(raw_email or "").strip().lower()
+    return clean or None
+
+
+def verify_customer_ledger(
+    ledger: Dict[str, Any],
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+) -> Tuple[bool, List[str]]:
+    """Verify read-back Tally Customer Ledger against expected snapshot and marker."""
+    reasons: List[str] = []
+    c = validate_customer_snapshot(snapshot, expected_company_id=expected_company_id)
+
+    guid = str(ledger.get("guid") or "").strip()
+    if not guid:
+        reasons.append("missing_ledger_guid")
+
+    if not ledger.get("matched_by_correlation_marker"):
+        marker = format_customer_correlation_marker(c["idempotency_key"])
+        narration = str(ledger.get("narration") or "")
+        if marker not in narration:
+            reasons.append("correlation_marker_mismatch")
+
+    actual_name = str(ledger.get("name") or "").strip()
+    if actual_name.lower() != c["name"].lower():
+        reasons.append(f"ledger_name_mismatch:{actual_name!r}!={c['name']!r}")
+
+    actual_parent = str(ledger.get("parent") or "").strip()
+    if actual_parent.lower() != c["parent_group"].lower():
+        reasons.append(f"parent_group_mismatch:{actual_parent!r}!={c['parent_group']!r}")
+
+    expected_phone = _normalize_phone_for_compare(c["phone"])
+    actual_phone = _normalize_phone_for_compare(ledger.get("phone"))
+    if not actual_phone:
+        reasons.append("missing_ledger_phone")
+    elif actual_phone != expected_phone:
+        reasons.append(f"ledger_phone_mismatch:{actual_phone!r}!={expected_phone!r}")
+
+    expected_email = _normalize_email_for_compare(c["email"])
+    actual_email = _normalize_email_for_compare(ledger.get("email"))
+    if expected_email is not None:
+        if actual_email is None:
+            reasons.append("missing_ledger_email")
+        elif actual_email != expected_email:
+            reasons.append(f"ledger_email_mismatch:{actual_email!r}!={expected_email!r}")
+    elif actual_email is not None:
+        reasons.append(f"unexpected_ledger_email:{actual_email!r}")
+
+    return (len(reasons) == 0, reasons)

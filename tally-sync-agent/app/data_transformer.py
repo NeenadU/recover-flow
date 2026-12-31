@@ -154,6 +154,56 @@ class TallyDataTransformer:
         return core
 
     @staticmethod
+    def _extract_sales_tally_bill_ref(
+        bill_allocations: List[Dict[str, Any]],
+        party_name: str,
+    ) -> Optional[str]:
+        """Extract unambiguous New Ref bill reference from the customer ledger allocation.
+
+        Never falls back to VOUCHERNUMBER, never selects Agst Ref / Advance / On Account,
+        and returns None if missing or ambiguous (multiple distinct New Ref names).
+        """
+        if not bill_allocations:
+            return None
+
+        has_ledger_meta = any(
+            ("ledger_name" in a and str(a.get("ledger_name") or "").strip() != "")
+            or ("is_party_ledger" in a)
+            for a in bill_allocations
+        )
+        party_lower = party_name.strip().lower()
+
+        new_refs: List[str] = []
+        seen_lower: set[str] = set()
+        for alloc in bill_allocations:
+            if has_ledger_meta:
+                is_party = alloc.get("is_party_ledger")
+                ledger = str(alloc.get("ledger_name") or "").strip().lower()
+                if is_party is False:
+                    continue
+                if is_party is None and ledger != party_lower:
+                    continue
+                if is_party is True and ledger and ledger != party_lower:
+                    continue
+
+            bill_type = str(alloc.get("bill_type") or "").strip().lower()
+            if bill_type != "new ref":
+                continue
+
+            name = str(alloc.get("name") or "").strip()
+            if not name:
+                continue
+
+            name_lower = name.lower()
+            if name_lower not in seen_lower:
+                seen_lower.add(name_lower)
+                new_refs.append(name)
+
+        if len(new_refs) == 1:
+            return new_refs[0]
+        return None
+
+    @staticmethod
     def transform_sales_voucher(
         raw: Dict[str, Any],
         bill_due_map: Optional[Dict[str, str]] = None,
@@ -213,6 +263,11 @@ class TallyDataTransformer:
             except (ValueError, TypeError):
                 external_version = None
 
+        tally_bill_ref = TallyDataTransformer._extract_sales_tally_bill_ref(
+            raw.get("bill_allocations", []),
+            party_name,
+        )
+
         payload = {
             "external_id": str(raw.get("guid") or inv_num).strip(),
             "invoice_number": inv_num,
@@ -231,6 +286,7 @@ class TallyDataTransformer:
         }
         payload["source_hash"] = compute_source_hash(payload)
         payload["external_version"] = external_version
+        payload["tally_bill_ref"] = tally_bill_ref
         return payload
 
     @staticmethod

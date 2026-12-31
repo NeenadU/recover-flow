@@ -1666,6 +1666,287 @@ class TestTallySyncAgent(unittest.TestCase):
             self.assertEqual(retained[0]["entity_type"], "unknown_custom_entity")
             self.assertEqual(retained[0]["attempts"], 2)
 
+    def test_sales_voucher_extracts_customer_new_ref_bill_ref_separately_from_voucher_number(self):
+        xml_body = """<ENVELOPE><BODY><DATA><COLLECTION>
+          <VOUCHER VCHTYPE="Sales">
+            <GUID>vch-guid-1</GUID>
+            <ALTERID>1</ALTERID>
+            <VOUCHERNUMBER>1</VOUCHERNUMBER>
+            <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+            <DATE>20270331</DATE>
+            <PARTYLEDGERNAME>RF Test Customer 1</PARTYLEDGERNAME>
+            <ISCANCELLED>No</ISCANCELLED>
+            <ISDELETED>No</ISDELETED>
+            <ALLLEDGERENTRIES.LIST>
+              <LEDGERNAME>RF Test Customer 1</LEDGERNAME>
+              <AMOUNT>-1000.00</AMOUNT>
+              <BILLALLOCATIONS.LIST>
+                <NAME>RF-TEST-INV-001</NAME>
+                <BILLTYPE>New Ref</BILLTYPE>
+                <AMOUNT>-1000.00</AMOUNT>
+              </BILLALLOCATIONS.LIST>
+              <BILLALLOCATIONS.LIST>
+                <NAME>OLD-ADV-001</NAME>
+                <BILLTYPE>Agst Ref</BILLTYPE>
+                <AMOUNT>100.00</AMOUNT>
+              </BILLALLOCATIONS.LIST>
+            </ALLLEDGERENTRIES.LIST>
+            <ALLLEDGERENTRIES.LIST>
+              <LEDGERNAME>RF Test Sales</LEDGERNAME>
+              <AMOUNT>1000.00</AMOUNT>
+              <BILLALLOCATIONS.LIST>
+                <NAME>OTHER-LEDGER-REF</NAME>
+                <BILLTYPE>New Ref</BILLTYPE>
+                <AMOUNT>1000.00</AMOUNT>
+              </BILLALLOCATIONS.LIST>
+            </ALLLEDGERENTRIES.LIST>
+          </VOUCHER>
+        </COLLECTION></DATA></BODY></ENVELOPE>"""
+        import xml.etree.ElementTree as ET
+
+        parsed = TallyDataExtractor.parse_vouchers_xml(ET.fromstring(xml_body), expected_type="Sales")
+        self.assertEqual(len(parsed), 1)
+        transformed = TallyDataTransformer.transform_sales_voucher(parsed[0])
+        self.assertIsNotNone(transformed)
+        self.assertEqual(transformed["invoice_number"], "1")
+        self.assertEqual(transformed["tally_bill_ref"], "RF-TEST-INV-001")
+
+    def test_sales_voucher_missing_or_ambiguous_bill_ref_returns_none(self):
+        base = {
+            "guid": "vch-guid-2",
+            "alter_id": "2",
+            "voucher_number": "1",
+            "date": "20270331",
+            "party_name": "RF Test Customer 1",
+            "amount": "-1000.00",
+            "is_cancelled": False,
+        }
+        # Missing bill_allocations -> None (never falls back to voucher_number)
+        t_empty = TallyDataTransformer.transform_sales_voucher({**base, "bill_allocations": []})
+        self.assertIsNone(t_empty["tally_bill_ref"])
+
+        # Only Agst Ref -> None
+        t_agst = TallyDataTransformer.transform_sales_voucher({
+            **base,
+            "bill_allocations": [
+                {"name": "AGST-1", "bill_type": "Agst Ref", "amount": "-1000.00", "ledger_name": "RF Test Customer 1", "is_party_ledger": True}
+            ],
+        })
+        self.assertIsNone(t_agst["tally_bill_ref"])
+
+        # Multiple distinct New Ref on customer ledger -> ambiguous -> None
+        t_ambig = TallyDataTransformer.transform_sales_voucher({
+            **base,
+            "bill_allocations": [
+                {"name": "BILL-A", "bill_type": "New Ref", "amount": "-500.00", "ledger_name": "RF Test Customer 1", "is_party_ledger": True},
+                {"name": "BILL-B", "bill_type": "New Ref", "amount": "-500.00", "ledger_name": "RF Test Customer 1", "is_party_ledger": True},
+            ],
+        })
+        self.assertIsNone(t_ambig["tally_bill_ref"])
+
+    def test_tally_bill_ref_excluded_from_source_hash_for_noop_backfill(self):
+        base = {
+            "guid": "vch-guid-hash-1",
+            "alter_id": "10",
+            "voucher_number": "1",
+            "date": "20270331",
+            "party_name": "RF Test Customer 1",
+            "amount": "-1000.00",
+            "is_cancelled": False,
+        }
+        without_bill = TallyDataTransformer.transform_sales_voucher({**base, "bill_allocations": []})
+        with_bill = TallyDataTransformer.transform_sales_voucher({
+            **base,
+            "bill_allocations": [
+                {"name": "RF-TEST-INV-001", "bill_type": "New Ref", "amount": "-1000.00", "ledger_name": "RF Test Customer 1", "is_party_ledger": True}
+            ],
+        })
+        self.assertIsNone(without_bill["tally_bill_ref"])
+        self.assertEqual(with_bill["tally_bill_ref"], "RF-TEST-INV-001")
+        self.assertEqual(without_bill["source_hash"], with_bill["source_hash"])
+        self.assertEqual(without_bill["external_version"], with_bill["external_version"])
+
+        # Genuine invoice change must still change source_hash
+        changed_amt = TallyDataTransformer.transform_sales_voucher({
+            **base,
+            "amount": "-1050.00",
+            "bill_allocations": [
+                {"name": "RF-TEST-INV-001", "bill_type": "New Ref", "amount": "-1050.00", "ledger_name": "RF Test Customer 1", "is_party_ledger": True}
+            ],
+        })
+        self.assertNotEqual(with_bill["source_hash"], changed_amt["source_hash"])
+
+    def test_isolated_sales_and_receipt_preserve_voucher_number_bill_ref_and_missing_due_date(self):
+        ledger_map = {"rf incremental test customer 001": "35ca8353-db28-48f6-9e3e-eba6315b5bfe-000000ce"}
+        sales_raw = {
+            "guid": "35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000001",
+            "alter_id": "1",
+            "voucher_number": "1",
+            "date": "20261201",
+            "party_name": "RF Incremental Test Customer 001",
+            "amount": "-1000.00",
+            "is_cancelled": False,
+            "bill_allocations": [
+                {
+                    "name": "RF-INC-INV-001",
+                    "bill_type": "New Ref",
+                    "amount": "-1000.00",
+                    "credit_period": "",
+                    "ledger_name": "RF Incremental Test Customer 001",
+                    "is_party_ledger": True,
+                }
+            ],
+        }
+        sales_payload = TallyDataTransformer.transform_sales_voucher(sales_raw, {}, ledger_map)
+        self.assertEqual(sales_payload["invoice_number"], "1")
+        self.assertEqual(sales_payload["tally_bill_ref"], "RF-INC-INV-001")
+        self.assertIsNone(sales_payload["due_date"])
+        self.assertEqual(sales_payload["due_date_status"], "missing")
+
+        receipt_raw = {
+            "guid": "35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000002",
+            "alter_id": "2",
+            "voucher_number": "1",
+            "date": "20261201",
+            "party_name": "RF Incremental Test Customer 001",
+            "amount": "1000.00",
+            "narration": "Cash receipt against RF-INC-INV-001",
+            "is_cancelled": False,
+            "bill_allocations": [
+                {
+                    "name": "RF-INC-INV-001",
+                    "bill_type": "Agst Ref",
+                    "amount": "1000.00",
+                    "ledger_name": "RF Incremental Test Customer 001",
+                    "is_party_ledger": True,
+                }
+            ],
+        }
+        receipt_payload = TallyDataTransformer.transform_receipt_voucher(receipt_raw, ledger_map)
+        self.assertEqual(receipt_payload["amount"], 1000.0)
+        self.assertEqual(receipt_payload["payment_method"], "Cash")
+        self.assertEqual(len(receipt_payload["allocations"]), 1)
+        self.assertEqual(receipt_payload["allocations"][0]["invoice_number"], "RF-INC-INV-001")
+        self.assertEqual(receipt_payload["allocations"][0]["amount"], 1000.0)
+
+
+class _StubXmlTallyClient:
+    protocol = "xml"
+
+    def __init__(self, xml_response: str):
+        self.xml_response = xml_response
+        self.last_xml_request: str = ""
+
+    def request_xml(self, xml_body: str, operation: str = "") -> ET.Element:
+        self.last_xml_request = xml_body
+        return ET.fromstring(self.xml_response)
+
+
+class TestFetchVouchersDateFiltering(unittest.TestCase):
+    _VOUCHERS_XML = """<ENVELOPE>
+  <BODY>
+    <DATA>
+      <COLLECTION>
+        <VOUCHER>
+          <GUID>g-old</GUID>
+          <ALTERID>1</ALTERID>
+          <VOUCHERNUMBER>1</VOUCHERNUMBER>
+          <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+          <DATE>20260401</DATE>
+          <PARTYLEDGERNAME>Cust A</PARTYLEDGERNAME>
+          <AMOUNT>-100.00</AMOUNT>
+        </VOUCHER>
+        <VOUCHER>
+          <GUID>g-on</GUID>
+          <ALTERID>2</ALTERID>
+          <VOUCHERNUMBER>2</VOUCHERNUMBER>
+          <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+          <DATE>20261223</DATE>
+          <PARTYLEDGERNAME>Cust A</PARTYLEDGERNAME>
+          <AMOUNT>-200.00</AMOUNT>
+        </VOUCHER>
+        <VOUCHER>
+          <GUID>g-after</GUID>
+          <ALTERID>3</ALTERID>
+          <VOUCHERNUMBER>3</VOUCHERNUMBER>
+          <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+          <DATE>20261225</DATE>
+          <PARTYLEDGERNAME>Cust A</PARTYLEDGERNAME>
+          <AMOUNT>-300.00</AMOUNT>
+        </VOUCHER>
+        <VOUCHER>
+          <GUID>g-bad-date</GUID>
+          <ALTERID>4</ALTERID>
+          <VOUCHERNUMBER>4</VOUCHERNUMBER>
+          <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+          <DATE>not-a-date</DATE>
+          <PARTYLEDGERNAME>Cust A</PARTYLEDGERNAME>
+          <AMOUNT>-400.00</AMOUNT>
+        </VOUCHER>
+        <VOUCHER>
+          <GUID>g-missing-date</GUID>
+          <ALTERID>5</ALTERID>
+          <VOUCHERNUMBER>5</VOUCHERNUMBER>
+          <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+          <DATE></DATE>
+          <PARTYLEDGERNAME>Cust A</PARTYLEDGERNAME>
+          <AMOUNT>-500.00</AMOUNT>
+        </VOUCHER>
+      </COLLECTION>
+    </DATA>
+  </BODY>
+</ENVELOPE>"""
+
+    def test_from_date_includes_on_and_after_excludes_before_and_invalid(self):
+        client = _StubXmlTallyClient(self._VOUCHERS_XML)
+        extractor = TallyDataExtractor(client)
+        vouchers = extractor.fetch_vouchers(
+            "Sales",
+            company_name="RecoverFlow Incrremental Test",
+            from_date="20261223",
+        )
+        self.assertEqual([v["guid"] for v in vouchers], ["g-on", "g-after"])
+        self.assertIn("<SVFROMDATE>20261223</SVFROMDATE>", client.last_xml_request)
+        self.assertIn('$Date &gt;= $$Date:"20261223"', client.last_xml_request)
+
+    def test_from_date_and_to_date_bounds(self):
+        client = _StubXmlTallyClient(self._VOUCHERS_XML)
+        extractor = TallyDataExtractor(client)
+        vouchers = extractor.fetch_vouchers(
+            "Sales",
+            company_name="RecoverFlow Incrremental Test",
+            from_date="2026-12-23",
+            to_date="2026-12-23",
+        )
+        self.assertEqual([v["guid"] for v in vouchers], ["g-on"])
+        self.assertIn("<SVFROMDATE>20261223</SVFROMDATE>", client.last_xml_request)
+        self.assertIn("<SVTODATE>20261223</SVTODATE>", client.last_xml_request)
+        self.assertIn('$Date &gt;= $$Date:"20261223"', client.last_xml_request)
+        self.assertIn('$Date &lt;= $$Date:"20261223"', client.last_xml_request)
+
+    def test_from_date_none_preserves_existing_unfiltered_behavior(self):
+        client = _StubXmlTallyClient(self._VOUCHERS_XML)
+        extractor = TallyDataExtractor(client)
+        vouchers = extractor.fetch_vouchers(
+            "Sales",
+            company_name="RecoverFlow Incrremental Test",
+            from_date=None,
+        )
+        self.assertEqual(
+            [v["guid"] for v in vouchers],
+            ["g-old", "g-on", "g-after", "g-bad-date", "g-missing-date"],
+        )
+        self.assertNotIn("<SVFROMDATE>", client.last_xml_request)
+        self.assertNotIn("$$Date:", client.last_xml_request)
+
+    def test_invalid_date_bound_raises_value_error(self):
+        client = _StubXmlTallyClient(self._VOUCHERS_XML)
+        extractor = TallyDataExtractor(client)
+        with self.assertRaises(ValueError):
+            extractor.fetch_vouchers("Sales", from_date="invalid-date")
+        with self.assertRaises(ValueError):
+            extractor.fetch_vouchers("Sales", to_date="2026-99-99")
+
 
 if __name__ == "__main__":
     unittest.main()

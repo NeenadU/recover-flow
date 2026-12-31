@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { planReceiptAllocationResolution } from '../../../../supabase/functions/tally-sync/syncLogic.ts';
 
 const ROOT_DIR = path.resolve(process.cwd());
 const BIZ_ID = '11111111-1111-4111-8111-111111111111';
@@ -4474,4 +4475,273 @@ test('Migration 008 and Edge hardening static invariants', () => {
   assert.match(edgeIndex, /conflictReason === 'manual_edit_vs_cancel'/);
   assert.match(edgeIndex, /conflictReason \|\| 'missing'/);
   assert.match(edgeIndex, /completeRes\.status === 'conflict'/);
+});
+
+test('Migration 016+: receipt allocation resolves via source_mappings.tally_bill_ref without coincidental invoice_number fallback', async () => {
+  // 1. Direct planReceiptAllocationResolution unit checks
+  const inv1 = {
+    id: 'inv-1',
+    invoice_number: '1',
+    total_amount: 1000,
+    paid_amount: 0,
+    prior_payment_credit: 0,
+  };
+  const byBillRef = new Map<string, typeof inv1 | null>([
+    ['rf-inc-inv-001', inv1],
+    ['dup-ref', null],
+  ]);
+  const byNum = new Map<string, typeof inv1>();
+
+  const okPlan = planReceiptAllocationResolution(
+    1000,
+    [{ invoice_number: 'RF-INC-INV-001', amount: 1000, external_allocation_id: 'rcpt:RF-INC-INV-001' }],
+    byNum,
+    byBillRef
+  );
+  assert.equal(okPlan.resolved.length, 1);
+  assert.equal(okPlan.resolved[0].invoice_id, 'inv-1');
+  assert.equal(okPlan.remainingToAllocate, 0);
+  assert.equal(okPlan.skippedCount, 0);
+
+  const coincidentalPlan = planReceiptAllocationResolution(
+    1000,
+    [{ invoice_number: '1', amount: 1000, external_allocation_id: 'rcpt:1' }],
+    byNum,
+    byBillRef
+  );
+  assert.equal(coincidentalPlan.resolved.length, 0);
+  assert.equal(coincidentalPlan.skippedCount, 1);
+  assert.equal(coincidentalPlan.skippedDetails[0].reason, 'invoice_not_found');
+
+  const ambiguousPlan = planReceiptAllocationResolution(
+    1000,
+    [{ invoice_number: 'DUP-REF', amount: 1000, external_allocation_id: 'rcpt:DUP-REF' }],
+    byNum,
+    byBillRef
+  );
+  assert.equal(ambiguousPlan.resolved.length, 0);
+  assert.equal(ambiguousPlan.skippedCount, 1);
+  assert.equal(ambiguousPlan.skippedDetails[0].reason, 'invoice_not_found');
+
+  // 2. End-to-end tally-sync handler check with tenant/connection scoping
+  const state = makeBaseState({
+    customers: [{ id: 'cust-1', business_id: BIZ_ID, name: 'RF Incremental Test Customer 001' }],
+    invoices: [
+      {
+        id: 'inv-1',
+        business_id: BIZ_ID,
+        customer_id: 'cust-1',
+        invoice_number: '1',
+        total_amount: 1000,
+        paid_amount: 0,
+        status: 'unpaid',
+        source: 'tally',
+      },
+      {
+        id: 'inv-dup-a',
+        business_id: BIZ_ID,
+        customer_id: 'cust-1',
+        invoice_number: '2',
+        total_amount: 500,
+        paid_amount: 0,
+        status: 'unpaid',
+        source: 'tally',
+      },
+      {
+        id: 'inv-dup-b',
+        business_id: BIZ_ID,
+        customer_id: 'cust-1',
+        invoice_number: '3',
+        total_amount: 500,
+        paid_amount: 0,
+        status: 'unpaid',
+        source: 'tally',
+      },
+    ],
+    source_mappings: [
+      {
+        id: 'sm-cust-1',
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        external_company_id: COMPANY_ID,
+        entity_type: 'customer',
+        external_id: 'cust-ext-1',
+        internal_record_id: 'cust-1',
+        source_hash: 'h-cust',
+      },
+      {
+        id: 'sm-inv-1',
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        external_company_id: COMPANY_ID,
+        entity_type: 'invoice',
+        external_id: '35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000001',
+        external_reference: '1',
+        tally_bill_ref: 'RF-INC-INV-001',
+        internal_record_id: 'inv-1',
+        source_hash: 'h-inv-1',
+      },
+      // Cross-connection mapping with same tally_bill_ref must be ignored
+      {
+        id: 'sm-inv-other-conn',
+        business_id: BIZ_ID,
+        connection_id: 'other-conn',
+        external_company_id: COMPANY_ID,
+        entity_type: 'invoice',
+        external_id: 'other-ext-1',
+        external_reference: '99',
+        tally_bill_ref: 'RF-INC-INV-001',
+        internal_record_id: 'inv-dup-a',
+        source_hash: 'h-other',
+      },
+      // Ambiguous tally_bill_ref within the same connection
+      {
+        id: 'sm-inv-dup-a',
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        external_company_id: COMPANY_ID,
+        entity_type: 'invoice',
+        external_id: 'dup-ext-a',
+        external_reference: '2',
+        tally_bill_ref: 'DUP-REF',
+        internal_record_id: 'inv-dup-a',
+        source_hash: 'h-dup-a',
+      },
+      {
+        id: 'sm-inv-dup-b',
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        external_company_id: COMPANY_ID,
+        entity_type: 'invoice',
+        external_id: 'dup-ext-b',
+        external_reference: '3',
+        tally_bill_ref: 'DUP-REF',
+        internal_record_id: 'inv-dup-b',
+        source_hash: 'h-dup-b',
+      },
+    ],
+  });
+
+  const beforePayments = state.payments.length;
+  const beforeAllocs = state.payment_allocations.length;
+  const handler = loadTallySyncHandler(() => state);
+
+  const okRes = await handler(
+    syncReq({
+      action: 'push_batch',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      entity_type: 'receipt_vouchers',
+      records: [
+        {
+          external_id: '35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000002',
+          voucher_number: '1',
+          customer_external_id: 'cust-ext-1',
+          customer_name: 'RF Incremental Test Customer 001',
+          payment_date: '2026-12-01',
+          amount: 1000,
+          payment_method: 'Cash',
+          source_hash: 'rcpt-hash-1',
+          allocations: [
+            {
+              invoice_number: 'RF-INC-INV-001',
+              amount: 1000,
+              external_allocation_id: '35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000002:RF-INC-INV-001',
+            },
+          ],
+        },
+      ],
+    })
+  );
+  const okBody = (await okRes.json()) as { created: number; failed: number };
+  assert.equal(okRes.status, 200);
+  assert.equal(okBody.created, 1);
+  assert.equal(okBody.failed, 0);
+  assert.equal(state.payments.length, beforePayments + 1);
+  const createdPay = state.payments[state.payments.length - 1];
+  assert.equal(createdPay.unallocated_amount, 0);
+  assert.equal(state.payment_allocations.length, beforeAllocs + 1);
+  const createdAlloc = state.payment_allocations[state.payment_allocations.length - 1];
+  assert.equal(createdAlloc.invoice_id, 'inv-1');
+  assert.equal(createdAlloc.allocated_amount, 1000);
+
+  // Coincidental voucher number '1' must NOT match inv-1 because inv-1 has tally_bill_ref = 'RF-INC-INV-001'
+  const badRes = await handler(
+    syncReq({
+      action: 'push_batch',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      entity_type: 'receipt_vouchers',
+      records: [
+        {
+          external_id: 'rcpt-coincidental-1',
+          voucher_number: '2',
+          customer_external_id: 'cust-ext-1',
+          customer_name: 'RF Incremental Test Customer 001',
+          payment_date: '2026-12-01',
+          amount: 1000,
+          payment_method: 'Cash',
+          source_hash: 'rcpt-hash-2',
+          allocations: [
+            {
+              invoice_number: '1',
+              amount: 1000,
+              external_allocation_id: 'rcpt-coincidental-1:1',
+            },
+          ],
+        },
+      ],
+    })
+  );
+  const badBody = (await badRes.json()) as { created: number; failed: number };
+  assert.equal(badRes.status, 200);
+  assert.equal(badBody.created, 1);
+  assert.equal(badBody.failed, 0);
+  assert.equal(state.payments.length, beforePayments + 2);
+  assert.equal(state.payments[state.payments.length - 1].unallocated_amount, 1000);
+  assert.equal(state.payment_allocations.length, beforeAllocs + 1);
+  assert.equal(
+    state.reconciliation_issues.some((i) => i.external_id === 'rcpt-coincidental-1' && i.issue_type === 'missing_bill_details'),
+    true
+  );
+
+  // Ambiguous tally_bill_ref 'DUP-REF' must fail closed (unallocated, zero allocations, missing_bill_details)
+  const dupRes = await handler(
+    syncReq({
+      action: 'push_batch',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      entity_type: 'receipt_vouchers',
+      records: [
+        {
+          external_id: 'rcpt-ambig-1',
+          voucher_number: '3',
+          customer_external_id: 'cust-ext-1',
+          customer_name: 'RF Incremental Test Customer 001',
+          payment_date: '2026-12-01',
+          amount: 500,
+          payment_method: 'Cash',
+          source_hash: 'rcpt-hash-3',
+          allocations: [
+            {
+              invoice_number: 'DUP-REF',
+              amount: 500,
+              external_allocation_id: 'rcpt-ambig-1:DUP-REF',
+            },
+          ],
+        },
+      ],
+    })
+  );
+  const dupBody = (await dupRes.json()) as { created: number; failed: number };
+  assert.equal(dupRes.status, 200);
+  assert.equal(dupBody.created, 1);
+  assert.equal(dupBody.failed, 0);
+  assert.equal(state.payments.length, beforePayments + 3);
+  assert.equal(state.payments[state.payments.length - 1].unallocated_amount, 500);
+  assert.equal(state.payment_allocations.length, beforeAllocs + 1);
+  assert.equal(
+    state.reconciliation_issues.some((i) => i.external_id === 'rcpt-ambig-1' && i.issue_type === 'missing_bill_details'),
+    true
+  );
 });

@@ -578,6 +578,227 @@ class TestOutboundReceiptWorker(unittest.TestCase):
         self.assertEqual(worker_mismatch.dry_run()["status"], "company_mismatch")
         assert_no_mutations(api_mismatch)
 
+    def test_outbound_uses_tally_bill_ref_not_voucher_number_and_requires_agst_ref(self):
+        snap = sample_snapshot()
+        snap["allocations"] = [
+            {"tally_bill_ref": "RF-TEST-INV-001", "invoice_number": "1", "amount": 1.00}
+        ]
+        snap["amount"] = 1.00
+
+        xml = build_receipt_voucher_import_xml(
+            snap,
+            company_name="RecoverFlow Test",
+            expected_company_id=snap["external_company_id"],
+        )
+        self.assertIn("<NAME>RF-TEST-INV-001</NAME>", xml)
+        self.assertNotIn("<NAME>1</NAME>", xml)
+        self.assertIn("<BILLTYPE>Agst Ref</BILLTYPE>", xml)
+
+        base_vch = {
+            "guid": "vch-guid-3",
+            "master_id": "6",
+            "voucher_number": "3",
+            "voucher_type": "Receipt",
+            "date": snap["payment_date"].replace("-", ""),
+            "party_ledger_name": snap["party_ledger_name"],
+            "cash_bank_ledger_name": snap["cash_bank_ledger_name"],
+            "amount": Decimal("1.00"),
+            "is_cancelled": False,
+        }
+        # New Ref must still be rejected
+        ok_new, reasons_new = verify_receipt_voucher(
+            {**base_vch, "bill_allocations": [{"tally_bill_ref": "RF-TEST-INV-001", "bill_type": "New Ref", "amount": Decimal("1.00")}]},
+            snap,
+            expected_company_id=snap["external_company_id"],
+        )
+        self.assertFalse(ok_new)
+        self.assertIn("bill_allocations_mismatch", reasons_new)
+
+        # Agst Ref RF-TEST-INV-001 succeeds
+        ok_agst, reasons_agst = verify_receipt_voucher(
+            {**base_vch, "bill_allocations": [{"tally_bill_ref": "RF-TEST-INV-001", "bill_type": "Agst Ref", "amount": Decimal("1.00")}]},
+            snap,
+            expected_company_id=snap["external_company_id"],
+        )
+        self.assertTrue(ok_agst, reasons_agst)
+
+    def test_reconcile_dead_letter_verification_guards_and_never_creates_voucher(self):
+        snap = sample_snapshot()
+        snap["amount"] = 1.00
+        snap["allocations"] = [{"tally_bill_ref": "RF-TEST-INV-001", "invoice_number": "1", "amount": 1.00}]
+        key = snap["idempotency_key"]
+        co_guid = snap["external_company_id"]
+        co_name = "Acme Co"
+
+        def make_lookup_xml(
+            guid="VCH-GUID-3",
+            master_id="6",
+            vch_num="3",
+            vch_type="Receipt",
+            date="20261220",
+            party="Acme &amp; Co &lt;Ltd&gt;",
+            bank="HDFC Bank",
+            amt="1.00",
+            bill_name="RF-TEST-INV-001",
+            bill_type="Agst Ref",
+            cancelled="No",
+            narration=None,
+            duplicate=False,
+        ):
+            narr = narration if narration is not None else f"[RF-KEY:{key}] | RecoverFlow Payment pay-1"
+            vch = f"""<VOUCHER REMOTEID="0" VCHTYPE="{vch_type}">
+              <GUID>{guid}</GUID>
+              <MASTERID>{master_id}</MASTERID>
+              <VOUCHERNUMBER>{vch_num}</VOUCHERNUMBER>
+              <VOUCHERTYPENAME>{vch_type}</VOUCHERTYPENAME>
+              <DATE>{date}</DATE>
+              <PARTYLEDGERNAME>{party}</PARTYLEDGERNAME>
+              <ISCANCELLED>{cancelled}</ISCANCELLED>
+              <ISDELETED>No</ISDELETED>
+              <NARRATION>{narr}</NARRATION>
+              <ALLLEDGERENTRIES.LIST>
+                <LEDGERNAME>{party}</LEDGERNAME>
+                <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+                <AMOUNT>{amt}</AMOUNT>
+                <BILLALLOCATIONS.LIST>
+                  <NAME>{bill_name}</NAME>
+                  <BILLTYPE>{bill_type}</BILLTYPE>
+                  <AMOUNT>{amt}</AMOUNT>
+                </BILLALLOCATIONS.LIST>
+              </ALLLEDGERENTRIES.LIST>
+              <ALLLEDGERENTRIES.LIST>
+                <LEDGERNAME>{bank}</LEDGERNAME>
+                <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+                <AMOUNT>-{amt}</AMOUNT>
+              </ALLLEDGERENTRIES.LIST>
+            </VOUCHER>"""
+            vchs = vch + (vch if duplicate else "")
+            return f"<ENVELOPE><BODY><DATA><COLLECTION>{vchs}</COLLECTION></DATA></BODY></ENVELOPE>"
+
+        company_xml = f"""<ENVELOPE><BODY><DATA><COLLECTION>
+          <COMPANY NAME="{co_name}"><GUID>{co_guid}</GUID><NAME>{co_name}</NAME></COMPANY>
+        </COLLECTION></DATA></BODY></ENVELOPE>"""
+
+        class ReconcileApi(FakeApi):
+            def __init__(self):
+                super().__init__()
+                self.reconcile_calls = []
+
+            def reconcile_dead_letter_operation(self, **kwargs):
+                self.reconcile_calls.append(kwargs)
+                return {"operation_id": kwargs["operation_id"], "status": "succeeded", "already_reconciled": False}
+
+        # 1. Happy path: verified voucher reconciles without calling import_receipt_voucher
+        api_ok = ReconcileApi()
+        calls_ok = []
+
+        def transport_ok(_u, payload, _t):
+            if "Import Data" in payload:
+                raise AssertionError("Reconciliation MUST NEVER send Import Data")
+            calls_ok.append(payload)
+            return company_xml if "<TYPE>Company</TYPE>" in payload else make_lookup_xml()
+
+        worker_ok = OutboundReceiptWorker(AgentConfig(), TallyClient(transport_fn=transport_ok), api_ok)
+        res_ok = worker_ok.reconcile_dead_letter_operation(
+            operation_id="op-dead-1",
+            snapshot=snap,
+            expected_voucher_guid="VCH-GUID-3",
+            expected_master_id="6",
+            expected_voucher_number="3",
+        )
+        self.assertTrue(res_ok["reconciled"], res_ok)
+        self.assertEqual(len(api_ok.reconcile_calls), 1)
+        self.assertTrue(res_ok["verification_evidence"]["verified"])
+
+        # 2. All negative cases MUST fail verification and NEVER call backend reconcile RPC
+        negative_cases = [
+            ("new_ref", make_lookup_xml(bill_type="New Ref")),
+            ("wrong_bill_ref", make_lookup_xml(bill_name="1")),
+            ("wrong_amount", make_lookup_xml(amt="2.00")),
+            ("wrong_party", make_lookup_xml(party="Other Customer")),
+            ("wrong_bank", make_lookup_xml(bank="ICICI Bank")),
+            ("wrong_guid", make_lookup_xml(guid="VCH-GUID-OTHER")),
+            ("wrong_master_id", make_lookup_xml(master_id="99")),
+            ("duplicate_matches", make_lookup_xml(duplicate=True)),
+            ("missing_marker", make_lookup_xml(narration="plain narration without key")),
+            ("cancelled_voucher", make_lookup_xml(cancelled="Yes")),
+        ]
+        for label, resp_xml in negative_cases:
+            api_neg = ReconcileApi()
+
+            def make_transport(xml_str):
+                return lambda _u, payload, _t: company_xml if "<TYPE>Company</TYPE>" in payload else xml_str
+
+            worker_neg = OutboundReceiptWorker(
+                AgentConfig(),
+                TallyClient(transport_fn=make_transport(resp_xml)),
+                api_neg,
+            )
+            res_neg = worker_neg.reconcile_dead_letter_operation(
+                operation_id="op-dead-1",
+                snapshot=snap,
+                expected_voucher_guid="VCH-GUID-3",
+                expected_master_id="6",
+                expected_voucher_number="3",
+            )
+            self.assertFalse(res_neg["reconciled"], f"{label} unexpectedly succeeded")
+            self.assertEqual(res_neg["status"], "verification_failed", label)
+            self.assertEqual(len(api_neg.reconcile_calls), 0, f"{label} must not call backend RPC")
+
+    def test_cli_reconcile_dead_letter_initializes_outbound_worker_cleanly(self):
+        import io
+        import json
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from app import main as agent_main
+        from app.config import StoredCredentials
+
+        snap = sample_snapshot()
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
+            json.dump(snap, tmp)
+            snap_path = tmp.name
+
+        try:
+            fake_cfg = AgentConfig(
+                api_base_url="https://oxmxzisoysquoabnvlwu.supabase.co/functions/v1",
+                supabase_anon_key="anon-key",
+                bound_company_id=snap["external_company_id"],
+                bound_company_name="Acme Co",
+            )
+            with (
+                patch.object(agent_main.AgentConfig, "load", return_value=fake_cfg),
+                patch.object(fake_cfg, "validate", return_value=None),
+                patch.object(
+                    agent_main.CredentialStore,
+                    "load",
+                    return_value=StoredCredentials("agent-1", "biz-1", "conn-1", "rfa_tok"),
+                ),
+                patch.object(
+                    agent_main.OutboundReceiptWorker,
+                    "reconcile_dead_letter_operation",
+                    return_value={"status": "reconciled", "reconciled": True},
+                ) as mock_rec,
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = agent_main.main([
+                        "--config", "config.staging.json",
+                        "reconcile-dead-letter",
+                        "--operation-id", "op-1",
+                        "--snapshot-file", snap_path,
+                        "--voucher-guid", "VCH-GUID-3",
+                        "--master-id", "6",
+                        "--voucher-number", "3",
+                    ])
+                self.assertEqual(rc, 0)
+                mock_rec.assert_called_once()
+                out = json.loads(buf.getvalue())
+                self.assertTrue(out["reconciled"])
+        finally:
+            os.remove(snap_path)
+
 
 if __name__ == "__main__":
     unittest.main()

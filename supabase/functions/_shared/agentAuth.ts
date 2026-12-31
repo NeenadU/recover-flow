@@ -123,15 +123,23 @@ export async function sha256Hex(input: string): Promise<string> {
     .join('');
 }
 
-export function getAdminClient(): SupabaseClient {
+export function createAdminClientWithKey(serviceKey: string): SupabaseClient {
   const url = Deno.env.get('SUPABASE_URL');
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-  if (!url || !serviceKey) {
-    throw new Error('Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY environment variables');
+  const trimmedKey = serviceKey.trim();
+  if (!url || !trimmedKey) {
+    throw new Error('Missing SUPABASE_URL or service credential');
   }
-  return createClient(url, serviceKey, {
+  return createClient(url, trimmedKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
+}
+
+export function getAdminClient(): SupabaseClient {
+  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+  if (!serviceKey) {
+    throw new Error('Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY environment variables');
+  }
+  return createAdminClientWithKey(serviceKey);
 }
 
 // Best-effort per-Edge-Function-isolate in-memory rate limiter.
@@ -202,7 +210,10 @@ export interface AuthenticatedAgentContext {
   };
 }
 
-export async function authenticateAgent(req: Request): Promise<AuthenticatedAgentContext | Response> {
+export async function authenticateAgent(
+  req: Request,
+  options?: { supabaseAdmin?: SupabaseClient },
+): Promise<AuthenticatedAgentContext | Response> {
   const authHeader = req.headers.get('Authorization') || '';
   if (!authHeader.startsWith('Bearer ')) {
     return jsonResponse({ error: 'Missing Bearer device credential' }, 401);
@@ -220,7 +231,7 @@ export async function authenticateAgent(req: Request): Promise<AuthenticatedAgen
     return jsonResponse({ error: 'Rate limit exceeded' }, 429);
   }
 
-  const supabaseAdmin = getAdminClient();
+  const supabaseAdmin = options?.supabaseAdmin ?? getAdminClient();
 
   const { data: agent, error: agentErr } = await supabaseAdmin
     .from('sync_agents')

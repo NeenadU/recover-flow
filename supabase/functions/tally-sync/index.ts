@@ -35,6 +35,7 @@ interface LedgerPayload {
 interface SalesVoucherPayload {
   external_id: string;
   invoice_number: string;
+  tally_bill_ref?: string | null;
   customer_external_id?: string | null;
   customer_name: string;
   invoice_date: string;
@@ -170,6 +171,7 @@ function roundCurrency(value: number): number {
 interface ValidatedSalesVoucher {
   externalId: string;
   invoiceNumber: string;
+  tallyBillRef: string | null;
   customerExternalId: string | null;
   customerName: string;
   invoiceDate: string;
@@ -318,9 +320,15 @@ function validateSalesVoucherPayload(rec: SalesVoucherPayload): ValidatedSalesVo
     externalVersion = rawVer;
   }
 
+  const tallyBillRef =
+    typeof rec.tally_bill_ref === 'string' && rec.tally_bill_ref.trim().length > 0
+      ? rec.tally_bill_ref.trim()
+      : null;
+
   return {
     externalId,
     invoiceNumber,
+    tallyBillRef,
     customerExternalId: typeof rec.customer_external_id === 'string' ? rec.customer_external_id.trim() || null : null,
     customerName,
     invoiceDate,
@@ -957,6 +965,26 @@ Deno.serve(async (req: Request) => {
                 );
               }
 
+              // Guard against inbound/outbound race: if the matched customer already has an active
+              // outbound create_customer_ledger operation for this connection/company, do not adopt
+              // or overwrite it from inbound name/GSTIN matching before outbound ack finishes.
+              if (matchedCust && typeof matchedCust.id === 'string') {
+                const { data: activeOutboundCustOp, error: outOpErr } = await supabaseAdmin
+                  .from('tally_outbound_operations')
+                  .select('id, status')
+                  .eq('business_id', businessId)
+                  .eq('connection_id', connectionId)
+                  .eq('external_company_id', companyId)
+                  .eq('operation_type', 'create_customer_ledger')
+                  .eq('customer_id', matchedCust.id)
+                  .in('status', ['pending', 'claimed', 'verifying', 'retryable_failed'])
+                  .maybeSingle();
+                if (outOpErr) throw outOpErr;
+                if (activeOutboundCustOp) {
+                  matchedCust = null;
+                }
+              }
+
               if (matchedCust) {
                 targetCustomerId = String(matchedCust.id);
                 const merged = mergeProtectedFields(
@@ -1354,6 +1382,7 @@ Deno.serve(async (req: Request) => {
               p_source_hash: v.sourceHash,
               p_external_version: v.externalVersion,
               p_sync_log_id: syncLogId,
+              p_tally_bill_ref: v.tallyBillRef,
             });
 
             if (rpcErr) throw rpcErr;
@@ -1808,6 +1837,7 @@ Deno.serve(async (req: Request) => {
               }
 
               const invoicesByLowerNum = new Map<string, InvoiceBalanceSnapshot>();
+              const invoicesByLowerBillRef = new Map<string, InvoiceBalanceSnapshot | null>();
               if (customerId) {
                 const { rows: custInvs, error: custInvsErr } = await fetchAllByKeyset<{
                   id: string;
@@ -1830,8 +1860,9 @@ Deno.serve(async (req: Request) => {
                 });
                 if (custInvsErr) throw custInvsErr;
 
+                const invSnapById = new Map<string, InvoiceBalanceSnapshot>();
                 (custInvs || []).forEach((inv) => {
-                  invoicesByLowerNum.set(String(inv.invoice_number).trim().toLowerCase(), {
+                  invSnapById.set(inv.id, {
                     id: inv.id,
                     invoice_number: inv.invoice_number,
                     total_amount: Number(inv.total_amount),
@@ -1839,12 +1870,62 @@ Deno.serve(async (req: Request) => {
                     prior_payment_credit: existingAllocMap.get(inv.id) || 0,
                   });
                 });
+
+                const invoiceIdsWithBillRef = new Set<string>();
+                if (invSnapById.size > 0) {
+                  const { rows: invMappings, error: invMapErr } = await fetchAllByKeyset<{
+                    id: string;
+                    internal_record_id: string;
+                    tally_bill_ref: string | null;
+                  }>(async (lastId, pageSize) => {
+                    let query = supabaseAdmin
+                      .from('source_mappings')
+                      .select('id, internal_record_id, tally_bill_ref')
+                      .eq('business_id', businessId)
+                      .eq('connection_id', connectionId)
+                      .eq('external_company_id', companyId)
+                      .eq('entity_type', 'invoice')
+                      .order('id', { ascending: true })
+                      .limit(pageSize);
+                    if (lastId !== null) {
+                      query = query.gt('id', lastId);
+                    }
+                    return await query;
+                  });
+                  if (invMapErr) throw invMapErr;
+
+                  (invMappings || []).forEach((m) => {
+                    const invSnap = invSnapById.get(String(m.internal_record_id));
+                    if (!invSnap) return;
+                    const rawBillRef = typeof m.tally_bill_ref === 'string' ? m.tally_bill_ref.trim() : '';
+                    if (!rawBillRef) return;
+
+                    invoiceIdsWithBillRef.add(invSnap.id);
+                    const refKey = rawBillRef.toLowerCase();
+                    if (invoicesByLowerBillRef.has(refKey)) {
+                      const existingSnap = invoicesByLowerBillRef.get(refKey);
+                      if (existingSnap && existingSnap.id !== invSnap.id) {
+                        // Ambiguous tally_bill_ref across multiple invoices: fail closed.
+                        invoicesByLowerBillRef.set(refKey, null);
+                      }
+                    } else {
+                      invoicesByLowerBillRef.set(refKey, invSnap);
+                    }
+                  });
+                }
+
+                invSnapById.forEach((invSnap) => {
+                  if (!invoiceIdsWithBillRef.has(invSnap.id)) {
+                    invoicesByLowerNum.set(String(invSnap.invoice_number).trim().toLowerCase(), invSnap);
+                  }
+                });
               }
 
               return planReceiptAllocationResolution(
                 rec.amount,
                 rec.allocations || [],
-                invoicesByLowerNum
+                invoicesByLowerNum,
+                invoicesByLowerBillRef
               );
             };
 

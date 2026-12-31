@@ -250,6 +250,56 @@ export interface IntegrationConnection {
   updated_at: string;
 }
 
+export type TallyPaymentMethod = 'Cash' | 'UPI' | 'Bank Transfer' | 'Cheque' | 'Other';
+
+export interface TallyLedgerMapping {
+  id: string;
+  business_id: string;
+  connection_id: string;
+  external_company_id: string;
+  payment_method: TallyPaymentMethod;
+  tally_ledger_name: string;
+  tally_ledger_guid: string | null;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type TallyOutboundOperationStatus =
+  | 'pending'
+  | 'claimed'
+  | 'verifying'
+  | 'succeeded'
+  | 'retryable_failed'
+  | 'dead_letter'
+  | 'cancelled';
+
+export interface TallyOutboundOperationSummary {
+  id: string;
+  payment_id: string | null;
+  customer_id?: string | null;
+  operation_type?: 'create_receipt_voucher' | 'create_customer_ledger';
+  connection_id: string;
+  external_company_id: string;
+  status: TallyOutboundOperationStatus;
+  tally_voucher_number: string | null;
+  tally_ledger_guid?: string | null;
+  tally_ledger_name?: string | null;
+  completed_at: string | null;
+  verified_at: string | null;
+  updated_at: string;
+  created_at: string;
+}
+
+export interface TallyCustomerSourceMappingSummary {
+  id: string;
+  internal_record_id: string;
+  connection_id: string;
+  external_company_id: string;
+  external_id: string;
+  external_reference: string | null;
+}
+
 export interface SyncAgent {
   id: string;
   business_id: string;
@@ -349,4 +399,18 @@ export interface FollowUp {
   // Join properties
   customer?: Customer;
   invoice?: Invoice;
+}
+
+export interface RefreshTallyConnectionStatusResult {
+  changed: boolean;
+  previous_status: IntegrationConnectionStatus;
+  status: IntegrationConnectionStatus;
+  reason: string;
+  open_issues?: number;
+  pending_conflicts?: number;
+}
+
+export interface RecoverStaleSyncRunResult {
+  recovered_sync_log_id: string;
+  status: 'failed';
 }

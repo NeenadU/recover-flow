@@ -1,6 +1,7 @@
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
+from .data_transformer import normalize_tally_date
 from .tally_client import TallyClient
 
 
@@ -16,6 +17,14 @@ class TallyDataExtractor:
             return ""
         escaped = company_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         return f"<SVCURRENTCOMPANY>{escaped}</SVCURRENTCOMPANY>"
+
+    @staticmethod
+    def _escape_xml_text(value: str) -> str:
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    @staticmethod
+    def _tdl_string_escape(value: str) -> str:
+        return value.replace('"', '""')
 
     def fetch_ledgers(self, company_name: Optional[str] = None) -> List[Dict[str, Any]]:
         if self.client.protocol == "json":
@@ -86,6 +95,99 @@ class TallyDataExtractor:
             })
         return results
 
+    def fetch_ledger_by_name(
+        self,
+        ledger_name: str,
+        company_name: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clean_name = (ledger_name or "").strip()
+        if not clean_name:
+            raise ValueError("ledger_name is required for targeted ledger extraction")
+
+        if self.client.protocol == "json":
+            resp = self.client.request_json({
+                "request": "LedgerByName",
+                "ledger_name": clean_name,
+                "company": company_name,
+            })
+            return [
+                row
+                for row in resp.get("ledgers", [])
+                if self._is_customer_group(str(row.get("parent", "")))
+                and str(row.get("name") or "").strip().lower() == clean_name.lower()
+            ]
+
+        tdl_name = self._escape_xml_text(self._tdl_string_escape(clean_name))
+        xml_req = f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>RecoverFlowSingleLedger</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        {self._company_var(company_name)}
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="RecoverFlowSingleLedger">
+            <TYPE>Ledger</TYPE>
+            <FILTER>RecoverFlowSingleLedgerFilter</FILTER>
+            <FETCH>NAME,PARENT,GUID,ADDRESS,LEDGERMOBILE,LEDGERPHONE,EMAIL,PARTYGSTIN,OPENINGBALANCE,CLOSINGBALANCE,CREDITPERIOD</FETCH>
+          </COLLECTION>
+          <SYSTEM TYPE="Formulae" NAME="RecoverFlowSingleLedgerFilter">$Name = "{tdl_name}"</SYSTEM>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"""
+        root = self.client.request_xml(
+            xml_req,
+            operation=f"targeted ledger extraction ({clean_name})",
+        )
+        return [
+            row
+            for row in self.parse_ledgers_xml(root)
+            if str(row.get("name") or "").strip().lower() == clean_name.lower()
+        ]
+
+    @staticmethod
+    def _normalize_date_bound(raw_date: Optional[str], bound_name: str) -> Optional[str]:
+        if raw_date is None:
+            return None
+        text = str(raw_date).strip()
+        if not text:
+            return None
+        normalized = normalize_tally_date(text)
+        if normalized is None:
+            raise ValueError(f"Invalid {bound_name} date: {raw_date!r}")
+        return normalized
+
+    @staticmethod
+    def _filter_vouchers_by_date(
+        vouchers: List[Dict[str, Any]],
+        norm_from: Optional[str],
+        norm_to: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        if norm_from is None and norm_to is None:
+            return vouchers
+        filtered: List[Dict[str, Any]] = []
+        for voucher in vouchers:
+            voucher_date = normalize_tally_date(voucher.get("date"))
+            # Fail closed: when a date boundary is active, exclude missing/malformed dates
+            # so older vouchers cannot slip through on parse errors.
+            if voucher_date is None:
+                continue
+            if norm_from is not None and voucher_date < norm_from:
+                continue
+            if norm_to is not None and voucher_date > norm_to:
+                continue
+            filtered.append(voucher)
+        return filtered
+
     def fetch_vouchers(
         self,
         voucher_type: str,
@@ -93,6 +195,9 @@ class TallyDataExtractor:
         from_date: Optional[str] = None,
         to_date: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
+        norm_from = self._normalize_date_bound(from_date, "from_date")
+        norm_to = self._normalize_date_bound(to_date, "to_date")
+
         if self.client.protocol == "json":
             resp = self.client.request_json({
                 "request": "Vouchers",
@@ -101,13 +206,24 @@ class TallyDataExtractor:
                 "from_date": from_date,
                 "to_date": to_date,
             })
-            return resp.get("vouchers", [])
+            return self._filter_vouchers_by_date(
+                resp.get("vouchers", []),
+                norm_from,
+                norm_to,
+            )
 
         date_vars = ""
-        if from_date:
-            date_vars += f"<SVFROMDATE>{from_date}</SVFROMDATE>"
-        if to_date:
-            date_vars += f"<SVTODATE>{to_date}</SVTODATE>"
+        filter_terms = [f'$VoucherTypeName = "{self._tdl_string_escape(voucher_type)}"']
+        if norm_from:
+            tdl_from = norm_from.replace("-", "")
+            date_vars += f"<SVFROMDATE>{tdl_from}</SVFROMDATE>"
+            filter_terms.append(f'$Date >= $$Date:"{tdl_from}"')
+        if norm_to:
+            tdl_to = norm_to.replace("-", "")
+            date_vars += f"<SVTODATE>{tdl_to}</SVTODATE>"
+            filter_terms.append(f'$Date <= $$Date:"{tdl_to}"')
+
+        filter_expr = self._escape_xml_text(" AND ".join(filter_terms))
 
         xml_req = f"""<ENVELOPE>
   <HEADER>
@@ -128,9 +244,9 @@ class TallyDataExtractor:
           <COLLECTION NAME="RecoverFlowVouchers">
             <TYPE>Voucher</TYPE>
             <FILTER>RecoverFlowVchFilter</FILTER>
-            <FETCH>GUID,MASTERID,ALTERID,VOUCHERNUMBER,VOUCHERTYPENAME,DATE,PARTYLEDGERNAME,AMOUNT,ISCANCELLED,ISDELETED,NARRATION,ALLLEDGERENTRIES.LIST</FETCH>
+            <FETCH>GUID,MASTERID,ALTERID,VOUCHERNUMBER,VOUCHERTYPENAME,DATE,PARTYLEDGERNAME,AMOUNT,ISCANCELLED,ISDELETED,NARRATION,ALLLEDGERENTRIES.LIST,ALLLEDGERENTRIES.LEDGERNAME,ALLLEDGERENTRIES.AMOUNT,ALLLEDGERENTRIES.BILLALLOCATIONS.NAME,ALLLEDGERENTRIES.BILLALLOCATIONS.BILLTYPE,ALLLEDGERENTRIES.BILLALLOCATIONS.AMOUNT,ALLLEDGERENTRIES.BILLALLOCATIONS.BILLCREDITPERIOD</FETCH>
           </COLLECTION>
-          <SYSTEM TYPE="Formulae" NAME="RecoverFlowVchFilter">$VoucherTypeName = "{voucher_type}"</SYSTEM>
+          <SYSTEM TYPE="Formulae" NAME="RecoverFlowVchFilter">{filter_expr}</SYSTEM>
         </TDLMESSAGE>
       </TDL>
     </DESC>
@@ -140,7 +256,67 @@ class TallyDataExtractor:
             xml_req,
             operation=f"{voucher_type} voucher extraction",
         )
-        return self.parse_vouchers_xml(root, expected_type=voucher_type)
+        vouchers = self.parse_vouchers_xml(root, expected_type=voucher_type)
+        return self._filter_vouchers_by_date(vouchers, norm_from, norm_to)
+
+    def fetch_sales_voucher_by_guid(
+        self,
+        voucher_guid: str,
+        company_name: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clean_guid = (voucher_guid or "").strip()
+        if not clean_guid:
+            raise ValueError("voucher_guid is required for targeted Sales voucher extraction")
+
+        if self.client.protocol == "json":
+            resp = self.client.request_json({
+                "request": "SalesVoucherByGuid",
+                "voucher_guid": clean_guid,
+                "company": company_name,
+            })
+            return [
+                row
+                for row in resp.get("vouchers", [])
+                if str(row.get("guid") or "").strip() == clean_guid
+                and str(row.get("voucher_type") or "Sales").strip().lower() == "sales"
+            ]
+
+        tdl_guid = self._escape_xml_text(self._tdl_string_escape(clean_guid))
+        xml_req = f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>RecoverFlowSingleSalesVoucher</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        {self._company_var(company_name)}
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="RecoverFlowSingleSalesVoucher">
+            <TYPE>Voucher</TYPE>
+            <FILTER>RecoverFlowSingleSalesFilter</FILTER>
+            <FETCH>GUID,MASTERID,ALTERID,VOUCHERNUMBER,VOUCHERTYPENAME,DATE,PARTYLEDGERNAME,AMOUNT,ISCANCELLED,ISDELETED,NARRATION,ALLLEDGERENTRIES.LIST,ALLLEDGERENTRIES.LEDGERNAME,ALLLEDGERENTRIES.AMOUNT,ALLLEDGERENTRIES.BILLALLOCATIONS.NAME,ALLLEDGERENTRIES.BILLALLOCATIONS.BILLTYPE,ALLLEDGERENTRIES.BILLALLOCATIONS.AMOUNT,ALLLEDGERENTRIES.BILLALLOCATIONS.BILLCREDITPERIOD</FETCH>
+          </COLLECTION>
+          <SYSTEM TYPE="Formulae" NAME="RecoverFlowSingleSalesFilter">$VoucherTypeName = "Sales" AND $Guid = "{tdl_guid}"</SYSTEM>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"""
+        root = self.client.request_xml(
+            xml_req,
+            operation=f"targeted Sales voucher extraction ({clean_guid})",
+        )
+        return [
+            row
+            for row in self.parse_vouchers_xml(root, expected_type="Sales")
+            if str(row.get("guid") or "").strip() == clean_guid
+        ]
 
     @staticmethod
     def parse_vouchers_xml(root: ET.Element, expected_type: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -185,6 +361,8 @@ class TallyDataExtractor:
                             "bill_type": bill_type,
                             "amount": bill_amt,
                             "credit_period": credit_period,
+                            "ledger_name": ledger_name,
+                            "is_party_ledger": bool(party and ledger_name.lower() == party.lower()),
                         })
 
             vouchers.append({
@@ -236,6 +414,64 @@ class TallyDataExtractor:
             operation="outstanding bill extraction",
         )
         return self.parse_bills_xml(root)
+
+    def fetch_bills_outstanding_for_party(
+        self,
+        party_name: str,
+        company_name: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clean_party = (party_name or "").strip()
+        if not clean_party:
+            return []
+
+        if self.client.protocol == "json":
+            resp = self.client.request_json({
+                "request": "BillsReceivableForParty",
+                "party_name": clean_party,
+                "company": company_name,
+            })
+            return [
+                b
+                for b in resp.get("bills", [])
+                if str(b.get("party_name") or "").strip().lower() == clean_party.lower()
+            ]
+
+        tdl_party = self._escape_xml_text(self._tdl_string_escape(clean_party))
+        xml_req = f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>RecoverFlowPartyBills</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        {self._company_var(company_name)}
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="RecoverFlowPartyBills">
+            <TYPE>Bill</TYPE>
+            <FILTER>RecoverFlowPartyBillFilter</FILTER>
+            <FETCH>NAME,PARENT,BILLDATE,BILLDUE,BILLCREDITPERIOD,OPENINGBALANCE,CLOSINGBALANCE</FETCH>
+          </COLLECTION>
+          <SYSTEM TYPE="Formulae" NAME="RecoverFlowPartyBillFilter">$Parent = "{tdl_party}"</SYSTEM>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"""
+        root = self.client.request_xml(
+            xml_req,
+            operation=f"targeted outstanding bill extraction ({clean_party})",
+        )
+        return [
+            b
+            for b in self.parse_bills_xml(root)
+            if str(b.get("party_name") or "").strip().lower() == clean_party.lower()
+        ]
 
     @staticmethod
     def parse_bills_xml(root: ET.Element) -> List[Dict[str, Any]]:

@@ -3,10 +3,15 @@ from typing import Any, Dict, List, Optional, Tuple
 from .api_client import ApiClientError, RecoverFlowApiClient
 from .company_detector import CompanyDetector, CompanyMismatchError
 from .config import AgentConfig
+from .data_extractor import TallyDataExtractor
 from .outbound_xml import (
     OutboundValidationError,
+    build_customer_ledger_import_xml,
     build_receipt_voucher_import_xml,
+    validate_customer_snapshot,
     validate_receipt_snapshot,
+    verify_customer_ledger,
+    verify_existing_receipt_for_reconciliation,
     verify_receipt_voucher,
 )
 from .retry_manager import NonRetryableError
@@ -45,6 +50,7 @@ class OutboundReceiptWorker:
         error_message: str,
         permanent: bool = False,
         retry_after_seconds: int = 60,
+        details: Optional[Dict[str, Any]] = None,
     ) -> None:
         try:
             self.api.fail_outbound_operation(
@@ -54,6 +60,7 @@ class OutboundReceiptWorker:
                 error_message=error_message,
                 permanent=permanent,
                 retry_after_seconds=retry_after_seconds,
+                details=details,
             )
         except Exception as exc:
             if self.logger:
@@ -113,12 +120,36 @@ class OutboundReceiptWorker:
             expected_company_id=self.config.bound_company_id or None,
         )
         if not ok:
+            diag = {
+                "matched_voucher_guid": str(voucher.get("guid") or ""),
+                "master_id": str(voucher.get("master_id") or ""),
+                "voucher_number": str(voucher.get("voucher_number") or ""),
+                "reasons": reasons,
+                "marker_matched": bool(voucher.get("matched_by_correlation_marker")),
+                "expected_bill_refs": [
+                    {
+                        "tally_bill_ref": str(a.get("tally_bill_ref") or "").strip(),
+                        "bill_type": "Agst Ref",
+                        "amount": str(a.get("amount") or ""),
+                    }
+                    for a in (snapshot.get("allocations") or [])
+                ],
+                "actual_bill_refs": [
+                    {
+                        "tally_bill_ref": str(a.get("tally_bill_ref") or "").strip(),
+                        "bill_type": str(a.get("bill_type") or "").strip(),
+                        "amount": str(a.get("amount") or ""),
+                    }
+                    for a in (voucher.get("bill_allocations") or [])
+                ],
+            }
             self._safe_fail(
                 op_id,
                 claim_token,
                 "voucher_verification_mismatch",
                 f"Existing Tally voucher did not match expected snapshot: {', '.join(reasons)}",
                 permanent=True,
+                details=diag,
             )
             return "conflict"
 
@@ -138,6 +169,200 @@ class OutboundReceiptWorker:
                 self.logger.error(f"Ack failed after verified Tally voucher {voucher['guid']}: {exc}")
             # Leave lease/state for safe recovery: next attempt will rediscover via REMOTEID.
             return "ambiguous"
+
+    def _lookup_and_ack_existing_customer(
+        self,
+        op_id: str,
+        claim_token: str,
+        idempotency_key: str,
+        snapshot: Dict[str, Any],
+        company_name: str,
+        created_in_tally: bool,
+    ) -> str:
+        """Read back Customer Ledger by NARRATION marker, verify identity/parent, and acknowledge."""
+        try:
+            matches = self.tally.find_customer_ledger_by_marker(idempotency_key, company_name=company_name)
+        except (TallyConnectionError, TimeoutError, OSError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "ambiguous_timeout",
+                f"Tally ledger lookup timed out or failed: {exc}",
+                permanent=False,
+            )
+            return "ambiguous"
+        except (TallyCompanyUnavailableError, TallyProtocolError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "tally_lookup_error",
+                str(exc),
+                permanent=False,
+            )
+            return "ambiguous"
+
+        if not matches:
+            return "not_found"
+
+        if len(matches) > 1:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "duplicate_ledger_conflict",
+                f"Multiple Tally ledgers ({len(matches)}) found for marker {idempotency_key}. Manual review required.",
+                permanent=True,
+            )
+            return "conflict"
+
+        ledger = matches[0]
+        ok, reasons = verify_customer_ledger(
+            ledger,
+            snapshot,
+            expected_company_id=self.config.bound_company_id or None,
+        )
+        if not ok:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "ledger_verification_mismatch",
+                f"Existing Tally ledger did not match expected snapshot: {', '.join(reasons)}",
+                permanent=True,
+            )
+            return "conflict"
+
+        try:
+            self.api.ack_outbound_operation(
+                operation_id=op_id,
+                claim_token=claim_token,
+                tally_voucher_guid=str(ledger["guid"]),
+                tally_voucher_master_id=None,
+                tally_voucher_number=str(ledger["name"]),
+                created_in_tally=created_in_tally,
+                verified_in_tally=True,
+            )
+            return "succeeded"
+        except (ApiClientError, NonRetryableError) as exc:
+            if self.logger:
+                self.logger.error(f"Ack failed after verified Tally ledger {ledger['guid']}: {exc}")
+            return "ambiguous"
+
+    def _process_customer_operation(
+        self,
+        op_id: str,
+        claim_token: str,
+        requires_lookup: bool,
+        snapshot: Dict[str, Any],
+        company_name: str,
+    ) -> str:
+        """Execute a single create_customer_ledger operation with marker-based idempotency."""
+        try:
+            validated = validate_customer_snapshot(
+                snapshot,
+                expected_company_id=self.config.bound_company_id,
+            )
+        except OutboundValidationError as exc:
+            self._safe_fail(op_id, claim_token, "snapshot_validation_failed", str(exc), permanent=True)
+            return "failed"
+
+        idempotency_key = validated["idempotency_key"]
+
+        if requires_lookup:
+            lookup_outcome = self._lookup_and_ack_existing_customer(
+                op_id=op_id,
+                claim_token=claim_token,
+                idempotency_key=idempotency_key,
+                snapshot=snapshot,
+                company_name=company_name,
+                created_in_tally=False,
+            )
+            if lookup_outcome != "not_found":
+                return lookup_outcome
+
+        # Pre-export name collision check: never silently adopt or alter an unrelated ledger.
+        try:
+            extractor = TallyDataExtractor(self.tally)
+            existing_by_name = extractor.fetch_ledger_by_name(
+                validated["name"],
+                company_name=company_name or None,
+            )
+            if existing_by_name:
+                self._safe_fail(
+                    op_id,
+                    claim_token,
+                    "ledger_name_conflict",
+                    f"Tally ledger named {validated['name']!r} already exists without matching RecoverFlow marker.",
+                    permanent=True,
+                )
+                return "conflict"
+        except (TallyConnectionError, TimeoutError, OSError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "ambiguous_timeout",
+                f"Tally pre-check timed out or failed: {exc}",
+                permanent=False,
+            )
+            return "ambiguous"
+        except (TallyCompanyUnavailableError, TallyProtocolError) as exc:
+            self._safe_fail(op_id, claim_token, "tally_lookup_error", str(exc), permanent=False)
+            return "ambiguous"
+
+        try:
+            xml_payload = build_customer_ledger_import_xml(
+                snapshot,
+                company_name=company_name or None,
+                expected_company_id=self.config.bound_company_id,
+            )
+            import_res = self.tally.import_customer_ledger(xml_payload)
+        except (TallyConnectionError, TimeoutError, OSError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "ambiguous_timeout",
+                f"Tally ledger import connection dropped or timed out: {exc}",
+                permanent=False,
+            )
+            return "ambiguous"
+        except TallyCompanyUnavailableError as exc:
+            self._safe_fail(op_id, claim_token, "company_unavailable", str(exc), permanent=False)
+            return "failed"
+        except TallyProtocolError as exc:
+            self._safe_fail(op_id, claim_token, "tally_protocol_error", str(exc), permanent=False)
+            return "ambiguous"
+
+        if import_res.get("errors", 0) > 0 or import_res.get("exceptions", 0) > 0 or import_res.get("line_error"):
+            probe = self._lookup_and_ack_existing_customer(
+                op_id=op_id,
+                claim_token=claim_token,
+                idempotency_key=idempotency_key,
+                snapshot=snapshot,
+                company_name=company_name,
+                created_in_tally=True,
+            )
+            if probe != "not_found":
+                return probe
+            msg = import_res.get("line_error") or f"Tally reported errors={import_res.get('errors')}"
+            self._safe_fail(op_id, claim_token, "tally_import_rejected", msg, permanent=True)
+            return "failed"
+
+        verify_outcome = self._lookup_and_ack_existing_customer(
+            op_id=op_id,
+            claim_token=claim_token,
+            idempotency_key=idempotency_key,
+            snapshot=snapshot,
+            company_name=company_name,
+            created_in_tally=True,
+        )
+        if verify_outcome == "not_found":
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "ledger_not_found_after_import",
+                "Tally reported ledger import success, but marker lookup found no matching ledger.",
+                permanent=False,
+            )
+            return "ambiguous"
+        return verify_outcome
 
     def _hydrate_company_binding(self, force_heartbeat: bool = False) -> Optional[str]:
         """Populate bound_company_id/name from authenticated heartbeat when missing or required."""
@@ -339,6 +564,25 @@ class OutboundReceiptWorker:
 
             snapshot = gate.get("payload_snapshot") or {}
             requires_lookup = requires_lookup or bool(gate.get("requires_tally_lookup"))
+            op_type = str(op.get("operation_type") or gate.get("operation_type") or "create_receipt_voucher")
+
+            if op_type == "create_customer_ledger":
+                outcome = self._process_customer_operation(
+                    op_id=op_id,
+                    claim_token=claim_token,
+                    requires_lookup=requires_lookup,
+                    snapshot=snapshot,
+                    company_name=company_name,
+                )
+                if outcome == "succeeded":
+                    summary["succeeded"] += 1
+                elif outcome == "conflict":
+                    summary["conflicts"] += 1
+                elif outcome == "ambiguous":
+                    summary["ambiguous"] += 1
+                else:
+                    summary["failed"] += 1
+                continue
 
             try:
                 validated = validate_receipt_snapshot(
@@ -451,3 +695,77 @@ class OutboundReceiptWorker:
                 summary["ambiguous"] += 1
 
         return summary
+
+    def reconcile_dead_letter_operation(
+        self,
+        operation_id: str,
+        snapshot: Dict[str, Any],
+        expected_voucher_guid: str,
+        expected_master_id: str,
+        expected_voucher_number: str,
+        reconciliation_reason: str = "historical_bill_ref_correction",
+    ) -> Dict[str, Any]:
+        """Independently verify an existing Tally Receipt voucher and reconcile a dead-letter op.
+
+        NEVER calls import_receipt_voucher() and NEVER creates a new Receipt voucher.
+        """
+        hb_error = self._hydrate_company_binding(force_heartbeat=True)
+        if hb_error:
+            return {"status": hb_error, "reconciled": False, "reasons": [hb_error]}
+
+        company, err_status, err_msg = self._verify_active_company()
+        if err_status or company is None:
+            return {
+                "status": err_status or "tally_unavailable",
+                "reconciled": False,
+                "reasons": [err_msg or "Active Tally company unavailable"],
+            }
+
+        try:
+            validated = validate_receipt_snapshot(
+                snapshot,
+                expected_company_id=self.config.bound_company_id,
+            )
+        except OutboundValidationError as exc:
+            return {"status": "snapshot_invalid", "reconciled": False, "reasons": [str(exc)]}
+
+        try:
+            matches = self.tally.find_receipt_voucher_by_remote_id(
+                validated["idempotency_key"],
+                company_name=company.name,
+            )
+        except (TallyConnectionError, TallyCompanyUnavailableError, TallyProtocolError, TimeoutError, OSError) as exc:
+            return {"status": "lookup_failed", "reconciled": False, "reasons": [str(exc)]}
+
+        ok, reasons, evidence = verify_existing_receipt_for_reconciliation(
+            matches=matches,
+            snapshot=snapshot,
+            expected_company_id=self.config.bound_company_id,
+            expected_voucher_guid=expected_voucher_guid,
+            expected_master_id=expected_master_id,
+            expected_voucher_number=expected_voucher_number,
+        )
+        if not ok:
+            return {
+                "status": "verification_failed",
+                "reconciled": False,
+                "reasons": reasons,
+                "verification_evidence": evidence,
+            }
+
+        resp = self.api.reconcile_dead_letter_operation(
+            operation_id=operation_id,
+            payment_id=validated["payment_id"],
+            tally_voucher_guid=expected_voucher_guid,
+            tally_voucher_master_id=expected_master_id,
+            tally_voucher_number=expected_voucher_number,
+            verification_evidence=evidence,
+            reconciliation_reason=reconciliation_reason,
+            external_company_id=self.config.bound_company_id,
+        )
+        return {
+            "status": "reconciled",
+            "reconciled": True,
+            "verification_evidence": evidence,
+            "backend_response": resp,
+        }

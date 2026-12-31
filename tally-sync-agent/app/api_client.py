@@ -269,17 +269,50 @@ class RecoverFlowApiClient:
         error_message: str,
         permanent: bool = False,
         retry_after_seconds: int = 60,
+        details: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "action": "fail_operation",
+            "operation_id": operation_id,
+            "claim_token": claim_token,
+            "error_code": error_code,
+            "error_message": error_message,
+            "permanent": bool(permanent),
+            "retry_after_seconds": int(retry_after_seconds),
+        }
+        if details is not None:
+            payload["details"] = details
         return self._post(
             "tally-outbound",
-            {
-                "action": "fail_operation",
-                "operation_id": operation_id,
-                "claim_token": claim_token,
-                "error_code": error_code,
-                "error_message": error_message,
-                "permanent": bool(permanent),
-                "retry_after_seconds": int(retry_after_seconds),
-            },
+            payload,
             additional_non_retryable_statuses=(400, 404, 422),
+        )
+
+    def reconcile_dead_letter_operation(
+        self,
+        operation_id: str,
+        payment_id: str,
+        tally_voucher_guid: str,
+        tally_voucher_master_id: str,
+        tally_voucher_number: str,
+        verification_evidence: Dict[str, Any],
+        reconciliation_reason: str = "historical_bill_ref_correction",
+        external_company_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "action": "reconcile_dead_letter",
+            "operation_id": operation_id,
+            "payment_id": payment_id,
+            "tally_voucher_guid": tally_voucher_guid,
+            "tally_voucher_master_id": tally_voucher_master_id,
+            "tally_voucher_number": tally_voucher_number,
+            "verification_evidence": verification_evidence,
+            "reconciliation_reason": reconciliation_reason,
+        }
+        if external_company_id:
+            payload["external_company_id"] = external_company_id
+        return self._post(
+            "tally-outbound",
+            payload,
+            additional_non_retryable_statuses=(400, 404, 409, 422),
         )

@@ -1,8 +1,27 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
-import { Customer, CustomerOpeningBalance, Invoice, Payment, FollowUp } from '@/types/database';
+import {
+  Customer,
+  CustomerOpeningBalance,
+  Invoice,
+  Payment,
+  FollowUp,
+  TallyConnectionStatus,
+  TallyCustomerSourceMappingSummary,
+  TallyOutboundOperationSummary,
+} from '@/types/database';
+import {
+  type ActiveTallyConnectionRef,
+  selectRelevantTallyConnection,
+} from '@/lib/tally/outboundPaymentStatus';
+import {
+  canShowPushCustomerToTally,
+  getOutboundCustomerStatusPresentation,
+  selectAuthoritativeOutboundCustomerOperations,
+  selectCustomerSourceMappings,
+} from '@/lib/tally/outboundCustomerStatus';
 import { formatCurrency, formatDate, formatDateTime, getBusinessLocalDateStr, isInvoiceOverdue } from '@/lib/formatters';
 import { buildExportSheets, exportSheetsToFile } from '@/lib/spreadsheet/exporter';
 import { WhatsAppReminderModal } from '@/components/modals/WhatsAppReminderModal';
@@ -44,6 +63,12 @@ import {
   UserCheck,
   Upload,
   Download,
+  Send,
+  Loader2,
+  CheckCircle2,
+  Clock,
+  AlertTriangle,
+  XCircle,
 } from 'lucide-react';
 
 export const CustomersPage: React.FC = () => {
@@ -84,51 +109,176 @@ export const CustomersPage: React.FC = () => {
   // WhatsApp reminder modal
   const [reminderTarget, setReminderTarget] = useState<Customer | null>(null);
 
+  // Tally Outbound Entitlement & Persisted Customer Sync State
+  const [outboundEntitled, setOutboundEntitled] = useState(false);
+  const [enqueuingCustomerId, setEnqueuingCustomerId] = useState<string | null>(null);
+  const [activeTallyConnection, setActiveTallyConnection] = useState<ActiveTallyConnectionRef | null>(null);
+  const [outboundCustomerOps, setOutboundCustomerOps] = useState<
+    Record<string, TallyOutboundOperationSummary>
+  >({});
+  const [customerSourceMappings, setCustomerSourceMappings] = useState<
+    Record<string, TallyCustomerSourceMappingSummary>
+  >({});
+  const [outboundStatusLoading, setOutboundStatusLoading] = useState(true);
+  const [outboundStatusError, setOutboundStatusError] = useState<string | null>(null);
+  const [outboundActionErrors, setOutboundActionErrors] = useState<Record<string, string>>({});
+  const fetchRequestIdRef = useRef(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setOutboundEntitled(false);
+    setActiveTallyConnection(null);
+    setOutboundCustomerOps({});
+    setCustomerSourceMappings({});
+    setOutboundStatusLoading(Boolean(currentBusiness?.id));
+    setOutboundStatusError(null);
+    setOutboundActionErrors({});
+
+    if (!currentBusiness?.id) return;
+
+    const checkOutboundEntitlement = async () => {
+      try {
+        const { data, error } = await supabase.rpc('get_tally_outbound_entitlement_status', {
+          p_business_id: currentBusiness.id,
+        });
+        if (cancelled) return;
+        if (error) {
+          console.error('Error checking Tally outbound entitlement:', error);
+          setOutboundEntitled(false);
+          return;
+        }
+        const result = data as { enabled?: boolean } | null;
+        setOutboundEntitled(result?.enabled === true);
+      } catch (err) {
+        if (!cancelled) {
+          console.error('Unexpected error checking Tally outbound entitlement:', err);
+          setOutboundEntitled(false);
+        }
+      }
+    };
+
+    void checkOutboundEntitlement();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentBusiness?.id]);
+
   const fetchCustomerData = useCallback(async () => {
-    if (!currentBusiness) return;
+    const requestId = ++fetchRequestIdRef.current;
+
+    if (!currentBusiness) {
+      setCustomers([]);
+      setInvoices([]);
+      setPayments([]);
+      setOpeningBalances([]);
+      setActiveTallyConnection(null);
+      setOutboundCustomerOps({});
+      setCustomerSourceMappings({});
+      setOutboundStatusLoading(false);
+      setOutboundStatusError(null);
+      setLoading(false);
+      return;
+    }
+
+    const targetBusinessId = currentBusiness.id;
     setLoading(true);
+    setOutboundStatusLoading(true);
+    setOutboundStatusError(null);
 
     try {
-      const { data: custData, error: custErr } = await supabase
-        .from('customers')
-        .select('*')
-        .eq('business_id', currentBusiness.id)
-        .order('name');
-      if (custErr) throw custErr;
+      const [custRes, invRes, payRes, opRes, connRes, outOpRes, mapRes] = await Promise.all([
+        supabase
+          .from('customers')
+          .select('*')
+          .eq('business_id', targetBusinessId)
+          .order('name'),
+        supabase
+          .from('invoices')
+          .select('*')
+          .eq('business_id', targetBusinessId),
+        supabase
+          .from('payments')
+          .select('*')
+          .eq('business_id', targetBusinessId),
+        supabase
+          .from('customer_opening_balances')
+          .select('*')
+          .eq('business_id', targetBusinessId),
+        supabase
+          .from('integration_connections')
+          .select('id, provider, status, external_company_id')
+          .eq('business_id', targetBusinessId)
+          .in('provider', ['tally', 'tallyprime']),
+        supabase
+          .from('tally_outbound_operations')
+          .select('id, payment_id, customer_id, operation_type, connection_id, external_company_id, status, tally_voucher_number, tally_ledger_guid, tally_ledger_name, completed_at, verified_at, updated_at, created_at')
+          .eq('business_id', targetBusinessId)
+          .eq('operation_type', 'create_customer_ledger'),
+        supabase
+          .from('source_mappings')
+          .select('id, internal_record_id, connection_id, external_company_id, external_id, external_reference')
+          .eq('business_id', targetBusinessId)
+          .eq('entity_type', 'customer'),
+      ]);
 
-      const { data: invData, error: invErr } = await supabase
-        .from('invoices')
-        .select('*')
-        .eq('business_id', currentBusiness.id);
-      if (invErr) throw invErr;
+      if (requestId !== fetchRequestIdRef.current) return;
 
-      const { data: payData, error: payErr } = await supabase
-        .from('payments')
-        .select('*')
-        .eq('business_id', currentBusiness.id);
-      if (payErr) throw payErr;
+      if (custRes.error) throw custRes.error;
+      if (invRes.error) throw invRes.error;
+      if (payRes.error) throw payRes.error;
 
-      setInvoices((invData || []) as Invoice[]);
-      setPayments((payData || []) as Payment[]);
+      const custData = custRes.data || [];
+      const invData = invRes.data || [];
+      const payData = payRes.data || [];
 
-      const { data: opData, error: opErr } = await supabase
-        .from('customer_opening_balances')
-        .select('*')
-        .eq('business_id', currentBusiness.id);
-      if (!opErr && opData) {
-        setOpeningBalances(opData as CustomerOpeningBalance[]);
+      setInvoices(invData as Invoice[]);
+      setPayments(payData as Payment[]);
+
+      if (!opRes.error && opRes.data) {
+        setOpeningBalances(opRes.data as CustomerOpeningBalance[]);
       } else {
         setOpeningBalances([]);
       }
 
+      if (connRes.error || outOpRes.error || mapRes.error) {
+        console.error('Error fetching Tally customer outbound status:', connRes.error || outOpRes.error || mapRes.error);
+        setActiveTallyConnection(null);
+        setOutboundCustomerOps({});
+        setCustomerSourceMappings({});
+        setOutboundStatusError('Tally sync status unavailable');
+      } else {
+        const relevantConn = selectRelevantTallyConnection(
+          (connRes.data || []) as Array<{
+            id: string;
+            provider: string;
+            status: TallyConnectionStatus;
+            external_company_id: string | null;
+          }>
+        );
+        setActiveTallyConnection(relevantConn);
+        setOutboundCustomerOps(
+          selectAuthoritativeOutboundCustomerOperations(
+            (outOpRes.data || []) as TallyOutboundOperationSummary[],
+            relevantConn
+          )
+        );
+        setCustomerSourceMappings(
+          selectCustomerSourceMappings(
+            (mapRes.data || []) as TallyCustomerSourceMappingSummary[],
+            relevantConn
+          )
+        );
+        setOutboundStatusError(null);
+      }
+
       // Compute live balances per customer from ledger
       const todayStr = getBusinessLocalDateStr(businessTimeZone);
-      const computedList = ((custData || []) as Customer[]).map((c) => {
+      const computedList = (custData as Customer[]).map((c) => {
         let totalInv = 0;
         let totalPaid = 0;
         let overdueAmt = 0;
 
-        (invData || []).forEach((inv) => {
+        invData.forEach((inv) => {
           if (inv.customer_id === c.id && inv.status !== 'cancelled' && inv.status !== 'draft') {
             totalInv += Number(inv.total_amount);
             totalPaid += Number(inv.paid_amount);
@@ -150,12 +300,20 @@ export const CustomersPage: React.FC = () => {
 
       setCustomers(computedList);
     } catch (err) {
+      if (requestId !== fetchRequestIdRef.current) return;
       console.error('Error fetching customers:', err);
       toast.error('Failed to load customer list');
+      setActiveTallyConnection(null);
+      setOutboundCustomerOps({});
+      setCustomerSourceMappings({});
+      setOutboundStatusError('Tally sync status unavailable');
     } finally {
-      setLoading(false);
+      if (requestId === fetchRequestIdRef.current) {
+        setOutboundStatusLoading(false);
+        setLoading(false);
+      }
     }
-  }, [currentBusiness]);
+  }, [currentBusiness, businessTimeZone]);
 
   useEffect(() => {
     fetchCustomerData();
@@ -168,6 +326,74 @@ export const CustomersPage: React.FC = () => {
       setSearchParams({});
     }
   }, [searchParams, setSearchParams]);
+
+  const isCustomerOutboundEligible = useCallback(
+    (cust: Customer): boolean =>
+      canShowPushCustomerToTally({
+        customer: cust,
+        currentBusinessId: currentBusiness?.id,
+        outboundEntitled,
+        outboundStatusLoading,
+        outboundStatusError,
+        activeConnection: activeTallyConnection,
+        operation: outboundCustomerOps[cust.id],
+        mapping: customerSourceMappings[cust.id],
+      }),
+    [
+      outboundEntitled,
+      currentBusiness?.id,
+      outboundStatusLoading,
+      outboundStatusError,
+      activeTallyConnection,
+      outboundCustomerOps,
+      customerSourceMappings,
+    ]
+  );
+
+  const handlePushCustomerToTally = async (cust: Customer) => {
+    if (!isCustomerOutboundEligible(cust) || enqueuingCustomerId) return;
+    setEnqueuingCustomerId(cust.id);
+    setOutboundActionErrors((prev) => {
+      if (!(cust.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[cust.id];
+      return next;
+    });
+
+    try {
+      const { data, error } = await supabase.rpc('enqueue_tally_outbound_customer', {
+        p_customer_id: cust.id,
+      });
+      if (error) throw error;
+
+      const result = data as {
+        status?: string;
+        already_enqueued?: boolean;
+      } | null;
+
+      if (result?.already_enqueued) {
+        toast.info(`Customer is already queued for Tally (${result.status || 'pending'}).`);
+      } else {
+        toast.success(`Customer queued for Tally (${result?.status || 'pending'}).`);
+      }
+
+      await fetchCustomerData();
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'object' && err !== null && 'message' in err
+            ? String((err as { message: unknown }).message)
+            : 'Failed to enqueue customer for Tally';
+      setOutboundActionErrors((prev) => ({
+        ...prev,
+        [cust.id]: message,
+      }));
+      toast.error(message);
+    } finally {
+      setEnqueuingCustomerId(null);
+    }
+  };
 
   const handleOpenCreate = () => {
     setEditingCustomer(null);
@@ -620,8 +846,31 @@ export const CustomersPage: React.FC = () => {
                         </td>
 
                         <td className="py-3 px-4 text-right" onClick={(e) => e.stopPropagation()}>
-                          <div className="flex items-center justify-end gap-1">
-                            {outstanding > 0 && (
+                          <div className="flex flex-col items-end gap-1">
+                            <div className="flex items-center justify-end gap-1">
+                              {isCustomerOutboundEligible(cust) && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => handlePushCustomerToTally(cust)}
+                                  disabled={enqueuingCustomerId === cust.id}
+                                  className="h-7 px-2 text-[11px] font-medium text-indigo-700 border-indigo-200 hover:bg-indigo-50 rounded-lg disabled:opacity-50"
+                                  title="Push Customer to Tally"
+                                >
+                                  {enqueuingCustomerId === cust.id ? (
+                                    <>
+                                      <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                                      Pushing...
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Send className="w-3 h-3 mr-1" />
+                                      Push to Tally
+                                    </>
+                                  )}
+                                </Button>
+                              )}
+                              {outstanding > 0 && (
                               <Button
                                 size="sm"
                                 variant="ghost"
@@ -668,6 +917,61 @@ export const CustomersPage: React.FC = () => {
                                 )}
                               </DropdownMenuContent>
                             </DropdownMenu>
+                            </div>
+                            {(() => {
+                              const pres = getOutboundCustomerStatusPresentation(
+                                outboundCustomerOps[cust.id],
+                                customerSourceMappings[cust.id]
+                              );
+                              if (pres) {
+                                const toneClass =
+                                  pres.tone === 'success'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : pres.tone === 'info'
+                                      ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                      : pres.tone === 'warning'
+                                        ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                        : pres.tone === 'error'
+                                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                          : 'bg-slate-100 text-slate-700 border-slate-200';
+                                return (
+                                  <span
+                                    title={pres.tooltip}
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-medium ${toneClass}`}
+                                  >
+                                    {pres.tone === 'success' && <CheckCircle2 className="w-3 h-3 shrink-0" />}
+                                    {pres.tone === 'info' && <Loader2 className="w-3 h-3 shrink-0 animate-spin" />}
+                                    {pres.tone === 'warning' && <AlertTriangle className="w-3 h-3 shrink-0" />}
+                                    {pres.tone === 'error' && <XCircle className="w-3 h-3 shrink-0" />}
+                                    {pres.tone === 'neutral' && <Clock className="w-3 h-3 shrink-0" />}
+                                    <span>
+                                      {pres.label}
+                                      {pres.detail ? ` · ${pres.detail}` : ''}
+                                    </span>
+                                  </span>
+                                );
+                              }
+                              if (outboundEntitled && outboundStatusLoading) {
+                                return (
+                                  <span className="text-[10px] font-medium text-slate-400">
+                                    Checking Tally status...
+                                  </span>
+                                );
+                              }
+                              if (outboundEntitled && outboundStatusError) {
+                                return (
+                                  <span className="text-[10px] font-medium text-amber-700">
+                                    {outboundStatusError}
+                                  </span>
+                                );
+                              }
+                              return null;
+                            })()}
+                            {outboundActionErrors[cust.id] && (
+                              <span className="text-[10px] font-medium text-rose-600">
+                                {outboundActionErrors[cust.id]}
+                              </span>
+                            )}
                           </div>
                         </td>
                       </tr>

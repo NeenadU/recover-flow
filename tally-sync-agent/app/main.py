@@ -42,6 +42,15 @@ def main(argv=None) -> int:
     sub.add_parser("companies", help="List available TallyPrime companies")
     sync_cmd = sub.add_parser("sync-once", help="Run a single synchronization cycle")
     sync_cmd.add_argument("--type", choices=["initial", "incremental"], default="incremental")
+    targeted_cmd = sub.add_parser(
+        "sync-sales-voucher",
+        help="Targeted inbound sync for a single identified Tally Sales Voucher (by GUID)",
+    )
+    targeted_cmd.add_argument(
+        "--voucher-guid",
+        required=True,
+        help="Exact Tally Sales Voucher GUID to import",
+    )
     out_cmd = sub.add_parser("push-outbound-once", help="Process outbound Receipt Voucher operations once")
     out_cmd.add_argument("--limit", type=int, default=5, help="Maximum outbound operations to claim")
     out_cmd.add_argument(
@@ -54,13 +63,35 @@ def main(argv=None) -> int:
         default=None,
         help="Optional JSON file containing a payload_snapshot to validate during --dry-run",
     )
+    rec_cmd = sub.add_parser(
+        "reconcile-dead-letter",
+        help="Verify an existing corrected Tally Receipt voucher and reconcile a dead-letter operation",
+    )
+    rec_cmd.add_argument("--operation-id", required=True, help="Dead-letter operation UUID")
+    rec_cmd.add_argument("--snapshot-file", required=True, help="JSON file with expected corrected snapshot")
+    rec_cmd.add_argument("--voucher-guid", required=True, help="Expected Tally voucher GUID")
+    rec_cmd.add_argument("--master-id", required=True, help="Expected Tally voucher MASTERID")
+    rec_cmd.add_argument("--voucher-number", required=True, help="Expected Tally voucher number")
+    rec_cmd.add_argument(
+        "--reason",
+        default="historical_bill_ref_correction",
+        help="Reconciliation reason",
+    )
     sub.add_parser("daemon", help="Run continuous heartbeat & scheduled synchronization")
     sub.add_parser("status", help="Check Tally and RecoverFlow backend health")
     sub.add_parser("disconnect", help="Remove local device credentials")
 
     args = parser.parse_args(argv)
     try:
-        require_backend = args.command in ("pair", "status", "sync-once", "push-outbound-once", "daemon")
+        require_backend = args.command in (
+            "pair",
+            "status",
+            "sync-once",
+            "sync-sales-voucher",
+            "push-outbound-once",
+            "reconcile-dead-letter",
+            "daemon",
+        )
         cfg = AgentConfig.load(args.config, require_file=require_backend)
         cfg.validate(require_backend=require_backend)
     except ConfigValidationError as exc:
@@ -132,6 +163,11 @@ def main(argv=None) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
+    if args.command == "sync-sales-voucher":
+        summary = engine.sync_sales_voucher(voucher_guid=args.voucher_guid)
+        print(json.dumps(summary, indent=2))
+        return 0
+
     outbound_worker = OutboundReceiptWorker(cfg, tally_client, api, logger)
 
     if args.command == "push-outbound-once":
@@ -145,6 +181,20 @@ def main(argv=None) -> int:
             summary = outbound_worker.run_once(limit=args.limit)
         print(json.dumps(summary, indent=2))
         return 0
+
+    if args.command == "reconcile-dead-letter":
+        with open(args.snapshot_file, "r", encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+        result = outbound_worker.reconcile_dead_letter_operation(
+            operation_id=args.operation_id,
+            snapshot=snapshot,
+            expected_voucher_guid=args.voucher_guid,
+            expected_master_id=args.master_id,
+            expected_voucher_number=args.voucher_number,
+            reconciliation_reason=args.reason,
+        )
+        print(json.dumps(result, indent=2))
+        return 0 if result.get("reconciled") else 1
 
     if args.command == "daemon":
         logger.info("Starting TallyPrime sync daemon...")

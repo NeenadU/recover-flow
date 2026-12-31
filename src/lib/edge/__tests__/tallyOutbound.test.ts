@@ -11,7 +11,21 @@ interface MockState {
   authCalls: number;
   rpcCalls: Array<{ fn: string; args: Record<string, unknown> }>;
   dbQueries: number;
+  adminClientKeys: string[];
 }
+
+function makeFakeJwt(payload: Record<string, unknown>): string {
+  const encode = (obj: Record<string, unknown>) =>
+    Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+  return `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode(payload)}.fake-signature`;
+}
+
+const VALID_STAGING_SERVICE_JWT = makeFakeJwt({
+  iss: 'supabase',
+  ref: 'oxmxzisoysquoabnvlwu',
+  role: 'service_role',
+  exp: Math.floor(Date.now() / 1000) + 3600,
+});
 
 function loadTallyOutboundHandler(
   envMap: Record<string, string | undefined>,
@@ -52,8 +66,13 @@ function loadTallyOutboundHandler(
         headers: { 'Content-Type': 'application/json' },
       });
     },
-    async authenticateAgent() {
+    createAdminClientWithKey(serviceKey: string) {
+      getState().adminClientKeys.push(serviceKey);
+      return mockSupabaseAdmin;
+    },
+    async authenticateAgent(_req: Request, options?: { supabaseAdmin?: unknown }) {
       getState().authCalls += 1;
+      assert.equal(options?.supabaseAdmin, mockSupabaseAdmin);
       return {
         supabaseAdmin: mockSupabaseAdmin,
         agent: { id: 'agent-1', business_id: 'biz-1' },
@@ -108,18 +127,54 @@ function makeRequest(action = 'claim_operations', extraHeaders: Record<string, s
   });
 }
 
-test('accepts exact Staging SUPABASE_URL and proceeds to authenticate and invoke RPC', async () => {
-  const state: MockState = { authCalls: 0, rpcCalls: [], dbQueries: 0 };
+test('accepts exact Staging SUPABASE_URL and valid Staging service_role JWT and invokes RPC', async () => {
+  const state: MockState = { authCalls: 0, rpcCalls: [], dbQueries: 0, adminClientKeys: [] };
   const handler = loadTallyOutboundHandler(
-    { SUPABASE_URL: 'https://oxmxzisoysquoabnvlwu.supabase.co' },
+    {
+      SUPABASE_URL: 'https://oxmxzisoysquoabnvlwu.supabase.co',
+      TALLY_OUTBOUND_SERVICE_ROLE_JWT: VALID_STAGING_SERVICE_JWT,
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_should_not_be_used',
+    },
     () => state,
   );
   const res = await handler(makeRequest());
   assert.equal(res.status, 200);
+  assert.equal(state.adminClientKeys.length, 1);
+  assert.equal(state.adminClientKeys[0], VALID_STAGING_SERVICE_JWT);
   assert.equal(state.authCalls, 1);
   assert.equal(state.rpcCalls.length, 1);
   assert.equal(state.rpcCalls[0].fn, 'claim_tally_outbound_operations');
 });
+
+for (const [label, jwtValue] of [
+  ['missing TALLY_OUTBOUND_SERVICE_ROLE_JWT', undefined],
+  ['empty TALLY_OUTBOUND_SERVICE_ROLE_JWT', '   '],
+  ['claim-less sb_secret_ credential', 'sb_secret_not_a_jwt'],
+  ['malformed JWT', 'not.a.valid.jwt.value'],
+  ['non-service_role JWT', makeFakeJwt({ iss: 'supabase', ref: 'oxmxzisoysquoabnvlwu', role: 'authenticated' })],
+  ['Production ref JWT', makeFakeJwt({ iss: 'supabase', ref: 'xboxpmihpscndexsxytq', role: 'service_role' })],
+  ['missing ref claim JWT', makeFakeJwt({ iss: 'supabase', role: 'service_role' })],
+  ['expired Staging service_role JWT', makeFakeJwt({ iss: 'supabase', ref: 'oxmxzisoysquoabnvlwu', role: 'service_role', exp: 1000 })],
+] as Array<[string, string | undefined]>) {
+  test(`fails closed without fallback when credential is ${label}`, async () => {
+    const state: MockState = { authCalls: 0, rpcCalls: [], dbQueries: 0, adminClientKeys: [] };
+    const handler = loadTallyOutboundHandler(
+      {
+        SUPABASE_URL: 'https://oxmxzisoysquoabnvlwu.supabase.co',
+        TALLY_OUTBOUND_SERVICE_ROLE_JWT: jwtValue,
+        SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_fallback_must_not_run',
+      },
+      () => state,
+    );
+    const res = await handler(makeRequest());
+    assert.equal(res.status, 500);
+    const body = await res.json();
+    assert.equal(body.error, 'Outbound Tally service credential is not configured or invalid.');
+    assert.equal(state.adminClientKeys.length, 0);
+    assert.equal(state.authCalls, 0);
+    assert.equal(state.rpcCalls.length, 0);
+  });
+}
 
 for (const [label, urlValue] of [
   ['Production URL', 'https://xboxpmihpscndexsxytq.supabase.co'],
@@ -131,8 +186,14 @@ for (const [label, urlValue] of [
   ['Lookalike subdomain URL', 'https://oxmxzisoysquoabnvlwu.supabase.co.attacker.test'],
 ] as Array<[string, string | undefined]>) {
   test(`rejects ${label} with HTTP 403 before auth, DB, or RPC execution`, async () => {
-    const state: MockState = { authCalls: 0, rpcCalls: [], dbQueries: 0 };
-    const handler = loadTallyOutboundHandler({ SUPABASE_URL: urlValue }, () => state);
+    const state: MockState = { authCalls: 0, rpcCalls: [], dbQueries: 0, adminClientKeys: [] };
+    const handler = loadTallyOutboundHandler(
+      {
+        SUPABASE_URL: urlValue,
+        TALLY_OUTBOUND_SERVICE_ROLE_JWT: VALID_STAGING_SERVICE_JWT,
+      },
+      () => state,
+    );
     const res = await handler(
       makeRequest('claim_operations', {
         'x-forwarded-host': 'oxmxzisoysquoabnvlwu.supabase.co',
@@ -146,3 +207,54 @@ for (const [label, urlValue] of [
     assert.equal(state.rpcCalls.length, 0);
   });
 }
+
+test('reconcile_dead_letter validates inputs and routes to reconcile_tally_outbound_dead_letter', async () => {
+  const state: MockState = { authCalls: 0, rpcCalls: [], dbQueries: 0, adminClientKeys: [] };
+  const handler = loadTallyOutboundHandler(
+    {
+      SUPABASE_URL: 'https://oxmxzisoysquoabnvlwu.supabase.co',
+      TALLY_OUTBOUND_SERVICE_ROLE_JWT: VALID_STAGING_SERVICE_JWT,
+    },
+    () => state,
+  );
+
+  // Missing verification_evidence -> 400
+  const badRes = await handler(
+    new Request('https://example.invalid/functions/v1/tally-outbound', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'reconcile_dead_letter',
+        external_company_id: 'TALLY-CO-1',
+        operation_id: 'op-1',
+        payment_id: 'pay-1',
+        tally_voucher_guid: 'guid-1',
+        tally_voucher_master_id: '6',
+        tally_voucher_number: '3',
+      }),
+    }),
+  );
+  assert.equal(badRes.status, 400);
+  assert.equal(state.rpcCalls.length, 0);
+
+  // Valid reconcile_dead_letter -> 200 and RPC invoked
+  const okRes = await handler(
+    new Request('https://example.invalid/functions/v1/tally-outbound', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'reconcile_dead_letter',
+        external_company_id: 'TALLY-CO-1',
+        operation_id: 'op-1',
+        payment_id: 'pay-1',
+        tally_voucher_guid: 'guid-1',
+        tally_voucher_master_id: '6',
+        tally_voucher_number: '3',
+        verification_evidence: { verified: true, match_count: 1 },
+      }),
+    }),
+  );
+  assert.equal(okRes.status, 200);
+  assert.equal(state.rpcCalls.length, 1);
+  assert.equal(state.rpcCalls[0].fn, 'reconcile_tally_outbound_dead_letter');
+});

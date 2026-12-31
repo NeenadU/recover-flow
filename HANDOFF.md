@@ -1,14 +1,14 @@
 # RecoverFlow --- Engineering Handoff
 
-> Last updated: 2026-12-25\
+> Last updated: 2026-12-31\
 > Branch: `recoverflow-security-fixes`\
-> Latest commit: `51817ae` ---
-> `fix: correct reverse invoice payment lock ordering`\
-> Remote status: ahead of `origin/recoverflow-security-fixes` by 3 commits at last verified check\
-> Staging migrations: `000`--`010` applied\
-> Local-only migrations (unapplied to Staging): `011`, `012` (committed), `013`, `014` (untracked/local-only)\
-> Staging Edge Functions: `tally-pair` and `tally-sync` deployed (`tally-outbound` local-only, undeployed)\
-> Production: untouched; do not deploy without explicit owner
+> Latest commit: `a1af58d` ---
+> `feat: implement outbound Tally receipt synchronization`\
+> Remote status: synced with `origin/recoverflow-security-fixes` (with local uncommitted changes)\
+> Staging migrations: `000`--`018` applied (verified via `npx supabase migration list --remote`)\
+> Local-only migrations (unapplied to Staging): `20261231000019_tally_outbound_customers.sql` (Migration 019)\
+> Staging Edge Functions: `tally-pair` (v3, `verify_jwt: false`), `tally-sync` (v5, `verify_jwt: false`), `tally-outbound` (v5, `verify_jwt: false`)\
+> Production (`xboxpmihpscndexsxytq`): untouched; do not deploy without explicit owner
 > authorization.
 
 *Historical baseline snapshot (superseded): 2026-12-18, commit `8f9c738` ---
@@ -898,4 +898,476 @@ repository remains the source of truth.
 - **`src/lib/edge/__tests__/tallyOutbound.test.ts`**:
   - Added 8 focused Deno tests verifying Staging URL acceptance and HTTP `403` fail-closed rejection (with zero auth, DB, or RPC calls) for Production URL (`xboxpmihpscndexsxytq`), missing/empty/malformed URLs, non-HTTPS URL, unexpected project URL, and lookalike subdomain.
 - **Validation**: `deno check supabase/functions/tally-outbound/index.ts` (**passed**), `deno test --no-check --allow-env --allow-read src/lib/edge/__tests__/tallyOutbound.test.ts` (**8 passed, 0 failed**), `git diff --check` (**passed**).
-- **Remaining deployment prerequisites**: Owner approval to push Migrations `011`--`014` to Staging (`oxmxzisoysquoabnvlwu`), deploy `tally-outbound` to Staging, insert the single designated Staging test business UUID into `private.tally_outbound_staging_allowlist`, and configure `tally_ledger_mappings`.
+- **Staging deployment verified (2026-12-25, `oxmxzisoysquoabnvlwu`)**:
+  - `npx supabase migration list --remote`: Migrations `000`--`014` (`20261214000000` through `20261225000014`) are **applied** on Staging.
+  - `npx supabase functions list --project-ref oxmxzisoysquoabnvlwu`:
+    - `tally-pair`: `ACTIVE` (v2, `verify_jwt: false`)
+    - `tally-sync`: `ACTIVE` (v2, `verify_jwt: false`)
+    - `tally-outbound`: `ACTIVE` (v2, `verify_jwt: false`, redeployed via `npx supabase functions deploy tally-outbound --no-verify-jwt --project-ref oxmxzisoysquoabnvlwu --yes` so `Bearer rfa_...` agent tokens reach `authenticateAgent()`).
+  - **Read-only DB inspection limitation**: `.env.staging` contains only `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` (no `service_role` key or DB password locally), and local `CredentialStore` has no paired credentials (`None`). Consequently, `RecoverFlow Test` business UUID, `tally_ledger_mappings`, and `private.tally_outbound_staging_allowlist` row count could not be queried directly from this workspace and remain **pending** verification in Staging SQL Editor.
+- **Exact pending steps before live Staging outbound test**:
+  1. Run read-only SQL in Staging SQL Editor (`oxmxzisoysquoabnvlwu`) to confirm the `RecoverFlow Test` business UUID, verify `private.tally_outbound_staging_allowlist` is empty (`0` rows), and inspect `integration_connections` / `tally_ledger_mappings`.
+  2. Insert the single designated Staging test business UUID into `private.tally_outbound_staging_allowlist` (`environment = 'staging'`, `project_ref = 'oxmxzisoysquoabnvlwu'`).
+  3. Configure `tally_ledger_mappings` (e.g., mapping payment method to `RF Test Bank 1`).
+  4. Verify local agent pairing (`config.staging.json`), run `--dry-run`, and execute a controlled live Staging outbound Receipt test + recovery checks.
+
+------------------------------------------------------------------------
+
+# 15. Tally Bill-Reference Capture & Staging Entitlement State (2026-12-28; local M016 pending)
+
+## Current Staging state (`oxmxzisoysquoabnvlwu`)
+
+- **Migrations applied on Staging**: `000`--`016` (`20261214000000` through `20261227000016`; all 17 migrations in parity).
+  - Migration 015 (`20261227000015_fix_tally_outbound_service_role_entitlement.sql`) keeps strict Staging `ref`/`iss` enforcement (`jsonb_typeof(v_claims) = 'object'`) for all callers.
+  - Migration 016 (`20261227000016_add_tally_bill_ref_to_source_mappings.sql`) added `source_mappings.tally_bill_ref`, updated `sync_upsert_tally_invoice`, and updated `private.build_tally_outbound_receipt_snapshot`.
+- **Local-only migrations**: none.
+- **Staging Edge Functions**:
+  - `tally-outbound`: `ACTIVE`, **v4**, `verify_jwt: false`, using Staging secret `TALLY_OUTBOUND_SERVICE_ROLE_JWT` (no fallback to `SUPABASE_SERVICE_ROLE_KEY`).
+  - `tally-sync`: `ACTIVE`, **v4**, `verify_jwt: false` (deployed with `p_tally_bill_ref` support).
+  - `tally-pair`: `ACTIVE`, **v3**, `verify_jwt: false`.
+- **Production (`xboxpmihpscndexsxytq`)**: untouched.
+- **Existing Staging test transaction (unresolved & untouched)**:
+  - Dead-letter operation: `3581ff44-3b73-4120-b468-06448cb4237e` (`payment_id`: `e2ca4019-d21e-48ce-8038-dbea94d86e3a`, error `voucher_verification_mismatch`).
+  - Local Tally receipt (`RecoverFlow Test`): Receipt No. `3`, `MASTERID` `6`, ₹1.00 (`New Ref` `"1"` instead of `Agst Ref` `"RF-TEST-INV-001"`).
+
+## Completed locally (Migration 016 & inbound/outbound fix)
+
+- **Dedicated `source_mappings.tally_bill_ref` column** (`supabase/migrations/20261227000016_add_tally_bill_ref_to_source_mappings.sql`):
+  - Preserves `source_mappings.external_reference` (Tally `VOUCHERNUMBER`) and existing non-Tally rows.
+  - Updates `public.sync_upsert_tally_invoice(...)` (dropping the 20-arg overload; single 21-arg signature with trailing `p_tally_bill_ref TEXT DEFAULT NULL`) using `COALESCE(v_tally_bill_ref, tally_bill_ref)` so incremental syncs never overwrite a verified `tally_bill_ref` with `NULL`.
+  - Updates `private.build_tally_outbound_receipt_snapshot(...)` to read `source_mappings.tally_bill_ref` exclusively and fail closed (`22023`) when missing, with zero fallback to `invoice_number` or `external_reference`.
+- **Inbound XML extraction & transformation**:
+  - `tally-sync-agent/app/data_extractor.py`: fetches dotted nested `ALLLEDGERENTRIES.BILLALLOCATIONS.*` paths and tags allocations with `ledger_name` and `is_party_ledger`.
+  - `tally-sync-agent/app/data_transformer.py`: filters to customer-side `New Ref` allocations, returns `None` when missing or ambiguous (`>1` distinct `New Ref`), and attaches `tally_bill_ref` **after** `compute_source_hash(payload)` (matching `external_version`) so unchanged invoices reach `noop` and safely backfill `tally_bill_ref` without triggering `version_hash_conflict`.
+  - `supabase/functions/tally-sync/index.ts`: accepts optional `tally_bill_ref` on `SalesVoucherPayload` and passes `p_tally_bill_ref` to `sync_upsert_tally_invoice`.
+
+## Latest local verification results
+
+- Python unit tests (`python -m unittest discover -s tests -v`): **58/58 passed** (`0.896s`, exit `0`).
+- Node Edge tests (`node --test src/lib/edge/__tests__/tallySyncP0.test.ts src/lib/edge/__tests__/tallyOutbound.test.ts`): **50/50 passed** (`exit 0`).
+- `deno check` (`tally-sync/index.ts`, `tally-outbound/index.ts`, `_shared/agentAuth.ts`): **passed** (`exit 0`).
+- TypeScript (`npx tsc --noEmit`): **passed** (`exit 0`).
+- Disposable PostgreSQL 17 replay (`000`--`016`): **passed** (`exit 0`).
+- Migration 016 SQL regression suite (`supabase/tests/migration016_tally_bill_ref_capture.sql`): **passed** (`exit 0`).
+- `git diff --check`: **passed** (`exit 0`).
+
+------------------------------------------------------------------------
+
+# 16. Controlled Tally Outbound Dead-Letter Reconciliation (2026-12-28; Migration 017 local only)
+
+## Migration 017 (`supabase/migrations/20261228000017_tally_outbound_dead_letter_reconciliation.sql`)
+
+- **SQL regression test**: `supabase/tests/migration017_tally_outbound_dead_letter_reconciliation.sql`.
+- **Audit columns added on `public.tally_outbound_operations`** (preserving original `payload_snapshot` untouched as historical evidence):
+  - `reconciled_snapshot JSONB`
+  - `reconciliation_reason TEXT`
+  - `reconciled_by UUID REFERENCES auth.users(id) ON DELETE SET NULL`
+  - `reconciled_at TIMESTAMPTZ`
+- **Controlled reconciliation RPC**: `public.reconcile_tally_outbound_dead_letter(...)` (`SECURITY DEFINER`, `SET search_path = pg_catalog, public, private`, `REVOKE ALL ... FROM PUBLIC, anon, authenticated`, `GRANT EXECUTE ... TO service_role`):
+  - Enforces `public.is_service_role_request()` and `private.is_tally_outbound_entitled(p_business_id)` (Staging `ref`/`iss` JWT + allowlist row).
+  - Requires `verification_evidence` JSON object with `verified = true`, `match_count = 1`, `marker_matched = true`, `bill_type_agst_ref = true`, and exact match on `tally_voucher_guid`, `master_id`, and `voucher_number`.
+  - Eligible only for `status = 'dead_letter'`, `last_error_code = 'voucher_verification_mismatch'`, `requires_tally_lookup = true`, and `reconciliation_reason = 'historical_bill_ref_correction'`.
+  - Uses an unlocked idempotency pre-check followed by strict global lock order `L1 (businesses FOR KEY SHARE) -> L2 (integration_connections FOR SHARE) -> L5..L11 (build_tally_outbound_receipt_snapshot) -> L7 (payment source_mappings FOR UPDATE) -> L11 (tally_outbound_operations FOR UPDATE)`.
+  - Rebuilds the live snapshot (`private.build_tally_outbound_receipt_snapshot`), enforces equality across all top-level financial/identity fields and per-allocation `allocation_id`, `invoice_id`, `invoice_number`, `tally_invoice_external_id`, and `amount`, and allows **only** `tally_bill_ref` changing from `invoice_number` to the verified `tally_bill_ref`.
+  - Preserves original `payload_snapshot` and prior `tally_outbound_attempts` rows, records `reconciled_snapshot` + audit metadata, creates/updates `source_mappings` (`entity_type = 'payment'`), appends a `succeeded` audit row in `tally_outbound_attempts`, and is idempotent on replay (`already_reconciled: true`; conflicting GUID raises `23505`).
+- **Diagnostic RPC**: `public.record_tally_outbound_verification_diagnostic(...)` (`service_role` only) preserves the existing 9-argument `public.fail_tally_outbound_operation` signature while merging safe diagnostic details into the latest `tally_outbound_attempts.details`.
+
+## Edge Function & Python agent updates (local only)
+
+- **`supabase/functions/tally-outbound/index.ts`**:
+  - Added `reconcile_dead_letter` action (enforcing `isAllowedStagingEnvironment()`, `getValidatedStagingServiceRoleJwt()`, `authenticateAgent()`, `isOutboundKillSwitchOff()`, and `boundCompanyId`), routing to `reconcile_tally_outbound_dead_letter`.
+  - Updated `fail_operation` to call `record_tally_outbound_verification_diagnostic` when `details` is provided.
+- **`tally-sync-agent/app/outbound_xml.py`**: Added `verify_existing_receipt_for_reconciliation()` enforcing all 13 read-back checks (single match, exact GUID, `MASTERID`, voucher number, `[RF-KEY:...]` correlation marker, `Receipt`, not cancelled, company, date, amount, party ledger, bank ledger, and `Agst Ref` bill allocation).
+- **`tally-sync-agent/app/outbound_worker.py` & `api_client.py`**:
+  - `_lookup_and_ack_existing()` passes safe diagnostic `details` (`matched_voucher_guid`, `master_id`, `voucher_number`, `reasons`, `marker_matched`, `expected_bill_refs`, `actual_bill_refs`) on `voucher_verification_mismatch`.
+  - Added `reconcile_dead_letter_operation()` which never calls `import_receipt_voucher()` and invokes `reconcile_dead_letter` only after `verify_existing_receipt_for_reconciliation()` passes.
+- **`tally-sync-agent/app/main.py`**: Added `reconcile-dead-letter` CLI subcommand (never invokes `run_once()` or voucher creation).
+
+## Latest local verification results (Migration 017)
+
+- Python unit tests (`python -m unittest discover -s tests -v`): **59/59 passed** (`0.939s`, exit `0`).
+- Node Edge tests (`node --test src/lib/edge/__tests__/tallyOutbound.test.ts src/lib/edge/__tests__/tallySyncP0.test.ts`): **51/51 passed** (exit `0`).
+- `deno check` (`tally-outbound/index.ts`, `tally-sync/index.ts`, `_shared/agentAuth.ts`): **passed** (exit `0`).
+- TypeScript (`npx tsc --noEmit`): **passed** (exit `0`).
+- `git diff --check`: **passed** (exit `0`).
+- Disposable PostgreSQL 17 sequential replay (`000`--`017`) + idempotent re-application of Migration 017: **passed** (exit `0`).
+- SQL regression suites `008`, `011`, `012`, `013`, `014`, `015`, `016`, and `017`: **all 8 passed** (exit `0`).
+
+## PRE-RECONCILIATION CHECKPOINT — Historical deployment & financial state (as of 2026-12-28, prior to Staging deployment)
+
+> **PRE-RECONCILIATION CHECKPOINT (Superseded on 2026-12-28):** The pending deployment, Tally Receipt Voucher correction, and dead-letter reconciliation steps recorded below were **completed on 2026-12-28**. Historical details are preserved here for auditability; see [Section 17 (`Staging Deployment & Successful Dead-Letter Reconciliation`)](#17-staging-deployment--successful-dead-letter-reconciliation-2026-12-28) — specifically `## Completed Staging dead-letter reconciliation` — for the final completed record.
+
+- **Staging (`oxmxzisoysquoabnvlwu`)**:
+  - Migrations `000`--`016` deployed; **Migration 017 is local only** (Staging deployment pending at this checkpoint; later deployed).
+  - `tally-outbound` v4 deployed; **updated `tally-outbound` (`reconcile_dead_letter`) is local only** (Staging deployment pending at this checkpoint; later deployed as v5).
+  - `tally-sync` v4 and `tally-pair` v3 deployed.
+- **Production (`xboxpmihpscndexsxytq`)**: untouched.
+- **Existing ₹1 test transaction (unresolved & untouched at this checkpoint; reconciled on 2026-12-28)**:
+  - TallyPrime `RecoverFlow Test` Receipt Voucher No. `3` (`MASTERID 6`): correction from `New Ref "1"` to `Agst Ref "RF-TEST-INV-001"` pending user action and verification at this checkpoint.
+  - Dead-letter operation `3581ff44-3b73-4120-b468-06448cb4237e` (`payment_id`: `e2ca4019-d21e-48ce-8038-dbea94d86e3a`): not reconciled at this checkpoint; no retry, requeue, voucher creation, or remote database mutation performed.
+
+## Remaining steps & prerequisites for controlled Staging reconciliation (Historical checkpoint — completed 2026-12-28)
+
+1. Apply Migration 017 to Staging (`npx supabase db push --linked --yes` targeting `oxmxzisoysquoabnvlwu` only).
+2. Deploy updated `tally-outbound` to Staging (`npx supabase functions deploy tally-outbound --no-verify-jwt --project-ref oxmxzisoysquoabnvlwu --yes`).
+3. Confirm `source_mappings.tally_bill_ref = 'RF-TEST-INV-001'` for Invoice `1` (`80971a03-34da-4fbd-882c-e43e962667f0`).
+4. In TallyPrime (`RecoverFlow Test`), alter Receipt Voucher No. `3` (`MASTERID 6`) bill allocation from `New Ref "1"` to `Agst Ref "RF-TEST-INV-001"` (`₹1.00`), preserving the `[RF-KEY:...]` narration.
+5. Run `python -m app.main --config config.staging.json reconcile-dead-letter` for `3581ff44-3b73-4120-b468-06448cb4237e` (`MASTERID 6`, Voucher No. `3`, `GUID 4d846d77-d006-48ca-9e0c-d6835b048b6c-00000006`) after explicit authorization.
+
+------------------------------------------------------------------------
+
+# 17. Staging Deployment & Successful Dead-Letter Reconciliation (2026-12-28)
+
+## Verified Staging deployment state (`recover-flow-staging` / `oxmxzisoysquoabnvlwu`)
+
+- **Database migrations**: `000`--`017` (`20261214000000` through `20261228000017`) are applied on Staging (`oxmxzisoysquoabnvlwu`).
+  - Migration 017 (`20261228000017_tally_outbound_dead_letter_reconciliation.sql`) adds `reconciled_snapshot`, `reconciliation_reason`, `reconciled_by`, and `reconciled_at` on `public.tally_outbound_operations`, adds `public.reconcile_tally_outbound_dead_letter(...)` and `public.record_tally_outbound_verification_diagnostic(...)`, and preserves the existing 9-argument `public.fail_tally_outbound_operation` signature.
+- **Edge Functions**:
+  - `tally-outbound`: `ACTIVE`, **v5** (deployed to Staging on `2026-12-28`, `verify_jwt: false`).
+  - `tally-sync`: `ACTIVE`, **v4** (`verify_jwt: false`, unchanged).
+  - `tally-pair`: `ACTIVE`, **v3** (`verify_jwt: false`, unchanged).
+- **Production (`xboxpmihpscndexsxytq`)**: untouched.
+
+## Completed Staging dead-letter reconciliation
+
+- **Staging business**: `tpTraders` (`11d0760e-eda2-40c0-9fad-4e88a856672d`).
+- **Tally company**: `RecoverFlow Test` (`4d846d77-d006-48ca-9e0c-d6835b048b6c`).
+- **Payment**: `e2ca4019-d21e-48ce-8038-dbea94d86e3a` (₹1.00, reference `RF-STG-OUTBOUND-TEST-001`).
+- **Outbound operation**: `3581ff44-3b73-4120-b468-06448cb4237e`
+  - Previous status: `dead_letter` (`voucher_verification_mismatch`).
+  - Final status: `succeeded` (`already_reconciled: false`, `reconciliation_reason: historical_bill_ref_correction`).
+- **Existing Tally voucher (corrected in place; no duplicate created)**:
+  - Voucher type: `Receipt`, Voucher number: `3`, `MASTERID`: `6`, `GUID`: `4d846d77-d006-48ca-9e0c-d6835b048b6c-00000006`.
+  - Customer ledger: `RF Test Customer 1`, Bank ledger: `RF Test Bank 1`, Amount: ₹1.00.
+  - Bill allocation: `Agst Ref` → `RF-TEST-INV-001`; `[RF-KEY:...]` correlation marker matched once (`match_count = 1`).
+- **Snapshot & audit trail**:
+  - Original `payload_snapshot` (`tally_bill_ref = "1"`) remains preserved as historical evidence; `reconciled_snapshot` and reconciliation audit fields were persisted.
+  - The owner independently verified the final `tally_outbound_operations` row via read-only Staging SQL. (By implementation in Migration 017, `reconcile_tally_outbound_dead_letter` also inserts/updates the `payment` row in `public.source_mappings` and appends a `succeeded` row in `public.tally_outbound_attempts`.)
+
+## Local CLI fix (`reconcile-dead-letter`)
+
+- `tally-sync-agent/app/main.py` previously contained a premature duplicate `reconcile-dead-letter` dispatch block before `outbound_worker = OutboundReceiptWorker(...)` initialization (causing `UnboundLocalError`).
+- Removed the premature dispatch block so `reconcile-dead-letter` runs after `outbound_worker` initialization (local agent fix only; not an Edge Function deployment).
+- Added regression test `test_cli_reconcile_dead_letter_initializes_outbound_worker_cleanly` in `tally-sync-agent/tests/test_outbound_receipt.py`.
+
+## Validation & scope summary
+
+- **Rerun after local CLI fix**:
+  - Python unit tests (`python -m unittest discover -s tests -v`): **60/60 passed** (`0.983s`, exit `0`).
+  - `git diff --check`: **passed** (exit `0`).
+- **Earlier pre-deployment checks (not rerun during this doc pass)**:
+  - Node Edge tests (`tallyOutbound.test.ts`, `tallySyncP0.test.ts`): **51/51 passed** (exit `0`).
+  - `deno check` (`tally-outbound/index.ts`, `tally-sync/index.ts`, `_shared/agentAuth.ts`) and `npx tsc --noEmit`: **passed** (exit `0`).
+  - Disposable PostgreSQL 17 sequential replay (`000`--`017`) + idempotent re-application of Migration 017 + SQL regression suites `008`, `011`, `012`, `013`, `014`, `015`, `016`, `017`: **all passed** (exit `0`).
+- **Reconciliation safety**: Verified the corrected Receipt voucher via read-only Tally lookup before invoking `reconcile_dead_letter`; `reconcile-dead-letter` never creates vouchers or runs the normal outbound worker. Production untouched; no Git commit or push performed.
+
+## Implemented outbound scope & remaining work
+
+- **Implemented outbound scope**:
+  - RecoverFlow payment → Tally Receipt Voucher (`tally-outbound` + `OutboundReceiptWorker`).
+  - Controlled dead-letter reconciliation of an existing verified Receipt voucher (`reconcile_tally_outbound_dead_letter` + `reconcile-dead-letter`).
+- **Not implemented**: Customer creation in Tally, invoice creation/update in Tally, payment reversal in Tally, general-purpose voucher export, or other outbound CRUD operations.
+- **Remaining work / unverified items**:
+  - Live end-to-end ambiguous-timeout / ack-failure recovery (`claim` → `begin_export` → timeout/ack failure → lease recovery → lookup → `ack`) remains unverified against live Staging/TallyPrime.
+  - Full Staging clean end-to-end outbound Receipt test for a newly created invoice/payment post-M016 (`tally_bill_ref` captured by inbound sync) and Production readiness/deployment remain pending explicit owner authorization.
+
+------------------------------------------------------------------------
+
+# 18. Targeted Inbound Sales Voucher Sync & Staging Verification (2026-12-29)
+
+> **Current status note (2026-12-29):** This section records the latest verified Staging state and supersedes any conflicting historical status statements in earlier sections, while preserving the historical incident and checkpoint records above.
+
+## A. Current Staging deployment (`oxmxzisoysquoabnvlwu`)
+
+- **Staging project**: `oxmxzisoysquoabnvlwu` (`recover-flow-staging`).
+- **Migrations**: `000`--`017` applied (all 18 migrations in parity; zero local-only migrations).
+- **Edge Functions**:
+  - `tally-pair`: `ACTIVE` v3 (`verify_jwt: false`).
+  - `tally-sync`: `ACTIVE` v4 (`verify_jwt: false`).
+  - `tally-outbound`: `ACTIVE` v5 (`verify_jwt: false`).
+- **Production (`xboxpmihpscndexsxytq`)**: untouched.
+
+## B. Outbound dead-letter reconciliation status
+
+- The specifically authorized dead-letter operation `3581ff44-3b73-4120-b468-06448cb4237e` was successfully reconciled (`status = 'succeeded'`).
+- **Tally voucher**: Receipt Voucher No. `3`, `MASTERID` `6` — existing voucher was corrected in place (not recreated) with bill allocation `Agst Ref` → `RF-TEST-INV-001` and passed read-back verification evidence.
+- **Authorization consumed**: This one-time authorization is consumed; do not retry or repeat `3581ff44-3b73-4120-b468-06448cb4237e`. This record does not imply that any other dead-letter operations are reconciled.
+
+## C. Targeted inbound Sales Voucher sync (`sync-sales-voucher`)
+
+- **Command**:
+  ```powershell
+  python -m app.main --config config.staging.json sync-sales-voucher --voucher-guid "<TALLY_SALES_VOUCHER_GUID>"
+  ```
+- **Implementation files**: `tally-sync-agent/app/data_extractor.py`, `tally-sync-agent/app/sync_engine.py`, `tally-sync-agent/app/main.py`, and `tally-sync-agent/tests/test_targeted_sales_sync.py`.
+- **Safety properties**:
+  - Imports **exactly one** identified Tally Sales Voucher (by `GUID`) without altering `sync-once`.
+  - Validates backend company binding and active Tally company/voucher ownership (failing closed on missing, ambiguous, or cross-company vouchers, or missing/ambiguous `New Ref` `tally_bill_ref`).
+  - Resolves/creates only the single customer ledger required by the voucher, using existing `source_mappings`, `source_hash`, manual-edit, and idempotency safeguards.
+  - Does **not** import Receipt Vouchers or payments.
+  - Does **not** perform company-wide `reconcile_customer_balances` or `reconcile_missing`.
+  - Does **not** replay unrelated `pending_batches` or advance regular full-sync checkpoints (`checkpoint=None`).
+
+## D. Successful Staging targeted inbound test (`2026-12-29`)
+
+- **Tally Sales Voucher (`RecoverFlow Test`, `4d846d77-d006-48ca-9e0c-d6835b048b6c`)**:
+  - Voucher No. `4`, GUID `4d846d77-d006-48ca-9e0c-d6835b048b6c-00000007`.
+  - Customer: `RF Test Customer 1`, Amount: ₹1.00, Bill allocation: `New Ref` → `RF-TEST-INBOUND-003`.
+- **RecoverFlow invoice (`tpTraders`, `11d0760e-eda2-40c0-9fad-4e88a856672d`)**:
+  - Invoice ID: `2ce110a5-8661-454d-ab56-ef1e2d426c9d`, Invoice number: `4`.
+  - Total: ₹1.00, Paid: ₹0.00, Outstanding: ₹1.00, Status: `unpaid`.
+  - `tally_bill_ref`: `RF-TEST-INBOUND-003`.
+- **Customer**:
+  - ID: `5d684ed9-5438-4eb1-aecc-39de307def44` (`RF Test Customer 1`); existing customer reused, no duplicate created.
+- **Sync log**:
+  - ID: `ab770314-f74a-4ead-8075-77ac793ebe17`.
+  - Records processed: `2`, Created: `1`, Updated: `0`, Failed: `0`.
+  - Database `sync_logs.status`: `partial` (expected for the targeted path to omit company-wide `reconcile_customer_balances`); CLI command result: `completed` (`exit 0`).
+- **Payment isolation**:
+  - No `payment_allocations` linked to invoice `2ce110a5-8661-454d-ab56-ef1e2d426c9d`.
+  - Recent `payments` query returned no rows.
+
+## E. Tests & remaining limitations
+
+- **Targeted tests (`tests.test_targeted_sales_sync`)**: **7/7 passed** (`0.569s`, exit `0`).
+- **Full Python test suite (`python -m unittest discover -s tests -v`)**: **67/67 passed** (`1.512s`, exit `0`).
+- **Local checkpoint state**: `agent_state.staging.db` checkpoint rows unchanged (`2026-12-19`), `pending_batches = 0`.
+- **Connection state**: `integration_connections.status` remains `reconciliation_required`.
+- **Remaining limitation**: Live Tally `$Guid` filter evaluation remains not independently verified against multi-voucher edge cases beyond the single-voucher test run (Python exact-match + count check backstops it).
+- **Production**: No Production changes.
+
+------------------------------------------------------------------------
+
+# 19. Inbound Tally Bill-Reference Allocation Correction & Isolated Incremental Test Setup (2026-12-30)
+
+## Inbound Tally bill-reference allocation correction
+
+- **Root cause**: `transform_receipt_voucher()` emitted the Tally bill reference (e.g., `RF-INC-INV-001`) in `allocations[].invoice_number`, while `supabase/functions/tally-sync/index.ts` (`resolveAllocs`) previously resolved allocations only against `invoices.invoice_number` (e.g., `1`).
+- **Schema**: `public.source_mappings.tally_bill_ref` already exists from Migration 016; no new SQL migration was needed.
+- **Implementation**:
+  - `supabase/functions/tally-sync/syncLogic.ts`: Extended `planReceiptAllocationResolution()` with an optional `invoicesByLowerBillRef` index so `Agst Ref` bill references resolve via `tally_bill_ref` first and fail closed on `null` (ambiguous `tally_bill_ref`).
+  - `supabase/functions/tally-sync/index.ts`: Updated `resolveAllocs()` to query `public.source_mappings` scoped to `(business_id, connection_id, external_company_id, entity_type = 'invoice')` and use `tally_bill_ref` for authoritative receipt allocation matching.
+  - Ambiguous `tally_bill_ref` values fail closed (`invoice_not_found` / unallocated + `missing_bill_details`).
+  - Invoices that have an authoritative `tally_bill_ref` are excluded from `invoicesByLowerNum` so they cannot be silently substituted through a coincidental `invoice_number` match.
+  - Legacy/manual invoices without a `tally_bill_ref` retain the existing `invoice_number` fallback behavior.
+  - Missing due-date information remains `NULL` (`due_date_status = 'missing'`); no due date is invented.
+- **Changed files**:
+  - `supabase/functions/tally-sync/syncLogic.ts`
+  - `supabase/functions/tally-sync/index.ts`
+  - `src/lib/edge/__tests__/tallySyncP0.test.ts`
+  - `tally-sync-agent/tests/test_tally_agent.py`
+
+## Local verification results (verified before Staging `tally-sync` deployment)
+
+- Node Edge tests (`node --test src/lib/edge/__tests__/tallySyncP0.test.ts`): **35/35 passed** (`exit 0`).
+- `deno check supabase/functions/tally-sync/index.ts supabase/functions/tally-sync/syncLogic.ts`: **passed** (`exit 0`).
+- `npx tsc --noEmit`: **passed** (`exit 0`).
+- Python tests (`python -m unittest discover -s tests -v`): **68/68 passed** (`exit 0`).
+- `git diff --check`: **passed** (`exit 0`).
+
+## Isolated Tally incremental test setup (`RecoverFlow Incrremental Test`)
+
+- **Company**: `RecoverFlow Incrremental Test` (`35ca8353-db28-48f6-9e3e-eba6315b5bfe`).
+- **Business ID**: `a6d62442-0abc-4581-b34d-ceea943690eb`.
+- **Connection ID**: `11a2a77d-34ec-4594-8a85-a92360ad533a`.
+- **Agent ID**: `790dd165-3083-4c43-b57f-617082c200a2`.
+- **Local config**: `tally-sync-agent/config.staging.isolated.json` (SQLite state: `agent_state.staging.isolated.db`).
+- **Four Tally test records created & verified read-only**:
+  - Customer: `RF Incremental Test Customer 001` (`35ca8353-db28-48f6-9e3e-eba6315b5bfe-000000ce`)
+  - Sales ledger: `RF Incremental Test Sales` (`35ca8353-db28-48f6-9e3e-eba6315b5bfe-000000cf`)
+  - Sales voucher No. `1` (`35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000001`), `2026-12-01`, ₹1,000, `New Ref` → `RF-INC-INV-001`
+  - Receipt voucher No. `1` (`35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000002`), `2026-12-01`, ₹1,000, `Agst Ref` → `RF-INC-INV-001`
+- **Sync status**: The first isolated incremental sync (`f3372eca-c86a-473b-a839-8c756eb6f235`) completed with `0` records before dataset creation. No sync has been run against these four records yet at that checkpoint (see the live verification below).
+
+## Live isolated Staging incremental-sync verification (2026-12-30)
+
+- **Isolated Staging environment**:
+  - Staging project ref: `oxmxzisoysquoabnvlwu` (`tally-sync` ACTIVE **v5**, `verify_jwt: false`).
+  - Tally company: `RecoverFlow Incrremental Test` (`35ca8353-db28-48f6-9e3e-eba6315b5bfe`).
+  - Business ID: `a6d62442-0abc-4581-b34d-ceea943690eb`.
+  - Connection ID: `11a2a77d-34ec-4594-8a85-a92360ad533a`.
+  - Agent ID: `790dd165-3083-4c43-b57f-617082c200a2`.
+  - Config: `tally-sync-agent/config.staging.isolated.json` (isolated agent state: `agent_state.staging.isolated.db`).
+- **Sync execution**:
+  - Sync log ID: `72701d12-6eea-41c5-88c0-c5c289d29235`.
+  - Ledgers: `1` processed, `1` created, `0` failed.
+  - Sales vouchers: `1` processed, `1` created, `0` failed.
+  - Receipt vouchers: `1` processed, `1` created, `0` failed.
+  - Pending replay: `0` processed, `0` failed.
+  - `reconciliation_failed`: `false`.
+  - Overall status: `completed`.
+- **RecoverFlow UI verification (two screenshots on 2026-12-30)**:
+  - Customer `RF Incremental Test Customer 001` appears in Payment Settlements.
+  - Invoice `1` appears in Invoice Management for `RF Incremental Test Customer 001`: Total ₹1,000, Paid ₹1,000, Outstanding ₹0, Status `Paid`.
+  - Payment appears with mode `Cash`, reference `1`, amount ₹1,000.
+  - The UI confirms the payment is reflected against Invoice `1` and the invoice is fully settled.
+  - **Qualification**: The UI screenshots do not independently establish the underlying `source_mappings` row or database `unallocated_amount` (those columns were not directly queried in this verification). Invoice `1` displays `Missing Due Date` because the Tally source did not provide a due date; this did not prevent settlement.
+- **Safety boundaries**:
+  - Do not touch the old `RecoverFlow Test` business (`tpTraders`) or its historical reconciliation data.
+  - Do not modify or recreate the isolated test records, and do not run another sync merely for verification.
+  - No outbound sync was tested as part of this milestone.
+  - Production (`xboxpmihpscndexsxytq`) remains untouched; no migrations, deployments, commits, or pushes are authorized by this documentation update.
+
+## Tally incremental voucher date-filtering fix (2026-12-30, local)
+
+- **Root cause**: `TallyDataExtractor.fetch_vouchers()` in `tally-sync-agent/app/data_extractor.py` previously sent `<SVFROMDATE>` / `<SVTODATE>` without a `$Date` condition in `RecoverFlowVchFilter`, which TallyPrime ignored on `TYPE=Collection` `Voucher` queries and returned historical vouchers older than `from_date`.
+- **Implemented fix (`tally-sync-agent/app/data_extractor.py`)**:
+  - Validated `from_date` and `to_date` via `normalize_tally_date()` (`_normalize_date_bound()`, raising `ValueError` on invalid non-empty date bounds).
+  - Added TDL `$Date >= $$Date:"YYYYMMDD"` (for `from_date`) and `$Date <= $$Date:"YYYYMMDD"` (for `to_date`) to `RecoverFlowVchFilter` alongside `<SVFROMDATE>` / `<SVTODATE>`.
+  - Added fail-closed Python-side `_filter_vouchers_by_date()` for both XML and JSON protocols when `from_date` or `to_date` is set (excluding missing/malformed voucher dates when bounded, while preserving unfiltered behavior when both bounds are `None`).
+- **Tests & live read-only verification**:
+  - Added `TestFetchVouchersDateFiltering` (4 tests) in `tally-sync-agent/tests/test_tally_agent.py`.
+  - `python -m unittest tests.test_tally_agent -v` and `python -m unittest discover -s tests -v`: **72/72 passed** (`exit 0`).
+  - `git diff --check`: **passed** (`exit 0`).
+  - Live read-only TallyPrime check (`RecoverFlow Incrremental Test`, `config.staging.isolated.json`): `fetch_vouchers("Sales", from_date=None)` returned `[('', ''), ('2', '20260401'), ('1', '20261201')]`; `from_date="20261201"` returned `[('1', '20261201')]`; `from_date="20261223"` returned `[]`.
+
+------------------------------------------------------------------------
+
+# 20. Clean Tally Outbound Receipt & Persisted Payments UI Verification (2026-12-31)
+
+> **Current status note (2026-12-31):** This section records the latest verified Staging outbound receipt test and Payments UI enhancement, and supersedes conflicting older status statements (such as earlier notes that a clean post-M016 outbound receipt test remained pending), while preserving all historical records above.
+
+## A. Completed clean Staging outbound Receipt test
+
+- **Staging environment**:
+  - Staging project: `oxmxzisoysquoabnvlwu` (`recover-flow-staging`)
+  - Business ID: `a6d62442-0abc-4581-b34d-ceea943690eb` (`ninadTrader`)
+  - Tally company: `RecoverFlow Incrremental Test` (`35ca8353-db28-48f6-9e3e-eba6315b5bfe`)
+  - Connection ID: `11a2a77d-34ec-4594-8a85-a92360ad533a`
+  - Agent ID: `790dd165-3083-4c43-b57f-617082c200a2`
+- **Test transaction**:
+  - Payment ID: `2083f59e-874e-486f-aea5-6f82a80ebb7a`
+  - Outbound operation ID: `6336aa7a-5687-42be-a4ec-88e3fcba03c8`
+  - Invoice: Invoice `3` (`tally_bill_ref`: `RF-INC-INV-003`)
+  - Customer: `RF Incremental Test Customer 001`
+  - Amount: `₹2,000`
+  - Date: `31 December 2026`
+  - Payment method: `Cash`
+  - RecoverFlow reference: `RF-OUT-TEST-003`
+- **Outbound worker execution**:
+  - Command:
+    ```powershell
+    python -m app.main --config config.staging.isolated.json push-outbound-once --limit 1
+    ```
+  - Reported result: `claimed: 1`, `succeeded: 1`, `skipped: 0`, `failed: 0`, `conflicts: 0`, `ambiguous: 0`, `errors: none`.
+- **TallyPrime verification**:
+  - Receipt Voucher No. `3` created in `RecoverFlow Incrremental Test`.
+  - Customer (`RF Incremental Test Customer 001`) and `Cash` ledger matched.
+  - Amount: `₹2,000` receipt.
+  - Bill allocation: `Agst Ref → RF-INC-INV-003`, bill balance `₹0.00 Cr`.
+  - Reference `RF-OUT-TEST-003` and idempotency marker `[RF-KEY:...]` present.
+- **Read-only Staging backend audit**:
+  - Confirmed persisted `public.tally_outbound_operations.status = 'succeeded'` on `6336aa7a-5687-42be-a4ec-88e3fcba03c8`.
+  - Confirmed populated `completed_at` and `verified_at` timestamps, matching `public.source_mappings` (`entity_type = 'payment'`) record, and complete `public.tally_outbound_attempts` history (`enqueued` → `claimed` → `verifying` → `succeeded`).
+
+## B. Persisted Tally outbound status in Payments UI
+
+- **Files**:
+  - `src/lib/tally/outboundPaymentStatus.ts`
+  - `src/pages/Payments.tsx`
+  - `src/lib/edge/__tests__/outboundPaymentStatus.test.ts`
+  - `src/types/database.ts` (`TallyOutboundOperationSummary` / `TallyOutboundOperationStatus`)
+- **Implemented behavior**:
+  - Fetches persisted `tally_outbound_operations` for the current business alongside `integration_connections` using the authenticated Supabase client.
+  - Associates operations with the selected Tally connection and bound `external_company_id` (without letting an older `succeeded` operation on another connection/company override a newer operation).
+  - Displays persisted operation status after page refresh, including the Tally voucher number for `succeeded` operations (`Synced to Tally · Voucher #<n>`).
+  - Hides `Push to Tally` whenever an operation already exists for the payment.
+  - Fails closed (hides `Push to Tally` and shows a non-destructive unavailable state) if the status or connection query fails or is loading.
+  - Mirrors Migration 013's Tally connection selection ordering (`tallyprime` before `tally`, then lowest `id`) and readiness checks (`status` in `('connected', 'syncing', 'sync_failed', 'reconciliation_required')` and non-empty `external_company_id`), without skipping an unusable first-selected connection in favor of a second connection.
+  - Invalidates stale asynchronous fetches by incrementing `fetchRequestIdRef.current` at the start of `fetchData()` before the `!currentBusiness` early return.
+- **Previous validation run results** *(attributed to the validation run immediately preceding this HANDOFF update; not rerun during this documentation edit)*:
+  - `node --test src/lib/edge/__tests__/outboundPaymentStatus.test.ts`: **6/6 passed** (`exit 0`).
+  - `npx tsc --noEmit`: **passed** (`exit 0`).
+  - `npm run build:staging`: **passed** (`exit 0`).
+  - `git diff --check`: **passed** (`exit 0`).
+
+## C. Visual Staging UI verification
+
+- **Browser screenshot verification**:
+  - Date: `31/12/2026`
+  - Customer: `RF Incremental Test Customer 001`
+  - Invoice: `3`
+  - Reference: `RF-OUT-TEST-003`
+  - Amount: `₹2,000`
+  - Status displayed: `Synced to Tally · Voucher #3`
+  - Other eligible payments without outbound operations continued to display `Push to Tally`.
+- **Refresh behavior**: Polling and realtime subscriptions are not implemented; outbound status refreshes through the existing `fetchData()` / page reload and after `enqueue_tally_outbound_payment`.
+
+## D. Milestone conclusion & boundaries
+
+- **First clean outbound receipt milestone**:
+  - **Backend**: `PASS`
+  - **TallyPrime**: `PASS`
+  - **RecoverFlow Payments UI**: `PASS`
+- **Out-of-scope operations**: Customer creation in Tally, invoice creation/update in Tally, payment reversal in Tally, and general-purpose voucher export remain outside the implemented scope.
+- **Deployment & Git boundaries**:
+  - Production (`xboxpmihpscndexsxytq`) remains untouched.
+  - No migration or Edge Function deployment was performed as part of this frontend enhancement (and no Migration 018 deployment state is inferred from historical records).
+  - No Git commit or push has been performed; all uncommitted working-tree changes remain preserved.
+
+------------------------------------------------------------------------
+
+# 21. Outbound Customer Synchronization (Local Implementation, 2026-12-31)
+
+> **Status note (2026-12-31):** Implemented and tested **locally only**. Migration 019 and the updated `tally-outbound` / `tally-sync` Edge Functions have **not** been deployed to Staging (`oxmxzisoysquoabnvlwu`) or Production (`xboxpmihpscndexsxytq`), and end-to-end live TallyPrime customer ledger creation has **not** been executed yet.
+
+## A. Migration 019 & Database Changes (Local-only)
+
+- **Migration**: `supabase/migrations/20261231000019_tally_outbound_customers.sql`
+- **SQL test**: `supabase/tests/migration019_tally_outbound_customers.sql`
+- **Schema & RPC changes**:
+  - Generalized `public.tally_outbound_operations` and `public.tally_outbound_attempts` to make `payment_id` nullable, add `customer_id UUID REFERENCES public.customers(id)`, add `tally_ledger_guid` and `tally_ledger_name`, extend `operation_type CHECK` to `('create_receipt_voucher', 'create_customer_ledger')`, enforce entity-target `CHECK` constraints, and replace `idx_tally_outbound_ops_payment_company_unique` with partial unique indexes for `payment_id IS NOT NULL` and `customer_id IS NOT NULL`.
+  - Added `private.build_tally_outbound_customer_snapshot(...)` and `public.enqueue_tally_outbound_customer(p_customer_id UUID)` (`rf-cust-<customer_id>-<connection_id>` idempotency key, entitlement guard, active connection/company checks, `source_mappings` duplicate guard).
+  - Extended `claim_tally_outbound_operations`, `begin_tally_outbound_export`, `ack_tally_outbound_operation` (preserving the 10-arg signature and writing `source_mappings` `entity_type = 'customer'` atomically), and `fail_tally_outbound_operation` while keeping `create_receipt_voucher` 100% backward-compatible.
+  - Hardened `validate_source_mapping_ownership()` for non-`tally` customer mappings outside `service_role` sync.
+
+## B. Edge Functions, Python Agent & Customers UI (Local-only)
+
+- **Edge Functions**:
+  - `supabase/functions/tally-outbound/index.ts`: Extended `ack_operation` to accept `tally_ledger_guid` / `tally_ledger_name` alongside `tally_voucher_guid` / `tally_voucher_number`.
+  - `supabase/functions/tally-sync/index.ts`: Added an inbound/outbound race guard skipping name/GSTIN adoption of a `manual`/`excel`/`csv` customer while an active `create_customer_ledger` operation exists for that customer/connection/company.
+- **Python Agent**:
+  - `tally-sync-agent/app/outbound_xml.py`: Added `format_customer_correlation_marker()`, `validate_customer_snapshot()`, `build_customer_ledger_import_xml()` (`NAME`, `PARENT = Sundry Debtors`, `LEDGERMOBILE`, optional `EMAIL`, `NARRATION` marker `[RF-CUST-KEY:...]`), `build_find_ledger_by_marker_xml()` (`$Narration Containing`), `parse_ledger_marker_lookup_xml()`, and `verify_customer_ledger()`.
+  - `tally-sync-agent/app/tally_client.py`: Added `import_customer_ledger()` and `find_customer_ledger_by_marker()`.
+  - `tally-sync-agent/app/outbound_worker.py`: Added `_lookup_and_ack_existing_customer()` and `_process_customer_operation()` with pre-export `fetch_ledger_by_name()` collision guard and marker-based ambiguous-timeout recovery.
+- **Frontend**:
+  - `src/types/database.ts`, `src/lib/tally/outboundCustomerStatus.ts`, `src/pages/Customers.tsx`: Added connection/company-scoped persisted customer outbound status, `source_mappings` link status, fail-closed loading/error handling, stale-request invalidation, and **Push to Tally** action.
+
+## C. Local Validation Results (Not Deployed / Not Live-Verified)
+
+- **Migration 019 corrections applied locally**:
+  - Fixed the outsider authorization test false-positive in `supabase/tests/migration019_tally_outbound_customers.sql` using a `v_outsider_blocked` boolean flag (preventing `EXCEPTION WHEN OTHERS` from swallowing its own assertion).
+  - Tightened `tally_outbound_attempts_entity_target_check` in `supabase/migrations/20261231000019_tally_outbound_customers.sql` to enforce exactly one target (`(payment_id IS NOT NULL AND customer_id IS NULL) OR (customer_id IS NOT NULL AND payment_id IS NULL)`), with SQL tests covering all 4 cases.
+  - Strengthened Tally customer read-back verification in `tally-sync-agent/app/outbound_xml.py` (`_normalize_phone_for_compare`, `_normalize_email_for_compare`, `verify_customer_ledger`).
+  - Added customer regression tests in `tally-sync-agent/tests/test_outbound_customer.py`, including phone/email match & mismatch, missing optional email, missing required phone, missing/incorrect marker, incorrect parent group, and `CREATED=0, ALTERED=1` imports without verified markers.
+- **Exact local validation results**:
+  - Disposable PostgreSQL 17 replay (`000`–`019`): **PASS**
+  - Migration 013 (`supabase/tests/migration013_tally_outbound_receipts.sql`): **PASS** (`exit 0`)
+  - Migration 014 (`supabase/tests/migration014_tally_outbound_staging_allowlist.sql`): **PASS** (`exit 0`)
+  - Migration 015 (`supabase/tests/migration015_tally_outbound_service_role_entitlement.sql`): **PASS** (`exit 0`)
+  - Migration 016 (`supabase/tests/migration016_tally_bill_ref_capture.sql`): **PASS** (`exit 0`)
+  - Migration 017 (`supabase/tests/migration017_tally_outbound_dead_letter_reconciliation.sql`): **PASS (3/3 independent runs, `exit 0`)** after test-only fixture fix:
+    - *Root cause*: Both `v_op_id` and `v_op_inelig` were enqueued in the same transaction (`created_at = pg_catalog.now()`), causing `claim_tally_outbound_operations(..., limit=1)` (`ORDER BY created_at ASC, id ASC`) to break ties nondeterministically by random `gen_random_uuid()`. (Disposable Postgres 17 harness also requires `CREATE ROLE service_role NOLOGIN BYPASSRLS;` to match Supabase's `service_role` role.)
+    - *Test-only correction*: Updated `supabase/tests/migration017_tally_outbound_dead_letter_reconciliation.sql` after `RESET ROLE;` to offset `v_op_inelig.created_at` by `+ interval '1 millisecond'` scoped by `id = v_op_inelig AND business_id = v_biz_id`. No migration or application code was changed.
+    - *Independent runs (fresh disposable `postgres:17`, `000`–`019` replayed)*: `M017_RUN_1 EXIT=0`, `M017_RUN_2 EXIT=0`, `M017_RUN_3 EXIT=0`.
+  - Migration 018 (`supabase/tests/migration018_tally_connection_status_refresh.sql`): **PASS** (`exit 0`)
+  - Migration 019 (`supabase/tests/migration019_tally_outbound_customers.sql`): **PASS** (`exit 0`)
+  - Python `unittest` discovery (`python -m unittest discover -s tests -v`): **PASS** (`exit 0`)
+  - Deno checks (`deno check supabase/functions/tally-outbound/index.ts supabase/functions/tally-sync/index.ts`): **PASS** (`exit 0`)
+  - Node tests (`node --test src/lib/edge/__tests__/outboundCustomerStatus.test.ts src/lib/edge/__tests__/outboundPaymentStatus.test.ts src/lib/edge/__tests__/tallyOutbound.test.ts src/lib/edge/__tests__/tallySyncP0.test.ts`): **63/63 PASS** (`exit 0`)
+  - `npx tsc --noEmit`: **PASS** (`exit 0`)
+  - `npm run build:staging`: **PASS** (`exit 0`)
+  - `git diff --check`: **PASS** (`exit 0`)
+- **Deployment status (separate from Section 20's verified payment-to-Receipt-Voucher milestone)**:
+  - Migration 019 has **NOT** been applied to Staging (`oxmxzisoysquoabnvlwu`).
+  - Edge Functions (`tally-outbound`, `tally-sync`) have **NOT** been deployed as part of this correction pass.
+  - Production (`xboxpmihpscndexsxytq`) has **NOT** been touched.
+  - No live Tally customer import was performed (customer outbound synchronization is **not** live or Staging-verified).
+  - No Git commit or push was performed.
+- **Unsupported / excluded Tally fields**: `billing_address`, `gstin`, `credit_limit`, and `payment_terms_days` remain excluded from Milestone 1 outbound customer XML pending verified TallyPrime write-side XML structure.
+
+## D. Next Steps
+
+1. Review the final Git diff and working tree.
+2. Keep Migration 019 local until ready for deployment.
+3. Prepare a separate Staging deployment plan (`oxmxzisoysquoabnvlwu`) with explicit owner authorization.

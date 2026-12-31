@@ -103,13 +103,13 @@ BEGIN
     (v_biz_other, v_conn_other, 'CO-OTHER', 'Bank Transfer', 'Bank B');
 
   INSERT INTO public.source_mappings (
-    business_id, connection_id, entity_type, external_company_id, external_id, external_reference, internal_record_id
+    business_id, connection_id, entity_type, external_company_id, external_id, external_reference, tally_bill_ref, internal_record_id
   )
   VALUES
-    (v_biz_allowed, v_conn_allowed, 'customer', 'CO-ALLOWED', 'LED-A', 'Cust Allowed', v_cust_allowed),
-    (v_biz_allowed, v_conn_allowed, 'invoice', 'CO-ALLOWED', 'EXT-INV-A', 'INV-A-1', v_inv_allowed),
-    (v_biz_other, v_conn_other, 'customer', 'CO-OTHER', 'LED-B', 'Cust Other', v_cust_other),
-    (v_biz_other, v_conn_other, 'invoice', 'CO-OTHER', 'EXT-INV-B', 'INV-B-1', v_inv_other);
+    (v_biz_allowed, v_conn_allowed, 'customer', 'CO-ALLOWED', 'LED-A', 'Cust Allowed', NULL, v_cust_allowed),
+    (v_biz_allowed, v_conn_allowed, 'invoice', 'CO-ALLOWED', 'EXT-INV-A', 'INV-A-1', 'INV-A-1', v_inv_allowed),
+    (v_biz_other, v_conn_other, 'customer', 'CO-OTHER', 'LED-B', 'Cust Other', NULL, v_cust_other),
+    (v_biz_other, v_conn_other, 'invoice', 'CO-OTHER', 'EXT-INV-B', 'INV-B-1', 'INV-B-1', v_inv_other);
 
   PERFORM set_config('request.jwt.claim.role', '', true);
 

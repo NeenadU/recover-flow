@@ -357,3 +357,33 @@ class TallyClient:
         )
         root = self.request_xml(query_xml, operation="receipt voucher lookup")
         return parse_receipt_lookup_xml(root, remote_id=remote_id)
+
+    def import_customer_ledger(self, xml_payload: str) -> Dict[str, Any]:
+        """Submit a Customer Ledger Import Data XML envelope and parse Tally response tags."""
+        from .outbound_xml import parse_import_response_xml
+
+        raw = self.send_raw(xml_payload)
+        sanitized_raw = _sanitize_invalid_numeric_character_references(raw)
+        try:
+            root = ET.fromstring(sanitized_raw.strip())
+        except ET.ParseError as exc:
+            raise TallyProtocolError(
+                f"Invalid XML returned by TallyPrime during 'customer ledger import': {exc}"
+            ) from exc
+
+        return parse_import_response_xml(root)
+
+    def find_customer_ledger_by_marker(
+        self,
+        idempotency_key: str,
+        company_name: str = "",
+    ) -> list[Dict[str, Any]]:
+        """Query TallyPrime for existing Customer Ledger(s) matching deterministic NARRATION marker."""
+        from .outbound_xml import build_find_ledger_by_marker_xml, parse_ledger_marker_lookup_xml
+
+        query_xml = build_find_ledger_by_marker_xml(
+            idempotency_key=idempotency_key,
+            company_name=company_name or None,
+        )
+        root = self.request_xml(query_xml, operation="customer ledger marker lookup")
+        return parse_ledger_marker_lookup_xml(root, idempotency_key=idempotency_key)
