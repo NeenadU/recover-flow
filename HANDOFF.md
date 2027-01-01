@@ -1604,3 +1604,32 @@ repository remains the source of truth.
   - `TallyDataTransformer.transform_sales_voucher()` (`tally-sync-agent/app/data_transformer.py`) leaves `due_date = None`, `due_date_status = 'missing'`, and `due_date_source = 'missing'` when TallyPrime's `BILLDUE` and `BILLCREDITPERIOD` are both empty; it intentionally never falls back to `invoice_date` or customer `payment_terms_days`.
   - `hasReliableDueDate()`, `isInvoiceOverdue()`, `deriveCanonicalInvoiceStatus()`, `getInvoiceOverdueDays()` (`src/lib/formatters.ts`), and `FollowUps.tsx` / `Dashboard.tsx` / `Invoices.tsx` / `Reports.tsx` exclude `due_date_status = 'missing'` from overdue aging and reminders.
   - Confirmed as expected source-data behavior; no code change is needed.
+
+------------------------------------------------------------------------
+
+# 28. Phase 1G End-to-End Receipt Against Round-Trip Invoice (`PASS`, 2027-01-01)
+
+> **Status note (2027-01-01):** Full `Customer -> Invoice -> Receipt` round-trip verification **PASSED** on Staging (`oxmxzisoysquoabnvlwu`) and TallyPrime (`RecoverFlow Incrremental Test`). Production (`xboxpmihpscndexsxytq`) remains untouched.
+
+## A. Payment, Allocation & Invoice State
+
+- **Payment UUID**: `19d9e93e-a488-4fa1-ba52-de21069d0239` (`₹25.00`, `Cash`, `payment_date: 2027-01-01`, `RF Outbound Cust Test 001` `9f72fd78-e91d-426c-972a-e48691613e6d`).
+- **Payment allocation** (`7e892e62-cc82-4663-a634-68a294988941`): `allocated_amount = 25.00`, `invoice_id = 46f551c7-8f64-4e2c-b8d8-709ad0048a6c`, `source = 'manual'`.
+- **Invoice #4** (`46f551c7-8f64-4e2c-b8d8-709ad0048a6c`): `total_amount = 100.00`, `paid_amount = 25.00`, `outstanding_amount = 75.00`, `status = 'partially_paid'`.
+
+## B. Outbound Operation, Attempts & Source Mapping
+
+- **Outbound operation** (`bdbd7bc6-44c4-4711-80ca-383fafbb2c02`): `operation_type = 'create_receipt_voucher'`, `status = 'succeeded'`, `attempt_count = 1`, `tally_voucher_guid = '35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000008'`, `tally_voucher_master_id = '8'`, `tally_voucher_number = '4'`, `verified_at = completed_at = '2027-01-01 11:27:58.43161+00'`.
+- **Attempt history (`tally_outbound_attempts`)**:
+  1. `a4c621d0-36fd-42b3-bd15-8a580c8f53dc` — `enqueued` (`attempt_number = 0`)
+  2. `471903a6-1db2-43d2-87b3-7e8a2bebb161` — `claimed` (`attempt_number = 1`)
+  3. `56dc83b6-2804-4895-bf5d-2bd6afd08f5e` — `verifying` (`attempt_number = 1`, `requires_tally_lookup = true`)
+  4. `da5d653e-1c02-48cd-b04b-d87317285f62` — `succeeded` (`attempt_number = 1`, `created_in_tally = true`, `verified_in_tally = true`)
+- **Payment `source_mappings`** (`4b1426e5-486a-4ec1-9c5d-ec3e757942a4`): `entity_type = 'payment'`, `external_id = '35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000008'`, `external_reference = '4'`, `internal_record_id = '19d9e93e-a488-4fa1-ba52-de21069d0239'`.
+
+## C. TallyPrime & Record-Count Verification
+
+- **Tally Receipt Voucher #4** (`35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000008`, `master_id = '8'`): `amount = 25.00`, `cash_bank_ledger_name = 'Cash'`, `bill_allocations = [{tally_bill_ref: 'RF-CUST-ROUNDTRIP-001', bill_type: 'Agst Ref', amount: '25.00'}]`, `matched_by_correlation_marker = true`.
+- **Bill-wise outstanding (`RF-CUST-ROUNDTRIP-001`)**: `opening_amount = -100.00`, `outstanding_amount = -75.00`.
+- **Customer ledger balance (`RF Outbound Cust Test 001`)**: `closing_balance = -75.00` (`₹75.00 Dr`).
+- **Business record counts (`a6d62442-0abc-4581-b34d-ceea943690eb`)**: `customers_count = 6` (unchanged), `invoices_count = 9` (unchanged), `payments_count = 6` (+1), `unfinished_ops = 0`, `succeeded_receipts = 3` (+1), `succeeded_customers = 1` (unchanged). No duplicate or unrelated changes.
