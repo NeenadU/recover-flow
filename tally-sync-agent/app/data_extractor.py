@@ -2,7 +2,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
 from .data_transformer import normalize_tally_date
-from .tally_client import TallyClient
+from .tally_client import TallyClient, TallyProtocolError
 
 
 class TallyDataExtractor:
@@ -68,11 +68,15 @@ class TallyDataExtractor:
     def _is_customer_group(self, parent_group: str) -> bool:
         return parent_group.strip().lower() in self.customer_groups
 
-    def parse_ledgers_xml(self, root: ET.Element) -> List[Dict[str, Any]]:
+    def parse_ledgers_xml(
+        self,
+        root: ET.Element,
+        filter_customer_group: bool = True,
+    ) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         for elem in root.findall(".//LEDGER"):
             parent = (elem.findtext("PARENT") or "").strip()
-            if not self._is_customer_group(parent):
+            if filter_customer_group and not self._is_customer_group(parent):
                 continue
 
             name = (elem.get("NAME") or elem.findtext("NAME") or "").strip()
@@ -99,6 +103,7 @@ class TallyDataExtractor:
         self,
         ledger_name: str,
         company_name: Optional[str] = None,
+        filter_customer_group: bool = True,
     ) -> List[Dict[str, Any]]:
         clean_name = (ledger_name or "").strip()
         if not clean_name:
@@ -110,12 +115,25 @@ class TallyDataExtractor:
                 "ledger_name": clean_name,
                 "company": company_name,
             })
-            return [
-                row
-                for row in resp.get("ledgers", [])
-                if self._is_customer_group(str(row.get("parent", "")))
-                and str(row.get("name") or "").strip().lower() == clean_name.lower()
-            ]
+            if not isinstance(resp, dict) or not isinstance(resp.get("ledgers"), list):
+                raise TallyProtocolError("Malformed JSON ledger lookup response: missing 'ledgers' list")
+            matched: List[Dict[str, Any]] = []
+            for row in resp.get("ledgers", []):
+                if not isinstance(row, dict):
+                    raise TallyProtocolError(
+                        f"Malformed JSON ledger lookup response for '{clean_name}': ledger entry must be an object"
+                    )
+                raw_name = row.get("name")
+                row_name = raw_name.strip() if isinstance(raw_name, str) else str(raw_name or "").strip()
+                if not filter_customer_group and (not isinstance(raw_name, str) or not row_name):
+                    raise TallyProtocolError(
+                        f"Malformed JSON ledger lookup response for '{clean_name}': missing ledger name"
+                    )
+                if (not filter_customer_group or self._is_customer_group(str(row.get("parent", "")))) and (
+                    row_name.lower() == clean_name.lower()
+                ):
+                    matched.append(row)
+            return matched
 
         tdl_name = self._escape_xml_text(self._tdl_string_escape(clean_name))
         xml_req = f"""<ENVELOPE>
@@ -148,9 +166,18 @@ class TallyDataExtractor:
             xml_req,
             operation=f"targeted ledger extraction ({clean_name})",
         )
+        if root.find(".//COLLECTION") is None:
+            raise TallyProtocolError(
+                f"Malformed Tally ledger lookup response for '{clean_name}': missing COLLECTION element"
+            )
+        rows = self.parse_ledgers_xml(root, filter_customer_group=filter_customer_group)
+        if not filter_customer_group and any(not str(row.get("name") or "").strip() for row in rows):
+            raise TallyProtocolError(
+                f"Malformed Tally ledger lookup response for '{clean_name}': missing ledger name"
+            )
         return [
             row
-            for row in self.parse_ledgers_xml(root)
+            for row in rows
             if str(row.get("name") or "").strip().lower() == clean_name.lower()
         ]
 

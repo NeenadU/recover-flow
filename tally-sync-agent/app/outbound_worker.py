@@ -278,12 +278,14 @@ class OutboundReceiptWorker:
             if lookup_outcome != "not_found":
                 return lookup_outcome
 
-        # Pre-export name collision check: never silently adopt or alter an unrelated ledger.
+        # Pre-export name collision check across ALL Tally ledger groups:
+        # never silently adopt or alter an unrelated ledger (customer or non-customer).
         try:
             extractor = TallyDataExtractor(self.tally)
             existing_by_name = extractor.fetch_ledger_by_name(
                 validated["name"],
                 company_name=company_name or None,
+                filter_customer_group=False,
             )
             if existing_by_name:
                 self._safe_fail(
@@ -303,8 +305,14 @@ class OutboundReceiptWorker:
                 permanent=False,
             )
             return "ambiguous"
-        except (TallyCompanyUnavailableError, TallyProtocolError) as exc:
-            self._safe_fail(op_id, claim_token, "tally_lookup_error", str(exc), permanent=False)
+        except (TallyCompanyUnavailableError, TallyProtocolError, ValueError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "tally_lookup_error",
+                str(exc),
+                permanent=False,
+            )
             return "ambiguous"
 
         try:

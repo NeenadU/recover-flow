@@ -6,7 +6,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.config import AgentConfig
+from app.data_extractor import TallyDataExtractor
 from app.outbound_worker import OutboundReceiptWorker
+from app.tally_client import TallyConnectionError, TallyProtocolError
 from app.outbound_xml import (
     OutboundValidationError,
     build_customer_ledger_import_xml,
@@ -66,23 +68,45 @@ class _FakeApi:
 class _FakeTally:
     protocol = "xml"
 
-    def __init__(self, existing_by_name=None, marker_matches=None, import_res=None):
+    def __init__(
+        self,
+        existing_by_name=None,
+        marker_matches=None,
+        import_res=None,
+        lookup_error=None,
+        raw_single_ledger_xml=None,
+    ):
+        # existing_by_name may be list[str] (default Sundry Debtors) or list[tuple[name, parent]]
         self.existing_by_name = existing_by_name or []
         self.marker_matches = marker_matches or []
         self.import_res = import_res or {"created": 1, "errors": 0, "exceptions": 0, "line_error": None}
+        self.lookup_error = lookup_error
+        self.raw_single_ledger_xml = raw_single_ledger_xml
         self.imported_xmls = []
 
     def request_xml(self, xml_body, operation=""):
         if "RecoverFlowSingleLedger" in xml_body:
+            if self.lookup_error is not None:
+                raise self.lookup_error
+            if self.raw_single_ledger_xml is not None:
+                return ET.fromstring(self.raw_single_ledger_xml)
             if not self.existing_by_name:
                 return ET.fromstring("<ENVELOPE><BODY><DATA><COLLECTION></COLLECTION></DATA></BODY></ENVELOPE>")
-            return ET.fromstring(
-                f"""<ENVELOPE><BODY><DATA><COLLECTION>
-                <LEDGER NAME="{self.existing_by_name[0]}">
-                  <PARENT>Sundry Debtors</PARENT>
-                  <GUID>other-guid</GUID>
+            ledger_nodes = []
+            for idx, entry in enumerate(self.existing_by_name, start=1):
+                if isinstance(entry, tuple):
+                    lname, lparent = entry
+                else:
+                    lname, lparent = entry, "Sundry Debtors"
+                ledger_nodes.append(
+                    f"""<LEDGER NAME="{lname}">
+                  <PARENT>{lparent}</PARENT>
+                  <GUID>other-guid-{idx}</GUID>
                   <CLOSINGBALANCE>0</CLOSINGBALANCE>
-                </LEDGER></COLLECTION></DATA></BODY></ENVELOPE>"""
+                </LEDGER>"""
+                )
+            return ET.fromstring(
+                f"<ENVELOPE><BODY><DATA><COLLECTION>{''.join(ledger_nodes)}</COLLECTION></DATA></BODY></ENVELOPE>"
             )
         if "List of Companies" in xml_body or "ACTIVE_COMPANY" in xml_body or "Company" in xml_body:
             return ET.fromstring(
@@ -280,6 +304,216 @@ class TestOutboundCustomerLedger(unittest.TestCase):
         self.assertEqual(res["ambiguous"], 1)
         self.assertEqual(len(api_unmarked.acked), 0)
         self.assertEqual(api_unmarked.failed[0]["error_code"], "ledger_not_found_after_import")
+
+    def test_non_customer_group_collisions_block_import(self):
+        snap = _sample_customer_snapshot()
+        for parent_group in ("Sundry Creditors", "Bank Accounts", "Indirect Expenses"):
+            with self.subTest(parent_group=parent_group):
+                tally = _FakeTally(existing_by_name=[("RF Outbound Customer 1", parent_group)])
+                api = _FakeApi(
+                    ops=[{"operation_id": "op-nc", "claim_token": "tok-nc", "operation_type": "create_customer_ledger", "requires_tally_lookup": False}],
+                    gate_payload=snap,
+                )
+                worker = OutboundReceiptWorker(AgentConfig(bound_company_id="comp-guid-1", bound_company_name="Test Co"), tally, api)
+                res = worker.run_once(limit=1)
+                self.assertEqual(res["conflicts"], 1)
+                self.assertEqual(api.failed[0]["error_code"], "ledger_name_conflict")
+                self.assertTrue(api.failed[0]["permanent"])
+                self.assertEqual(len(tally.imported_xmls), 0)
+
+    def test_different_name_ledger_does_not_cause_false_collision(self):
+        snap = _sample_customer_snapshot()
+        marker = format_customer_correlation_marker(snap["idempotency_key"])
+        tally = _FakeTally(
+            existing_by_name=[("Different Customer Name", "Sundry Creditors")],
+            marker_matches=[
+                {
+                    "name": "RF Outbound Customer 1",
+                    "guid": "comp-guid-1-000000d9",
+                    "parent": "Sundry Debtors",
+                    "phone": "9876543210",
+                    "email": "cust1@example.com",
+                    "narration": marker,
+                    "matched_by_correlation_marker": True,
+                }
+            ],
+        )
+        api = _FakeApi(
+            ops=[{"operation_id": "op-diff", "claim_token": "tok-diff", "operation_type": "create_customer_ledger", "requires_tally_lookup": False}],
+            gate_payload=snap,
+        )
+        worker = OutboundReceiptWorker(AgentConfig(bound_company_id="comp-guid-1", bound_company_name="Test Co"), tally, api)
+        res = worker.run_once(limit=1)
+        self.assertEqual(res["succeeded"], 1)
+        self.assertEqual(len(tally.imported_xmls), 1)
+
+    def test_lookup_comm_failure_and_malformed_response_never_import(self):
+        snap = _sample_customer_snapshot()
+
+        # Communication failure -> ambiguous_timeout, no import
+        tally_conn = _FakeTally(lookup_error=TallyConnectionError("connection refused"))
+        api_conn = _FakeApi(
+            ops=[{"operation_id": "op-err", "claim_token": "tok-err", "operation_type": "create_customer_ledger", "requires_tally_lookup": False}],
+            gate_payload=snap,
+        )
+        worker_conn = OutboundReceiptWorker(AgentConfig(bound_company_id="comp-guid-1", bound_company_name="Test Co"), tally_conn, api_conn)
+        res_conn = worker_conn.run_once(limit=1)
+        self.assertEqual(res_conn["ambiguous"], 1)
+        self.assertEqual(api_conn.failed[0]["error_code"], "ambiguous_timeout")
+        self.assertFalse(api_conn.failed[0]["permanent"])
+        self.assertEqual(len(tally_conn.imported_xmls), 0)
+
+        # Malformed lookup response (missing COLLECTION) -> tally_lookup_error, no import
+        tally_bad = _FakeTally(raw_single_ledger_xml="<ENVELOPE><BODY></BODY></ENVELOPE>")
+        api_bad = _FakeApi(
+            ops=[{"operation_id": "op-bad", "claim_token": "tok-bad", "operation_type": "create_customer_ledger", "requires_tally_lookup": False}],
+            gate_payload=snap,
+        )
+        worker_bad = OutboundReceiptWorker(AgentConfig(bound_company_id="comp-guid-1", bound_company_name="Test Co"), tally_bad, api_bad)
+        res_bad = worker_bad.run_once(limit=1)
+        self.assertEqual(res_bad["ambiguous"], 1)
+        self.assertEqual(api_bad.failed[0]["error_code"], "tally_lookup_error")
+        self.assertFalse(api_bad.failed[0]["permanent"])
+        self.assertEqual(len(tally_bad.imported_xmls), 0)
+
+        # Protocol error during lookup -> tally_lookup_error, no import
+        tally_proto = _FakeTally(lookup_error=TallyProtocolError("malformed XML"))
+        api_proto = _FakeApi(
+            ops=[{"operation_id": "op-proto", "claim_token": "tok-proto", "operation_type": "create_customer_ledger", "requires_tally_lookup": False}],
+            gate_payload=snap,
+        )
+        worker_proto = OutboundReceiptWorker(AgentConfig(bound_company_id="comp-guid-1", bound_company_name="Test Co"), tally_proto, api_proto)
+        res_proto = worker_proto.run_once(limit=1)
+        self.assertEqual(res_proto["ambiguous"], 1)
+        self.assertEqual(api_proto.failed[0]["error_code"], "tally_lookup_error")
+        self.assertEqual(len(tally_proto.imported_xmls), 0)
+
+    def test_idempotent_recovery_with_requires_lookup_true(self):
+        snap = _sample_customer_snapshot()
+        marker = format_customer_correlation_marker(snap["idempotency_key"])
+        tally = _FakeTally(
+            marker_matches=[
+                {
+                    "name": "RF Outbound Customer 1",
+                    "guid": "comp-guid-1-000000d5",
+                    "parent": "Sundry Debtors",
+                    "phone": "9876543210",
+                    "email": "cust1@example.com",
+                    "narration": marker,
+                    "matched_by_correlation_marker": True,
+                }
+            ]
+        )
+        api = _FakeApi(
+            ops=[{"operation_id": "op-rec", "claim_token": "tok-rec", "operation_type": "create_customer_ledger", "requires_tally_lookup": True}],
+            gate_payload=snap,
+        )
+        worker = OutboundReceiptWorker(AgentConfig(bound_company_id="comp-guid-1", bound_company_name="Test Co"), tally, api)
+        res = worker.run_once(limit=1)
+        self.assertEqual(res["succeeded"], 1)
+        self.assertEqual(len(tally.imported_xmls), 0)
+        self.assertEqual(api.acked[0]["created_in_tally"], False)
+        self.assertEqual(api.acked[0]["tally_voucher_guid"], "comp-guid-1-000000d5")
+
+    def test_default_fetch_ledger_by_name_preserves_inbound_customer_group_filter(self):
+        tally = _FakeTally(existing_by_name=[("RF Outbound Customer 1", "Sundry Creditors")])
+        extractor = TallyDataExtractor(tally)
+        self.assertEqual(extractor.fetch_ledger_by_name("RF Outbound Customer 1"), [])
+        all_groups = extractor.fetch_ledger_by_name("RF Outbound Customer 1", filter_customer_group=False)
+        self.assertEqual(len(all_groups), 1)
+        self.assertEqual(all_groups[0]["parent"], "Sundry Creditors")
+
+    def test_unfiltered_xml_lookup_fails_closed_on_missing_ledger_name_and_has_no_group_filter(self):
+        captured_xml_requests = []
+        raw_missing_name_xml = (
+            "<ENVELOPE><BODY><DATA><COLLECTION>"
+            "<LEDGER><PARENT>Sundry Creditors</PARENT></LEDGER>"
+            "</COLLECTION></DATA></BODY></ENVELOPE>"
+        )
+        tally = _FakeTally(raw_single_ledger_xml=raw_missing_name_xml)
+        orig_request_xml = tally.request_xml
+
+        def _capturing_request_xml(xml_str: str, operation: str = "request"):
+            captured_xml_requests.append(xml_str)
+            return orig_request_xml(xml_str, operation=operation)
+
+        tally.request_xml = _capturing_request_xml
+        extractor = TallyDataExtractor(tally)
+
+        # Inbound default (filter_customer_group=True) preserves existing behavior.
+        self.assertEqual(extractor.fetch_ledger_by_name("RF Outbound Customer 1", company_name="Test Co"), [])
+
+        # Outbound collision lookup (filter_customer_group=False) fails closed.
+        with self.assertRaises(TallyProtocolError):
+            extractor.fetch_ledger_by_name(
+                "RF Outbound Customer 1",
+                company_name="Test Co",
+                filter_customer_group=False,
+            )
+
+        self.assertTrue(captured_xml_requests)
+        for req_xml in captured_xml_requests:
+            self.assertIn("RecoverFlowSingleLedgerFilter", req_xml)
+            self.assertIn('$Name = "RF Outbound Customer 1"', req_xml)
+            self.assertNotIn("Sundry Debtors", req_xml)
+            self.assertNotIn("$Parent", req_xml)
+
+        # Worker fails closed with tally_lookup_error and never imports.
+        snap = _sample_customer_snapshot()
+        api = _FakeApi(
+            ops=[{"operation_id": "op-xml-noname", "claim_token": "tok-xml-noname", "operation_type": "create_customer_ledger", "requires_tally_lookup": False}],
+            gate_payload=snap,
+        )
+        worker = OutboundReceiptWorker(AgentConfig(bound_company_id="comp-guid-1", bound_company_name="Test Co"), tally, api)
+        res = worker.run_once(limit=1)
+        self.assertEqual(res["ambiguous"], 1)
+        self.assertEqual(api.failed[0]["error_code"], "tally_lookup_error")
+        self.assertFalse(api.failed[0]["permanent"])
+        self.assertEqual(len(tally.imported_xmls), 0)
+
+    def test_unfiltered_json_lookup_fails_closed_on_malformed_entries(self):
+        class _FakeJsonTally:
+            protocol = "json"
+
+            def __init__(self, payload):
+                self.payload = payload
+                self.requests = []
+
+            def request_json(self, req):
+                self.requests.append(req)
+                return self.payload
+
+        # Valid non-customer entry: inbound skips it, outbound returns it, request has no group filter.
+        client_ok = _FakeJsonTally({"ledgers": [{"name": "RF Outbound Customer 1", "parent": "Sundry Creditors"}]})
+        ext_ok = TallyDataExtractor(client_ok)
+        self.assertEqual(ext_ok.fetch_ledger_by_name("RF Outbound Customer 1", company_name="Test Co"), [])
+        found = ext_ok.fetch_ledger_by_name("RF Outbound Customer 1", company_name="Test Co", filter_customer_group=False)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["parent"], "Sundry Creditors")
+        self.assertEqual(
+            client_ok.requests[-1],
+            {"request": "LedgerByName", "ledger_name": "RF Outbound Customer 1", "company": "Test Co"},
+        )
+
+        # Malformed individual entries fail closed on outbound lookup.
+        for bad_payload in (
+            {"ledgers": [None]},
+            {"ledgers": [{"parent": "Sundry Creditors"}]},
+            {"ledgers": [{"name": "   ", "parent": "Sundry Debtors"}]},
+            {"ledgers": [{"name": 123, "parent": "Sundry Debtors"}]},
+        ):
+            with self.subTest(bad_payload=bad_payload):
+                ext_bad = TallyDataExtractor(_FakeJsonTally(bad_payload))
+                with self.assertRaises(TallyProtocolError):
+                    ext_bad.fetch_ledger_by_name(
+                        "RF Outbound Customer 1",
+                        company_name="Test Co",
+                        filter_customer_group=False,
+                    )
+
+        # Inbound default preserves existing skip behavior on missing/blank name dicts.
+        ext_inbound = TallyDataExtractor(_FakeJsonTally({"ledgers": [{"parent": "Sundry Debtors"}, {"name": "   ", "parent": "Sundry Debtors"}]}))
+        self.assertEqual(ext_inbound.fetch_ledger_by_name("RF Outbound Customer 1", company_name="Test Co"), [])
 
 
 if __name__ == "__main__":
