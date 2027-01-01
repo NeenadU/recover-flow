@@ -164,12 +164,17 @@ Deno.serve(async (req: Request) => {
     if (action === 'claim_operations') {
       const limit = parseOptionalInt(body.limit, 5, 1, 25);
       const leaseSeconds = parseOptionalInt(body.lease_seconds, 120, 30, 600);
+      const salesEnabled = Deno.env.get('TALLY_OUTBOUND_SALES_ENABLED') === 'true';
+      const allowedOperationTypes = salesEnabled
+        ? ['create_receipt_voucher', 'create_customer_ledger', 'create_sales_voucher']
+        : ['create_receipt_voucher', 'create_customer_ledger'];
       const { data, error } = await supabaseAdmin.rpc('claim_tally_outbound_operations', {
         p_business_id: agent.business_id,
         p_connection_id: connection.id,
         p_agent_id: agent.id,
         p_limit: limit,
         p_lease_seconds: leaseSeconds,
+        p_allowed_operation_types: allowedOperationTypes,
       });
       if (error) return mapRpcErrorResponse(error);
       return jsonResponse(data ?? { operations: [], claimed_count: 0 });
@@ -212,6 +217,17 @@ Deno.serve(async (req: Request) => {
           400,
         );
       }
+      if (
+        body.verification_evidence !== undefined &&
+        body.verification_evidence !== null &&
+        (typeof body.verification_evidence !== 'object' || Array.isArray(body.verification_evidence))
+      ) {
+        return jsonResponse({ error: 'verification_evidence must be a JSON object.' }, 400);
+      }
+      const verificationEvidence =
+        body.verification_evidence && typeof body.verification_evidence === 'object' && !Array.isArray(body.verification_evidence)
+          ? body.verification_evidence
+          : null;
       const externalRef = isNonEmptyString(body.tally_voucher_number)
         ? body.tally_voucher_number.trim()
         : isNonEmptyString(body.tally_ledger_name)
@@ -230,6 +246,7 @@ Deno.serve(async (req: Request) => {
         p_tally_voucher_number: externalRef,
         p_created_in_tally: body.created_in_tally !== false,
         p_verified_in_tally: true,
+        p_verification_evidence: verificationEvidence,
       });
       if (error) return mapRpcErrorResponse(error);
       return jsonResponse(data ?? {});

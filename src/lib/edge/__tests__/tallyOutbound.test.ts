@@ -258,3 +258,106 @@ test('reconcile_dead_letter validates inputs and routes to reconcile_tally_outbo
   assert.equal(state.rpcCalls.length, 1);
   assert.equal(state.rpcCalls[0].fn, 'reconcile_tally_outbound_dead_letter');
 });
+
+test('claim_operations gates create_sales_voucher via TALLY_OUTBOUND_SALES_ENABLED and ack_operation validates verification_evidence', async () => {
+  // 1. Default (unset TALLY_OUTBOUND_SALES_ENABLED) omits create_sales_voucher
+  const stateDefault: MockState = { authCalls: 0, rpcCalls: [], dbQueries: 0, adminClientKeys: [] };
+  const handlerDefault = loadTallyOutboundHandler(
+    {
+      SUPABASE_URL: 'https://oxmxzisoysquoabnvlwu.supabase.co',
+      TALLY_OUTBOUND_SERVICE_ROLE_JWT: VALID_STAGING_SERVICE_JWT,
+    },
+    () => stateDefault,
+  );
+  const claimOffRes = await handlerDefault(
+    new Request('https://example.invalid/functions/v1/tally-outbound', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'claim_operations',
+        external_company_id: 'TALLY-CO-1',
+      }),
+    }),
+  );
+  assert.equal(claimOffRes.status, 200);
+  assert.deepEqual(stateDefault.rpcCalls[0].args.p_allowed_operation_types, [
+    'create_receipt_voucher',
+    'create_customer_ledger',
+  ]);
+
+  // 2. Enabled (TALLY_OUTBOUND_SALES_ENABLED=true) includes create_sales_voucher
+  const stateOn: MockState = { authCalls: 0, rpcCalls: [], dbQueries: 0, adminClientKeys: [] };
+  const handlerOn = loadTallyOutboundHandler(
+    {
+      SUPABASE_URL: 'https://oxmxzisoysquoabnvlwu.supabase.co',
+      TALLY_OUTBOUND_SERVICE_ROLE_JWT: VALID_STAGING_SERVICE_JWT,
+      TALLY_OUTBOUND_SALES_ENABLED: 'true',
+    },
+    () => stateOn,
+  );
+  const claimOnRes = await handlerOn(
+    new Request('https://example.invalid/functions/v1/tally-outbound', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'claim_operations',
+        external_company_id: 'TALLY-CO-1',
+      }),
+    }),
+  );
+  assert.equal(claimOnRes.status, 200);
+  assert.deepEqual(stateOn.rpcCalls[0].args.p_allowed_operation_types, [
+    'create_receipt_voucher',
+    'create_customer_ledger',
+    'create_sales_voucher',
+  ]);
+
+  // 3. ack_operation rejects non-object verification_evidence with 400 and forwards valid object
+  const badAckRes = await handlerOn(
+    new Request('https://example.invalid/functions/v1/tally-outbound', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'ack_operation',
+        external_company_id: 'TALLY-CO-1',
+        operation_id: 'op-1',
+        claim_token: 'tok-1',
+        tally_voucher_guid: 'guid-1',
+        verified_in_tally: true,
+        verification_evidence: ['invalid-array'],
+      }),
+    }),
+  );
+  assert.equal(badAckRes.status, 400);
+  assert.equal(stateOn.rpcCalls.length, 1);
+
+  const evidence = {
+    voucher_type: 'Sales',
+    date: '20270101',
+    party_ledger_name: 'Acme',
+    sales_ledger_name: 'Sales',
+    amount: '500.00',
+    matched_by_correlation_marker: true,
+    bill_allocations: [{ tally_bill_ref: 'RF-INV-1', bill_type: 'New Ref', amount: '500.00' }],
+  };
+  const okAckRes = await handlerOn(
+    new Request('https://example.invalid/functions/v1/tally-outbound', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'ack_operation',
+        external_company_id: 'TALLY-CO-1',
+        operation_id: 'op-1',
+        claim_token: 'tok-1',
+        tally_voucher_guid: 'guid-1',
+        tally_voucher_number: '42',
+        verified_in_tally: true,
+        verification_evidence: evidence,
+      }),
+    }),
+  );
+  assert.equal(okAckRes.status, 200);
+  assert.equal(stateOn.rpcCalls.length, 2);
+  assert.equal(stateOn.rpcCalls[1].fn, 'ack_tally_outbound_operation');
+  assert.deepEqual(stateOn.rpcCalls[1].args.p_verification_evidence, evidence);
+});

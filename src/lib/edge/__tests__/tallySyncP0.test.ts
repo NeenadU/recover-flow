@@ -484,6 +484,12 @@ function createMockSupabaseAdmin(state: MockDbState, nextSeq = () => Math.floor(
         if (args.p_is_cancelled) {
           return Promise.resolve({ data: { status: 'skipped_new_cancelled' }, error: null });
         }
+        if (args.p_outbound_correlation_key === 'rf-inv-key-1') {
+          return Promise.resolve({
+            data: { status: 'deferred_outbound_pending', outbound_operation_id: 'op-pending-1' },
+            error: null,
+          });
+        }
         const dupInv = state.invoices.find(
           (i) =>
             i.business_id === args.p_business_id &&
@@ -4744,4 +4750,75 @@ test('Migration 016+: receipt allocation resolves via source_mappings.tally_bill
     state.reconciliation_issues.some((i) => i.external_id === 'rcpt-ambig-1' && i.issue_type === 'missing_bill_details'),
     true
   );
+});
+
+test('Phase 2D.1: deferred_outbound_pending forwards outbound correlation key and withholds checkpoint advancement', async () => {
+  const state = makeBaseState({
+    sync_logs: [
+      {
+        id: SYNC_LOG_ID,
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        sync_type: 'incremental',
+        status: 'running',
+        records_processed: 0,
+        records_created: 0,
+        records_updated: 0,
+        records_failed: 0,
+        error_details: [],
+      },
+    ],
+    customers: [{ id: 'cust-1', business_id: BIZ_ID, name: 'Acme Buyer', is_active: true }],
+    source_mappings: [
+      {
+        id: 'map-cust-1',
+        business_id: BIZ_ID,
+        connection_id: CONN_ID,
+        entity_type: 'customer',
+        external_company_id: COMPANY_ID,
+        external_id: 'cust-ext-1',
+        external_reference: 'Acme Buyer',
+        internal_record_id: 'cust-1',
+      },
+    ],
+  });
+
+  const beforeInvoices = state.invoices.length;
+  const handler = loadTallySyncHandler(() => state);
+
+  const res = await handler(
+    syncReq({
+      action: 'push_batch',
+      external_company_id: COMPANY_ID,
+      sync_log_id: SYNC_LOG_ID,
+      entity_type: 'sales_vouchers',
+      checkpoint: '2027-01-02',
+      records: [
+        {
+          external_id: 'vch-race-1',
+          invoice_number: '42',
+          customer_external_id: 'cust-ext-1',
+          customer_name: 'Acme Buyer',
+          invoice_date: '2027-01-01',
+          subtotal: 500,
+          discount: 0,
+          tax_amount: 0,
+          total_amount: 500,
+          description: '[RF-INV-KEY:rf-inv-key-1] | RecoverFlow Invoice INV-1',
+          tally_bill_ref: 'RF-INV-11111111-1111-4111-8111-111111111111',
+          source_hash: 'hash-race-1',
+          external_version: 1,
+        },
+      ],
+    }),
+  );
+
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { ok: boolean; deferred: number; failed: number; created: number };
+  assert.equal(body.ok, true);
+  assert.equal(body.deferred, 1);
+  assert.equal(body.failed, 0);
+  assert.equal(body.created, 0);
+  assert.equal(state.invoices.length, beforeInvoices);
+  assert.equal(state.sync_checkpoints.length, 0);
 });

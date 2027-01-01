@@ -278,7 +278,8 @@ export interface TallyOutboundOperationSummary {
   id: string;
   payment_id: string | null;
   customer_id?: string | null;
-  operation_type?: 'create_receipt_voucher' | 'create_customer_ledger';
+  invoice_id?: string | null;
+  operation_type?: 'create_receipt_voucher' | 'create_customer_ledger' | 'create_sales_voucher';
   connection_id: string;
   external_company_id: string;
   status: TallyOutboundOperationStatus;
@@ -298,6 +299,34 @@ export interface TallyCustomerSourceMappingSummary {
   external_company_id: string;
   external_id: string;
   external_reference: string | null;
+}
+
+export interface TallyInvoiceSourceMappingSummary {
+  id: string;
+  internal_record_id: string;
+  connection_id: string;
+  external_company_id: string;
+  external_id: string;
+  external_reference: string | null;
+}
+
+export interface TallySalesLedgerMapping {
+  id: string;
+  business_id: string;
+  connection_id: string;
+  external_company_id: string;
+  tally_ledger_name: string;
+  tally_ledger_guid: string | null;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TallyOutboundEntitlementStatus {
+  enabled: boolean;
+  reason?: string;
+  sales_voucher_export_enabled?: boolean;
+  has_compatible_sales_agent?: boolean;
 }
 
 export interface SyncAgent {

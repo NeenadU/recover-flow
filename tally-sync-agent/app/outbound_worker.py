@@ -8,11 +8,14 @@ from .outbound_xml import (
     OutboundValidationError,
     build_customer_ledger_import_xml,
     build_receipt_voucher_import_xml,
+    build_sales_voucher_import_xml,
     validate_customer_snapshot,
+    validate_invoice_snapshot,
     validate_receipt_snapshot,
     verify_customer_ledger,
     verify_existing_receipt_for_reconciliation,
     verify_receipt_voucher,
+    verify_sales_voucher,
 )
 from .retry_manager import NonRetryableError
 from .tally_client import (
@@ -372,6 +375,194 @@ class OutboundReceiptWorker:
             return "ambiguous"
         return verify_outcome
 
+    def _lookup_and_ack_existing_invoice(
+        self,
+        op_id: str,
+        claim_token: str,
+        remote_id: str,
+        snapshot: Dict[str, Any],
+        company_name: str,
+        created_in_tally: bool,
+    ) -> str:
+        """Read back Sales voucher by REMOTEID/marker, verify accounting fields, and acknowledge.
+
+        Returns one of: 'succeeded', 'not_found', 'ambiguous', 'conflict', 'failed'.
+        """
+        try:
+            matches = self.tally.find_sales_voucher_by_remote_id(remote_id, company_name=company_name)
+        except (TallyConnectionError, TimeoutError, OSError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "ambiguous_timeout",
+                f"Tally Sales voucher lookup timed out or failed: {exc}",
+                permanent=False,
+            )
+            return "ambiguous"
+        except (TallyCompanyUnavailableError, TallyProtocolError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "tally_lookup_error",
+                str(exc),
+                permanent=False,
+            )
+            return "ambiguous"
+
+        if not matches:
+            return "not_found"
+
+        if len(matches) > 1:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "duplicate_voucher_conflict",
+                f"Multiple Tally Sales vouchers ({len(matches)}) found for marker {remote_id}. Manual review required.",
+                permanent=True,
+            )
+            return "conflict"
+
+        voucher = matches[0]
+        ok, reasons = verify_sales_voucher(
+            voucher,
+            snapshot,
+            expected_company_id=self.config.bound_company_id or None,
+        )
+        if not ok:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "tally_verification_mismatch",
+                f"Tally Sales voucher verification failed: {', '.join(reasons)}",
+                permanent=True,
+                details={"verification_reasons": reasons},
+            )
+            return "conflict"
+
+        evidence = {
+            "voucher_type": voucher.get("voucher_type"),
+            "date": voucher.get("date"),
+            "party_ledger_name": voucher.get("party_ledger_name"),
+            "sales_ledger_name": voucher.get("sales_ledger_name"),
+            "amount": f"{voucher['amount']:.2f}" if voucher.get("amount") is not None else None,
+            "bill_allocations": [
+                {
+                    "tally_bill_ref": b.get("tally_bill_ref"),
+                    "bill_type": b.get("bill_type"),
+                    "amount": f"{b['amount']:.2f}" if b.get("amount") is not None else None,
+                }
+                for b in voucher.get("bill_allocations", [])
+            ],
+            "matched_by_correlation_marker": bool(voucher.get("matched_by_correlation_marker")),
+        }
+
+        try:
+            self.api.ack_outbound_operation(
+                operation_id=op_id,
+                claim_token=claim_token,
+                tally_voucher_guid=str(voucher["guid"]),
+                tally_voucher_master_id=voucher.get("master_id"),
+                tally_voucher_number=voucher.get("voucher_number"),
+                created_in_tally=created_in_tally,
+                verified_in_tally=True,
+                verification_evidence=evidence,
+            )
+            return "succeeded"
+        except NonRetryableError as exc:
+            self._safe_fail(op_id, claim_token, "ack_rejected", str(exc), permanent=True)
+            return "failed"
+        except ApiClientError as exc:
+            self._safe_fail(op_id, claim_token, "ack_failed", str(exc), permanent=False)
+            return "failed"
+
+    def _process_invoice_operation(
+        self,
+        op_id: str,
+        claim_token: str,
+        snapshot: Dict[str, Any],
+        company_name: str,
+    ) -> str:
+        """Process one create_sales_voucher operation safely with authoritative pre-lookup and read-back."""
+        try:
+            validated = validate_invoice_snapshot(
+                snapshot,
+                expected_company_id=self.config.bound_company_id,
+            )
+        except OutboundValidationError as exc:
+            self._safe_fail(op_id, claim_token, "snapshot_validation_failed", str(exc), permanent=True)
+            return "failed"
+
+        remote_id = validated["idempotency_key"]
+
+        # Authoritative existence lookup before ANY creation attempt.
+        pre_outcome = self._lookup_and_ack_existing_invoice(
+            op_id=op_id,
+            claim_token=claim_token,
+            remote_id=remote_id,
+            snapshot=snapshot,
+            company_name=company_name,
+            created_in_tally=False,
+        )
+        if pre_outcome != "not_found":
+            return pre_outcome
+
+        try:
+            xml_payload = build_sales_voucher_import_xml(
+                snapshot,
+                company_name=company_name or None,
+                expected_company_id=self.config.bound_company_id,
+            )
+            import_res = self.tally.import_sales_voucher(xml_payload)
+        except (TallyConnectionError, TimeoutError, OSError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "ambiguous_timeout",
+                f"Tally Sales voucher import connection dropped or timed out: {exc}",
+                permanent=False,
+            )
+            return "ambiguous"
+        except TallyCompanyUnavailableError as exc:
+            self._safe_fail(op_id, claim_token, "company_unavailable", str(exc), permanent=False)
+            return "failed"
+        except TallyProtocolError as exc:
+            self._safe_fail(op_id, claim_token, "tally_protocol_error", str(exc), permanent=False)
+            return "ambiguous"
+
+        if import_res.get("errors", 0) > 0 or import_res.get("exceptions", 0) > 0 or import_res.get("line_error"):
+            probe = self._lookup_and_ack_existing_invoice(
+                op_id=op_id,
+                claim_token=claim_token,
+                remote_id=remote_id,
+                snapshot=snapshot,
+                company_name=company_name,
+                created_in_tally=True,
+            )
+            if probe != "not_found":
+                return probe
+            msg = import_res.get("line_error") or f"Tally reported errors={import_res.get('errors')}"
+            self._safe_fail(op_id, claim_token, "tally_import_rejected", msg, permanent=True)
+            return "failed"
+
+        verify_outcome = self._lookup_and_ack_existing_invoice(
+            op_id=op_id,
+            claim_token=claim_token,
+            remote_id=remote_id,
+            snapshot=snapshot,
+            company_name=company_name,
+            created_in_tally=True,
+        )
+        if verify_outcome == "not_found":
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "voucher_not_found_after_import",
+                "Tally reported Sales voucher import success, but marker lookup found no matching voucher.",
+                permanent=False,
+            )
+            return "ambiguous"
+        return verify_outcome
+
     def _hydrate_company_binding(self, force_heartbeat: bool = False) -> Optional[str]:
         """Populate bound_company_id/name from authenticated heartbeat when missing or required."""
         if self.config.bound_company_id and not force_heartbeat:
@@ -579,6 +770,23 @@ class OutboundReceiptWorker:
                     op_id=op_id,
                     claim_token=claim_token,
                     requires_lookup=requires_lookup,
+                    snapshot=snapshot,
+                    company_name=company_name,
+                )
+                if outcome == "succeeded":
+                    summary["succeeded"] += 1
+                elif outcome == "conflict":
+                    summary["conflicts"] += 1
+                elif outcome == "ambiguous":
+                    summary["ambiguous"] += 1
+                else:
+                    summary["failed"] += 1
+                continue
+
+            if op_type == "create_sales_voucher":
+                outcome = self._process_invoice_operation(
+                    op_id=op_id,
+                    claim_token=claim_token,
                     snapshot=snapshot,
                     company_name=company_name,
                 )

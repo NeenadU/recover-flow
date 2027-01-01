@@ -706,3 +706,375 @@ def verify_customer_ledger(
         reasons.append(f"unexpected_ledger_email:{actual_email!r}")
 
     return (len(reasons) == 0, reasons)
+
+
+# ----------------------------------------------------------------------------
+# Outbound Sales Voucher (Invoice) XML & Read-Back Verification (Phase 2C)
+# ----------------------------------------------------------------------------
+
+_SALES_CORRELATION_TAG_PREFIX = "[RF-INV-KEY:"
+_SALES_LOOKUP_FETCH = (
+    "GUID,MASTERID,ALTERID,REMOTEID,VOUCHERNUMBER,VOUCHERTYPENAME,DATE,"
+    "PARTYLEDGERNAME,AMOUNT,ISCANCELLED,ISDELETED,NARRATION,"
+    "ALLLEDGERENTRIES.LEDGERNAME,ALLLEDGERENTRIES.ISDEEMEDPOSITIVE,"
+    "ALLLEDGERENTRIES.ISPARTYLEDGER,ALLLEDGERENTRIES.AMOUNT,"
+    "ALLLEDGERENTRIES.BILLALLOCATIONS.NAME,ALLLEDGERENTRIES.BILLALLOCATIONS.BILLTYPE,"
+    "ALLLEDGERENTRIES.BILLALLOCATIONS.AMOUNT"
+)
+
+
+def format_invoice_correlation_marker(idempotency_key: str) -> str:
+    """Format the deterministic RecoverFlow invoice correlation marker stored in Tally NARRATION."""
+    clean = _INVALID_XML10_CHARS.sub("", idempotency_key.strip()).replace("\r", "").replace("\n", "")
+    if not clean or "]" in clean:
+        raise OutboundValidationError("idempotency_key contains invalid characters for invoice marker.")
+    marker = f"{_SALES_CORRELATION_TAG_PREFIX}{clean}{_CORRELATION_TAG_SUFFIX}"
+    if len(marker) > 500:
+        raise OutboundValidationError("idempotency_key exceeds maximum invoice marker length.")
+    return marker
+
+
+def validate_invoice_snapshot(
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate Migration 020 invoice payload_snapshot strictly before generating Tally XML."""
+    if not isinstance(snapshot, dict):
+        raise OutboundValidationError("Outbound invoice payload_snapshot must be a JSON object.")
+
+    source = str(snapshot.get("source") or "").strip().lower()
+    if source != "manual":
+        raise OutboundValidationError(f"Unsupported invoice source for Phase 2 outbound export: {source!r}")
+
+    company_id = str(snapshot.get("external_company_id") or "").strip()
+    if not company_id:
+        raise OutboundValidationError("Missing external_company_id in invoice payload_snapshot.")
+    if expected_company_id and company_id != expected_company_id.strip():
+        raise OutboundValidationError(
+            f"Company binding mismatch: snapshot={company_id!r}, agent={expected_company_id.strip()!r}"
+        )
+
+    idempotency_key = str(snapshot.get("idempotency_key") or "").strip()
+    if not idempotency_key:
+        raise OutboundValidationError("Missing idempotency_key in invoice payload_snapshot.")
+    marker = format_invoice_correlation_marker(idempotency_key)
+
+    invoice_number = str(snapshot.get("invoice_number") or "").strip()
+    if not invoice_number:
+        raise OutboundValidationError("Missing invoice_number in invoice payload_snapshot.")
+
+    tally_date = format_tally_date(str(snapshot.get("invoice_date") or ""))
+
+    due_date_raw = snapshot.get("due_date")
+    due_tally_date: Optional[str] = None
+    if due_date_raw is not None and str(due_date_raw).strip():
+        due_tally_date = format_tally_date(str(due_date_raw))
+
+    party_ledger_name = str(snapshot.get("party_ledger_name") or "").strip()
+    if not party_ledger_name:
+        raise OutboundValidationError("Missing party_ledger_name in invoice payload_snapshot.")
+
+    party_ledger_guid = str(snapshot.get("party_ledger_guid") or "").strip()
+    if not party_ledger_guid:
+        raise OutboundValidationError("Missing party_ledger_guid in invoice payload_snapshot.")
+
+    sales_ledger_name = str(snapshot.get("sales_ledger_name") or "").strip()
+    if not sales_ledger_name:
+        raise OutboundValidationError("Missing sales_ledger_name in invoice payload_snapshot.")
+
+    tally_bill_ref = str(snapshot.get("tally_bill_ref") or "").strip()
+    if not tally_bill_ref:
+        raise OutboundValidationError("Missing tally_bill_ref in invoice payload_snapshot.")
+
+    total_amount = parse_decimal_2dp(snapshot.get("total_amount"), "total_amount")
+    if total_amount <= Decimal("0.00"):
+        raise OutboundValidationError("Invoice total_amount must be greater than zero.")
+
+    subtotal = parse_decimal_2dp(snapshot.get("subtotal"), "subtotal")
+    discount = parse_decimal_2dp(snapshot.get("discount", "0"), "discount")
+    tax_amount = parse_decimal_2dp(snapshot.get("tax_amount", "0"), "tax_amount")
+
+    if tax_amount != Decimal("0.00"):
+        raise OutboundValidationError("Taxed invoices are not supported for outbound export in Phase 2.")
+    if discount != Decimal("0.00"):
+        raise OutboundValidationError("Discounted invoices are not supported for outbound export in Phase 2.")
+    if subtotal != total_amount:
+        raise OutboundValidationError(f"Invoice subtotal {subtotal} must equal total_amount {total_amount}.")
+
+    raw_item_count = snapshot.get("item_count", 0)
+    try:
+        item_count = int(raw_item_count) if raw_item_count is not None else 0
+    except (ValueError, TypeError) as exc:
+        raise OutboundValidationError(f"Invalid item_count: {raw_item_count!r}") from exc
+    if item_count < 0 or item_count > 1:
+        raise OutboundValidationError("Multi-line itemized invoices are not supported in Phase 2.")
+    if item_count == 1:
+        qty = parse_decimal_2dp(snapshot.get("item_quantity"), "item_quantity")
+        unit_price = parse_decimal_2dp(snapshot.get("item_unit_price"), "item_unit_price")
+        if qty <= Decimal("0.00") or unit_price < Decimal("0.00"):
+            raise OutboundValidationError("Invalid single-line invoice item quantity or unit_price.")
+
+    desc = str(snapshot.get("description") or "").strip()
+    narration_parts = [marker, f"RecoverFlow Invoice {invoice_number}"]
+    if desc:
+        narration_parts.append(desc)
+    narration = " | ".join(narration_parts)[:500]
+
+    return {
+        "idempotency_key": idempotency_key,
+        "marker": marker,
+        "external_company_id": company_id,
+        "invoice_number": invoice_number,
+        "tally_date": tally_date,
+        "due_date": str(due_date_raw).strip() if due_tally_date else None,
+        "due_tally_date": due_tally_date,
+        "party_ledger_name": party_ledger_name,
+        "party_ledger_guid": party_ledger_guid,
+        "sales_ledger_name": sales_ledger_name,
+        "sales_ledger_guid": str(snapshot.get("sales_ledger_guid") or "").strip() or None,
+        "tally_bill_ref": tally_bill_ref,
+        "total_amount": total_amount,
+        "subtotal": subtotal,
+        "discount": discount,
+        "tax_amount": tax_amount,
+        "narration": narration,
+    }
+
+
+def build_sales_voucher_import_xml(
+    snapshot: Dict[str, Any],
+    company_name: Optional[str] = None,
+    expected_company_id: Optional[str] = None,
+) -> str:
+    """Build TallyPrime Import Data XML envelope for an untaxed Sales Voucher (Accounting Voucher View)."""
+    v = validate_invoice_snapshot(snapshot, expected_company_id=expected_company_id)
+
+    due_xml = ""
+    if v["due_date"]:
+        due_dt = datetime.strptime(v["due_date"], "%Y-%m-%d").strftime("%d-%b-%Y")
+        due_xml = f"\n                <BILLCREDITPERIOD>{escape_xml(due_dt)}</BILLCREDITPERIOD>"
+
+    return f"""<ENVELOPE>
+  <HEADER>
+    <TALLYREQUEST>Import Data</TALLYREQUEST>
+  </HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC>
+        <REPORTNAME>Vouchers</REPORTNAME>
+        <STATICVARIABLES>
+          {_company_var(company_name)}
+        </STATICVARIABLES>
+      </REQUESTDESC>
+      <REQUESTDATA>
+        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+          <VOUCHER REMOTEID="{escape_xml(v["idempotency_key"])}" VCHTYPE="Sales" ACTION="Create" OBJVIEW="Accounting Voucher View">
+            <DATE>{v["tally_date"]}</DATE>
+            <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+            <PARTYLEDGERNAME>{escape_xml(v["party_ledger_name"])}</PARTYLEDGERNAME>
+            <PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>
+            <NARRATION>{escape_xml(v["narration"])}</NARRATION>
+            <ALLLEDGERENTRIES.LIST>
+              <LEDGERNAME>{escape_xml(v["party_ledger_name"])}</LEDGERNAME>
+              <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+              <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
+              <AMOUNT>-{v["total_amount"]:.2f}</AMOUNT>
+              <BILLALLOCATIONS.LIST>
+                <NAME>{escape_xml(v["tally_bill_ref"])}</NAME>
+                <BILLTYPE>New Ref</BILLTYPE>{due_xml}
+                <AMOUNT>-{v["total_amount"]:.2f}</AMOUNT>
+              </BILLALLOCATIONS.LIST>
+            </ALLLEDGERENTRIES.LIST>
+            <ALLLEDGERENTRIES.LIST>
+              <LEDGERNAME>{escape_xml(v["sales_ledger_name"])}</LEDGERNAME>
+              <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+              <ISPARTYLEDGER>No</ISPARTYLEDGER>
+              <AMOUNT>{v["total_amount"]:.2f}</AMOUNT>
+            </ALLLEDGERENTRIES.LIST>
+          </VOUCHER>
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>"""
+
+
+def build_find_sales_voucher_by_remote_id_xml(
+    remote_id: str,
+    company_name: Optional[str] = None,
+) -> str:
+    """Build TDL Export Collection query to look up a Sales voucher by [RF-INV-KEY:<id>] marker."""
+    clean_id = _tdl_string_escape(remote_id)
+    if not clean_id:
+        raise OutboundValidationError("remote_id is required for Sales voucher lookup.")
+    marker = _tdl_string_escape(format_invoice_correlation_marker(clean_id))
+    escaped_marker = escape_xml(marker)
+
+    return f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>RecoverFlowSalesLookup</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        {_company_var(company_name)}
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="RecoverFlowSalesLookup">
+            <TYPE>Voucher</TYPE>
+            <FILTER>RecoverFlowSalesMarkerFilter</FILTER>
+            <FETCH>{_SALES_LOOKUP_FETCH}</FETCH>
+          </COLLECTION>
+          <SYSTEM TYPE="Formulae" NAME="RecoverFlowSalesMarkerFilter">$Narration Containing "{escaped_marker}"</SYSTEM>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"""
+
+
+def parse_sales_voucher_lookup_xml(root: ET.Element, remote_id: str) -> List[Dict[str, Any]]:
+    """Parse TDL lookup XML for Sales vouchers matching the exact RecoverFlow invoice marker/REMOTEID."""
+    target = remote_id.strip()
+    marker = format_invoice_correlation_marker(target)
+    matches: List[Dict[str, Any]] = []
+
+    for vch in root.findall(".//DATA/COLLECTION/VOUCHER"):
+        vch_remote_id = (vch.get("REMOTEID") or vch.findtext("REMOTEID") or "").strip()
+        guid = (vch.findtext("GUID") or "").strip()
+        master_id = (vch.findtext("MASTERID") or "").strip() or None
+        narration = (vch.findtext("NARRATION") or "").strip()
+
+        id_matched = (
+            (vch_remote_id and vch_remote_id == target)
+            or (guid and guid == target)
+            or (marker in narration)
+        )
+        if not id_matched:
+            continue
+
+        vch_num = (vch.findtext("VOUCHERNUMBER") or "").strip() or None
+        vch_type = (vch.get("VCHTYPE") or vch.findtext("VOUCHERTYPENAME") or "").strip()
+        date_raw = (vch.findtext("DATE") or "").strip()
+        party = (vch.findtext("PARTYLEDGERNAME") or "").strip()
+        is_cancelled = (vch.findtext("ISCANCELLED") or "No").strip().lower() == "yes"
+        is_deleted = (vch.findtext("ISDELETED") or "No").strip().lower() == "yes"
+
+        party_amount: Optional[Decimal] = None
+        sales_ledgers: List[Tuple[str, Decimal]] = []
+        bill_allocs: List[Dict[str, Any]] = []
+
+        for entry in vch.findall(".//ALLLEDGERENTRIES.LIST"):
+            ledger_name = (entry.findtext("LEDGERNAME") or "").strip()
+            amt_raw = (entry.findtext("AMOUNT") or "").strip()
+            is_deemed_pos = (entry.findtext("ISDEEMEDPOSITIVE") or "").strip().lower() == "yes"
+
+            if ledger_name and ledger_name.lower() == party.lower() and amt_raw:
+                try:
+                    party_amount = abs(parse_decimal_2dp(amt_raw, "party_amount"))
+                except OutboundValidationError:
+                    party_amount = None
+                for bill in entry.findall(".//BILLALLOCATIONS.LIST"):
+                    b_name = (bill.findtext("NAME") or "").strip()
+                    b_type = (bill.findtext("BILLTYPE") or "").strip()
+                    b_amt_raw = (bill.findtext("AMOUNT") or "").strip()
+                    if b_name and b_amt_raw:
+                        try:
+                            b_amt = abs(parse_decimal_2dp(b_amt_raw, "bill_amount"))
+                            bill_allocs.append({
+                                "tally_bill_ref": b_name,
+                                "bill_type": b_type,
+                                "amount": b_amt,
+                            })
+                        except OutboundValidationError:
+                            pass
+            elif ledger_name and not is_deemed_pos and amt_raw:
+                try:
+                    sales_amt = abs(parse_decimal_2dp(amt_raw, "sales_amount"))
+                    sales_ledgers.append((ledger_name, sales_amt))
+                except OutboundValidationError:
+                    pass
+
+        sales_ledger_name = sales_ledgers[0][0] if len(sales_ledgers) == 1 else None
+
+        if guid:
+            matches.append({
+                "guid": guid,
+                "master_id": master_id,
+                "voucher_number": vch_num,
+                "voucher_type": vch_type,
+                "remote_id": vch_remote_id or target,
+                "date": date_raw,
+                "party_ledger_name": party,
+                "sales_ledger_name": sales_ledger_name,
+                "sales_ledger_count": len(sales_ledgers),
+                "amount": party_amount,
+                "bill_allocations": bill_allocs,
+                "is_cancelled": is_cancelled or is_deleted,
+                "narration": narration,
+                "matched_by_correlation_marker": marker in narration,
+            })
+
+    return matches
+
+
+def verify_sales_voucher(
+    voucher: Dict[str, Any],
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+) -> Tuple[bool, List[str]]:
+    """Verify read-back Sales voucher from TallyPrime matches the validated outbound invoice snapshot."""
+    v = validate_invoice_snapshot(snapshot, expected_company_id=expected_company_id)
+    reasons: List[str] = []
+
+    if voucher.get("is_cancelled"):
+        reasons.append("voucher_cancelled_or_deleted")
+
+    guid = str(voucher.get("guid") or "").strip()
+    if not guid:
+        reasons.append("missing_voucher_guid")
+
+    if not voucher.get("matched_by_correlation_marker"):
+        narration = str(voucher.get("narration") or "")
+        if v["marker"] not in narration:
+            reasons.append("missing_correlation_marker")
+
+    vch_num = str(voucher.get("voucher_number") or "").strip()
+    if not vch_num:
+        reasons.append("missing_voucher_number")
+
+    if str(voucher.get("voucher_type") or "").strip().lower() != "sales":
+        reasons.append(f"voucher_type_mismatch:{voucher.get('voucher_type')!r}")
+
+    if str(voucher.get("date") or "").strip() != v["tally_date"]:
+        reasons.append(f"date_mismatch:{voucher.get('date')!r}!={v['tally_date']!r}")
+
+    if str(voucher.get("party_ledger_name") or "").strip().lower() != v["party_ledger_name"].lower():
+        reasons.append(f"party_ledger_mismatch:{voucher.get('party_ledger_name')!r}!={v['party_ledger_name']!r}")
+
+    if voucher.get("sales_ledger_count", 1) != 1 or (
+        str(voucher.get("sales_ledger_name") or "").strip().lower() != v["sales_ledger_name"].lower()
+    ):
+        reasons.append(
+            f"sales_ledger_mismatch:{voucher.get('sales_ledger_name')!r}!={v['sales_ledger_name']!r}"
+        )
+
+    vch_amt = voucher.get("amount")
+    if vch_amt is None or vch_amt != v["total_amount"]:
+        reasons.append(f"amount_mismatch:{vch_amt!r}!={v['total_amount']!r}")
+
+    expected_bills = Counter([(v["tally_bill_ref"].strip().lower(), f"{v['total_amount']:.2f}")])
+    actual_bills = Counter(
+        (str(a.get("tally_bill_ref") or "").strip().lower(), f"{a['amount']:.2f}")
+        for a in voucher.get("bill_allocations", [])
+        if str(a.get("bill_type") or "").strip().lower() == "new ref"
+    )
+    if actual_bills != expected_bills:
+        reasons.append("bill_allocations_mismatch")
+
+    return (len(reasons) == 0, reasons)

@@ -36,6 +36,7 @@ interface SalesVoucherPayload {
   external_id: string;
   invoice_number: string;
   tally_bill_ref?: string | null;
+  outbound_correlation_key?: string | null;
   customer_external_id?: string | null;
   customer_name: string;
   invoice_date: string;
@@ -172,6 +173,7 @@ interface ValidatedSalesVoucher {
   externalId: string;
   invoiceNumber: string;
   tallyBillRef: string | null;
+  outboundCorrelationKey: string | null;
   customerExternalId: string | null;
   customerName: string;
   invoiceDate: string;
@@ -325,10 +327,23 @@ function validateSalesVoucherPayload(rec: SalesVoucherPayload): ValidatedSalesVo
       ? rec.tally_bill_ref.trim()
       : null;
 
+  const descriptionStr = typeof rec.description === 'string' ? rec.description : null;
+  let outboundCorrelationKey =
+    typeof rec.outbound_correlation_key === 'string' && rec.outbound_correlation_key.trim().length > 0
+      ? rec.outbound_correlation_key.trim()
+      : null;
+  if (!outboundCorrelationKey && descriptionStr) {
+    const corrMatch = descriptionStr.match(/\[RF-INV-KEY:([^\]]+)\]/);
+    if (corrMatch && corrMatch[1] && corrMatch[1].trim().length > 0) {
+      outboundCorrelationKey = corrMatch[1].trim();
+    }
+  }
+
   return {
     externalId,
     invoiceNumber,
     tallyBillRef,
+    outboundCorrelationKey,
     customerExternalId: typeof rec.customer_external_id === 'string' ? rec.customer_external_id.trim() || null : null,
     customerName,
     invoiceDate,
@@ -340,7 +355,7 @@ function validateSalesVoucherPayload(rec: SalesVoucherPayload): ValidatedSalesVo
     discount,
     taxAmount,
     totalAmount,
-    description: typeof rec.description === 'string' ? rec.description : null,
+    description: descriptionStr,
     isCancelled,
     incomingStatus,
     externalVersion,
@@ -816,6 +831,7 @@ Deno.serve(async (req: Request) => {
       let created = 0;
       let updated = 0;
       let failed = 0;
+      let deferred = 0;
       let hasUnresolvedAllocations = false;
       const errors: Array<{ external_id: string; message: string }> = [];
       const warnings: Array<{ external_id: string; message: string }> = [];
@@ -1383,6 +1399,7 @@ Deno.serve(async (req: Request) => {
               p_external_version: v.externalVersion,
               p_sync_log_id: syncLogId,
               p_tally_bill_ref: v.tallyBillRef,
+              p_outbound_correlation_key: v.outboundCorrelationKey,
             });
 
             if (rpcErr) throw rpcErr;
@@ -1394,6 +1411,10 @@ Deno.serve(async (req: Request) => {
             switch (outcome) {
               case 'noop':
               case 'skipped_new_cancelled': {
+                break;
+              }
+              case 'deferred_outbound_pending': {
+                deferred++;
                 break;
               }
               case 'created': {
@@ -2318,6 +2339,7 @@ Deno.serve(async (req: Request) => {
       if (
         body?.checkpoint &&
         failed === 0 &&
+        deferred === 0 &&
         errors.length === 0 &&
         !hasUnresolvedAllocations &&
         !isFullReconciledVoucherBatch
@@ -2344,6 +2366,7 @@ Deno.serve(async (req: Request) => {
         created,
         updated,
         failed,
+        deferred,
         errors,
         ...(warnings.length > 0 ? { warnings } : {}),
       });

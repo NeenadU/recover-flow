@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
@@ -14,6 +14,7 @@ import {
   TallyConnectionStatus,
   TallyLedgerMapping,
   TallyPaymentMethod,
+  TallySalesLedgerMapping,
 } from '@/types/database';
 import { formatCurrency, formatDateTime } from '@/lib/formatters';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -99,6 +100,16 @@ export const IntegrationsTab: React.FC = () => {
   const [ledgerMappings, setLedgerMappings] = useState<TallyLedgerMapping[]>([]);
   const [ledgerMappingsError, setLedgerMappingsError] = useState<string | null>(null);
 
+  const [salesLedgerMappings, setSalesLedgerMappings] = useState<TallySalesLedgerMapping[]>([]);
+  const [salesLedgerMappingsError, setSalesLedgerMappingsError] = useState<string | null>(null);
+  const [salesLedgerName, setSalesLedgerName] = useState('');
+  const [salesLedgerGuid, setSalesLedgerGuid] = useState('');
+  const [savingSalesMapping, setSavingSalesMapping] = useState(false);
+  const [deletingSalesMapping, setDeletingSalesMapping] = useState(false);
+  const [salesMappingSaveError, setSalesMappingSaveError] = useState<string | null>(null);
+  const [salesMappingSaveSuccess, setSalesMappingSaveSuccess] = useState<string | null>(null);
+  const fetchRequestIdRef = useRef(0);
+
   const [mappingPaymentMethod, setMappingPaymentMethod] = useState<TallyPaymentMethod>('Bank Transfer');
   const [mappingLedgerName, setMappingLedgerName] = useState('');
   const [mappingLedgerGuid, setMappingLedgerGuid] = useState('');
@@ -121,57 +132,74 @@ export const IntegrationsTab: React.FC = () => {
   const [showAgentGuide, setShowAgentGuide] = useState(false);
 
   const fetchIntegrationsData = useCallback(async () => {
-    if (!currentBusiness) return;
+    const requestId = ++fetchRequestIdRef.current;
+    if (!currentBusiness) {
+      setConnection(null);
+      setLedgerMappings([]);
+      setSalesLedgerMappings([]);
+      setSalesLedgerName('');
+      setSalesLedgerGuid('');
+      setLoading(false);
+      return;
+    }
+    const targetBusinessId = currentBusiness.id;
     setLoading(true);
     setEntitlementState('loading');
     setEntitlementError(null);
     try {
-      const [batchRes, connRes, agentRes, logRes, issueRes, conflictRes, mappingRes, entitlementRes] = await Promise.all([
+      const [batchRes, connRes, agentRes, logRes, issueRes, conflictRes, mappingRes, salesMappingRes, entitlementRes] = await Promise.all([
         supabase
           .from('import_batches')
           .select('*')
-          .eq('business_id', currentBusiness.id)
+          .eq('business_id', targetBusinessId)
           .order('created_at', { ascending: false })
           .limit(5),
         supabase
           .from('integration_connections')
           .select('*')
-          .eq('business_id', currentBusiness.id)
+          .eq('business_id', targetBusinessId)
           .eq('provider', 'tallyprime')
           .maybeSingle(),
         supabase
           .from('sync_agents')
           .select('id, business_id, connection_id, agent_name, agent_version, token_prefix, status, last_heartbeat_at, machine_info, created_at, revoked_at')
-          .eq('business_id', currentBusiness.id)
+          .eq('business_id', targetBusinessId)
           .order('created_at', { ascending: false }),
         supabase
           .from('sync_logs')
           .select('*')
-          .eq('business_id', currentBusiness.id)
+          .eq('business_id', targetBusinessId)
           .order('started_at', { ascending: false })
           .limit(10),
         supabase
           .from('reconciliation_issues')
           .select('*')
-          .eq('business_id', currentBusiness.id)
+          .eq('business_id', targetBusinessId)
           .order('created_at', { ascending: false })
           .limit(25),
         supabase
           .from('sync_field_conflicts')
           .select('*')
-          .eq('business_id', currentBusiness.id)
+          .eq('business_id', targetBusinessId)
           .eq('status', 'pending')
           .order('detected_at', { ascending: false })
           .limit(25),
         supabase
           .from('tally_ledger_mappings')
           .select('id, business_id, connection_id, external_company_id, payment_method, tally_ledger_name, tally_ledger_guid, updated_by, created_at, updated_at')
-          .eq('business_id', currentBusiness.id)
+          .eq('business_id', targetBusinessId)
           .order('payment_method', { ascending: true }),
+        supabase
+          .from('tally_sales_ledger_mappings')
+          .select('id, business_id, connection_id, external_company_id, tally_ledger_name, tally_ledger_guid, updated_by, created_at, updated_at')
+          .eq('business_id', targetBusinessId)
+          .order('updated_at', { ascending: false }),
         supabase.rpc('get_tally_outbound_entitlement_status', {
-          p_business_id: currentBusiness.id,
+          p_business_id: targetBusinessId,
         }),
       ]);
+
+      if (requestId !== fetchRequestIdRef.current) return;
 
       if (connRes.error && (connRes.error.code === '42P01' || connRes.error.message?.includes('does not exist'))) {
         setMigrationMissing(true);
@@ -193,6 +221,24 @@ export const IntegrationsTab: React.FC = () => {
         setLedgerMappingsError(null);
       }
 
+      if (salesMappingRes.error) {
+        setSalesLedgerMappings([]);
+        setSalesLedgerMappingsError(salesMappingRes.error.message || 'Failed to load Sales ledger mapping');
+      } else {
+        const nextSalesMappings = (salesMappingRes.data || []) as TallySalesLedgerMapping[];
+        setSalesLedgerMappings(nextSalesMappings);
+        setSalesLedgerMappingsError(null);
+        const nextConn = (connRes.error ? null : connRes.data) as IntegrationConnection | null;
+        const nextCompanyId = nextConn?.external_company_id?.trim() || '';
+        const matchedSales = nextConn && nextCompanyId
+          ? nextSalesMappings.find(
+              (m) => m.connection_id === nextConn.id && m.external_company_id.trim() === nextCompanyId,
+            )
+          : undefined;
+        setSalesLedgerName(matchedSales?.tally_ledger_name || '');
+        setSalesLedgerGuid(matchedSales?.tally_ledger_guid || '');
+      }
+
       if (entitlementRes.error) {
         setEntitlementState('error');
         setEntitlementReason(null);
@@ -210,12 +256,15 @@ export const IntegrationsTab: React.FC = () => {
         }
       }
     } catch (err) {
+      if (requestId !== fetchRequestIdRef.current) return;
       console.error('Failed to fetch integrations state:', err);
       setEntitlementState('error');
       setEntitlementReason(null);
       setEntitlementError(err instanceof Error ? err.message : 'Unable to verify outbound entitlement');
     } finally {
-      setLoading(false);
+      if (requestId === fetchRequestIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [currentBusiness]);
 
@@ -350,6 +399,98 @@ export const IntegrationsTab: React.FC = () => {
     }
   };
 
+  const activeSalesLedgerMapping =
+    connection && boundCompanyId
+      ? salesLedgerMappings.find(
+          (m) => m.connection_id === connection.id && m.external_company_id.trim() === boundCompanyId,
+        ) || null
+      : null;
+
+  const handleSaveSalesLedgerMapping = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentBusiness || !connection) return;
+    setSalesMappingSaveError(null);
+    setSalesMappingSaveSuccess(null);
+
+    if (!isBusinessAdmin) {
+      const msg = 'Only business owners or admins can configure the Tally Sales ledger mapping.';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (!boundCompanyId) {
+      const msg = 'Select and bind a Tally company before configuring the Sales ledger mapping.';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    const trimmedName = salesLedgerName.trim();
+    const trimmedGuid = salesLedgerGuid.trim();
+    if (!trimmedName) {
+      const msg = 'Tally Sales ledger name is required.';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    setSavingSalesMapping(true);
+    try {
+      const { error } = await supabase.rpc('upsert_tally_sales_ledger_mapping', {
+        p_business_id: currentBusiness.id,
+        p_connection_id: connection.id,
+        p_tally_ledger_name: trimmedName,
+        p_tally_ledger_guid: trimmedGuid || null,
+      });
+      if (error) throw error;
+
+      const okMsg = `Saved default Sales ledger -> ${trimmedName}`;
+      setSalesMappingSaveSuccess(okMsg);
+      toast.success(okMsg);
+      await fetchIntegrationsData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to save Sales ledger mapping';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+    } finally {
+      setSavingSalesMapping(false);
+    }
+  };
+
+  const handleDeleteSalesLedgerMapping = async () => {
+    if (!currentBusiness || !activeSalesLedgerMapping) return;
+    setSalesMappingSaveError(null);
+    setSalesMappingSaveSuccess(null);
+
+    if (!isBusinessAdmin) {
+      const msg = 'Only business owners or admins can remove the Tally Sales ledger mapping.';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    setDeletingSalesMapping(true);
+    try {
+      const { error } = await supabase.rpc('delete_tally_sales_ledger_mapping', {
+        p_mapping_id: activeSalesLedgerMapping.id,
+      });
+      if (error) throw error;
+
+      setSalesLedgerName('');
+      setSalesLedgerGuid('');
+      const okMsg = 'Removed default Sales ledger mapping.';
+      setSalesMappingSaveSuccess(okMsg);
+      toast.success(okMsg);
+      await fetchIntegrationsData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to remove Sales ledger mapping';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+    } finally {
+      setDeletingSalesMapping(false);
+    }
+  };
+
   const activeAgent = agents.find((a) => a.status === 'active');
     if (!connection || connection.status === 'not_connected' || connection.status === 'disconnected') {
       toast.info('TallyPrime is not connected. Generate a pairing code and pair your local agent first.');
@@ -446,6 +587,98 @@ export const IntegrationsTab: React.FC = () => {
       toast.error(msg);
     } finally {
       setSavingMapping(false);
+    }
+  };
+
+  const activeSalesLedgerMapping =
+    connection && boundCompanyId
+      ? salesLedgerMappings.find(
+          (m) => m.connection_id === connection.id && m.external_company_id.trim() === boundCompanyId,
+        ) || null
+      : null;
+
+  const handleSaveSalesLedgerMapping = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentBusiness || !connection) return;
+    setSalesMappingSaveError(null);
+    setSalesMappingSaveSuccess(null);
+
+    if (!isBusinessAdmin) {
+      const msg = 'Only business owners or admins can configure the Tally Sales ledger mapping.';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (!boundCompanyId) {
+      const msg = 'Select and bind a Tally company before configuring the Sales ledger mapping.';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    const trimmedName = salesLedgerName.trim();
+    const trimmedGuid = salesLedgerGuid.trim();
+    if (!trimmedName) {
+      const msg = 'Tally Sales ledger name is required.';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    setSavingSalesMapping(true);
+    try {
+      const { error } = await supabase.rpc('upsert_tally_sales_ledger_mapping', {
+        p_business_id: currentBusiness.id,
+        p_connection_id: connection.id,
+        p_tally_ledger_name: trimmedName,
+        p_tally_ledger_guid: trimmedGuid || null,
+      });
+      if (error) throw error;
+
+      const okMsg = `Saved default Sales ledger -> ${trimmedName}`;
+      setSalesMappingSaveSuccess(okMsg);
+      toast.success(okMsg);
+      await fetchIntegrationsData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to save Sales ledger mapping';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+    } finally {
+      setSavingSalesMapping(false);
+    }
+  };
+
+  const handleDeleteSalesLedgerMapping = async () => {
+    if (!currentBusiness || !activeSalesLedgerMapping) return;
+    setSalesMappingSaveError(null);
+    setSalesMappingSaveSuccess(null);
+
+    if (!isBusinessAdmin) {
+      const msg = 'Only business owners or admins can remove the Tally Sales ledger mapping.';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    setDeletingSalesMapping(true);
+    try {
+      const { error } = await supabase.rpc('delete_tally_sales_ledger_mapping', {
+        p_mapping_id: activeSalesLedgerMapping.id,
+      });
+      if (error) throw error;
+
+      setSalesLedgerName('');
+      setSalesLedgerGuid('');
+      const okMsg = 'Removed default Sales ledger mapping.';
+      setSalesMappingSaveSuccess(okMsg);
+      toast.success(okMsg);
+      await fetchIntegrationsData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to remove Sales ledger mapping';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+    } finally {
+      setDeletingSalesMapping(false);
     }
   };
 
@@ -723,6 +956,98 @@ export const IntegrationsTab: React.FC = () => {
       toast.error(msg);
     } finally {
       setSavingMapping(false);
+    }
+  };
+
+  const activeSalesLedgerMapping =
+    connection && boundCompanyId
+      ? salesLedgerMappings.find(
+          (m) => m.connection_id === connection.id && m.external_company_id.trim() === boundCompanyId,
+        ) || null
+      : null;
+
+  const handleSaveSalesLedgerMapping = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentBusiness || !connection) return;
+    setSalesMappingSaveError(null);
+    setSalesMappingSaveSuccess(null);
+
+    if (!isBusinessAdmin) {
+      const msg = 'Only business owners or admins can configure the Tally Sales ledger mapping.';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (!boundCompanyId) {
+      const msg = 'Select and bind a Tally company before configuring the Sales ledger mapping.';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    const trimmedName = salesLedgerName.trim();
+    const trimmedGuid = salesLedgerGuid.trim();
+    if (!trimmedName) {
+      const msg = 'Tally Sales ledger name is required.';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    setSavingSalesMapping(true);
+    try {
+      const { error } = await supabase.rpc('upsert_tally_sales_ledger_mapping', {
+        p_business_id: currentBusiness.id,
+        p_connection_id: connection.id,
+        p_tally_ledger_name: trimmedName,
+        p_tally_ledger_guid: trimmedGuid || null,
+      });
+      if (error) throw error;
+
+      const okMsg = `Saved default Sales ledger -> ${trimmedName}`;
+      setSalesMappingSaveSuccess(okMsg);
+      toast.success(okMsg);
+      await fetchIntegrationsData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to save Sales ledger mapping';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+    } finally {
+      setSavingSalesMapping(false);
+    }
+  };
+
+  const handleDeleteSalesLedgerMapping = async () => {
+    if (!currentBusiness || !activeSalesLedgerMapping) return;
+    setSalesMappingSaveError(null);
+    setSalesMappingSaveSuccess(null);
+
+    if (!isBusinessAdmin) {
+      const msg = 'Only business owners or admins can remove the Tally Sales ledger mapping.';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    setDeletingSalesMapping(true);
+    try {
+      const { error } = await supabase.rpc('delete_tally_sales_ledger_mapping', {
+        p_mapping_id: activeSalesLedgerMapping.id,
+      });
+      if (error) throw error;
+
+      setSalesLedgerName('');
+      setSalesLedgerGuid('');
+      const okMsg = 'Removed default Sales ledger mapping.';
+      setSalesMappingSaveSuccess(okMsg);
+      toast.success(okMsg);
+      await fetchIntegrationsData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to remove Sales ledger mapping';
+      setSalesMappingSaveError(msg);
+      toast.error(msg);
+    } finally {
+      setDeletingSalesMapping(false);
     }
   };
 
@@ -1258,6 +1583,154 @@ python -m app.main sync-once`}
                             </td>
                           </tr>
                         ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Default Sales Ledger Mapping (for Outbound Invoices) */}
+          <div className="space-y-3 p-4 rounded-xl bg-slate-50 border border-slate-200">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+              <div>
+                <Label className="text-xs font-bold text-slate-900">
+                  Default Sales Ledger Mapping (Sales Ledger for Outbound Invoices)
+                </Label>
+                <p className="text-[11px] text-slate-500">
+                  Configure the single default TallyPrime Sales ledger used when exporting RecoverFlow invoices (separate from Cash / Bank receipt ledgers).
+                </p>
+              </div>
+              {boundCompanyId && (
+                <span className="text-[11px] font-mono text-slate-600">
+                  {connection?.external_company_name || 'Bound Company'} ({boundCompanyId})
+                </span>
+              )}
+            </div>
+
+            {!connection ? (
+              <div className="text-xs text-slate-500">
+                Connect TallyPrime and bind a company to configure the default Sales ledger mapping.
+              </div>
+            ) : (
+              <>
+                <form onSubmit={handleSaveSalesLedgerMapping} className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+                  <div className="md:col-span-5 space-y-1">
+                    <Label htmlFor="tally-sales-ledger-name" className="text-[11px] font-semibold text-slate-700">
+                      Tally Sales Ledger Name
+                    </Label>
+                    <Input
+                      id="tally-sales-ledger-name"
+                      type="text"
+                      value={salesLedgerName}
+                      onChange={(e) => setSalesLedgerName(e.target.value)}
+                      placeholder="e.g. Sales Accounts or RF Test Sales"
+                      disabled={savingSalesMapping || deletingSalesMapping || !isBusinessAdmin || !boundCompanyId}
+                      className="h-9 text-xs bg-white"
+                      required
+                    />
+                  </div>
+
+                  <div className="md:col-span-4 space-y-1">
+                    <Label htmlFor="tally-sales-ledger-guid" className="text-[11px] font-semibold text-slate-700">
+                      Tally Ledger GUID (Optional)
+                    </Label>
+                    <Input
+                      id="tally-sales-ledger-guid"
+                      type="text"
+                      value={salesLedgerGuid}
+                      onChange={(e) => setSalesLedgerGuid(e.target.value)}
+                      placeholder="Optional Tally GUID"
+                      disabled={savingSalesMapping || deletingSalesMapping || !isBusinessAdmin || !boundCompanyId}
+                      className="h-9 text-xs bg-white font-mono"
+                    />
+                  </div>
+
+                  <div className="md:col-span-3 flex items-center gap-2">
+                    <Button
+                      type="submit"
+                      size="sm"
+                      disabled={savingSalesMapping || deletingSalesMapping || !isBusinessAdmin || !boundCompanyId || !salesLedgerName.trim()}
+                      className="flex-1 h-9 text-xs bg-blue-600 hover:bg-blue-700 text-white"
+                    >
+                      {savingSalesMapping ? 'Saving...' : activeSalesLedgerMapping ? 'Update Sales Ledger' : 'Save Sales Ledger'}
+                    </Button>
+                    {activeSalesLedgerMapping && isBusinessAdmin && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={handleDeleteSalesLedgerMapping}
+                        disabled={savingSalesMapping || deletingSalesMapping}
+                        className="h-9 text-xs border-rose-200 text-rose-700 hover:bg-rose-50"
+                      >
+                        {deletingSalesMapping ? 'Removing...' : 'Remove'}
+                      </Button>
+                    )}
+                  </div>
+                </form>
+
+                {!isBusinessAdmin && (
+                  <p className="text-[11px] text-amber-700">
+                    Read-only: business owner or admin role is required to modify the Tally Sales ledger mapping.
+                  </p>
+                )}
+                {!boundCompanyId && (
+                  <p className="text-[11px] text-amber-700">
+                    Bind a Tally company above before configuring the default Sales ledger mapping.
+                  </p>
+                )}
+                {salesMappingSaveError && (
+                  <p className="text-[11px] text-rose-600 font-medium">{salesMappingSaveError}</p>
+                )}
+                {salesMappingSaveSuccess && (
+                  <p className="text-[11px] text-emerald-700 font-medium">{salesMappingSaveSuccess}</p>
+                )}
+                {salesLedgerMappingsError && (
+                  <p className="text-[11px] text-rose-600 font-medium">
+                    Failed to load Sales ledger mapping: {salesLedgerMappingsError}
+                  </p>
+                )}
+
+                <div className="border border-slate-200 rounded-xl overflow-x-auto bg-white text-xs">
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase font-semibold text-slate-500">
+                      <tr>
+                        <th className="py-2 px-3">Bound Company</th>
+                        <th className="py-2 px-3">Tally Sales Ledger Name</th>
+                        <th className="py-2 px-3">Tally Ledger GUID</th>
+                        <th className="py-2 px-3">Updated</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {loading ? (
+                        <tr>
+                          <td colSpan={4} className="text-center py-4 text-slate-400">
+                            Loading Sales ledger mapping...
+                          </td>
+                        </tr>
+                      ) : !activeSalesLedgerMapping ? (
+                        <tr>
+                          <td colSpan={4} className="text-center py-4 text-slate-400">
+                            No default Sales ledger configured for this company yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        <tr className="hover:bg-slate-50">
+                          <td className="py-2 px-3 font-mono text-[11px] text-slate-600">
+                            {activeSalesLedgerMapping.external_company_id}
+                          </td>
+                          <td className="py-2 px-3 font-medium text-slate-900">
+                            {activeSalesLedgerMapping.tally_ledger_name}
+                          </td>
+                          <td className="py-2 px-3 font-mono text-[11px] text-slate-600">
+                            {activeSalesLedgerMapping.tally_ledger_guid || '-'}
+                          </td>
+                          <td className="py-2 px-3 text-slate-600">
+                            {formatDateTime(activeSalesLedgerMapping.updated_at)}
+                          </td>
+                        </tr>
                       )}
                     </tbody>
                   </table>

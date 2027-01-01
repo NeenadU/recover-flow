@@ -2,7 +2,32 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
-import { BusinessSettings, Customer, Invoice, InvoiceItem, InvoiceStatus } from '@/types/database';
+import {
+  BusinessSettings,
+  Customer,
+  Invoice,
+  InvoiceItem,
+  InvoiceStatus,
+  TallyConnectionStatus,
+  TallyCustomerSourceMappingSummary,
+  TallyInvoiceSourceMappingSummary,
+  TallyOutboundEntitlementStatus,
+  TallyOutboundOperationSummary,
+  TallySalesLedgerMapping,
+} from '@/types/database';
+import {
+  ActiveTallyConnectionRef,
+  selectRelevantTallyConnection,
+} from '@/lib/tally/outboundPaymentStatus';
+import {
+  canShowPushInvoiceToTally,
+  getOutboundInvoiceStatusPresentation,
+  isSalesVoucherOutboundAvailable,
+  selectAuthoritativeOutboundInvoiceOperations,
+  selectInvoiceSourceMappings,
+  selectSalesLedgerMapping,
+} from '@/lib/tally/outboundInvoiceStatus';
+import { selectCustomerSourceMappings } from '@/lib/tally/outboundCustomerStatus';
 import { extractErrorMessage } from '@/lib/auth/onboardingRouting';
 import { buildInvoiceFormDefaults, calculateEditedInvoiceTotals, calculateInvoiceTotals, resolveCreateInvoiceNumberPayload } from '@/lib/invoiceNumbering';
 import { deriveCanonicalInvoiceStatus, formatCurrency, formatDate, getBusinessLocalDateStr, getInvoiceOverdueDays, getOverdueDays, hasReliableDueDate, isInvoiceOverdue } from '@/lib/formatters';
@@ -48,10 +73,15 @@ import {
   Layers,
   Upload,
   Edit,
+  Send,
+  Loader2,
+  AlertTriangle,
+  XCircle,
+  Clock,
 } from 'lucide-react';
 
 export const InvoicesPage: React.FC = () => {
-  const { currentBusiness, settings, refreshBusiness } = useAuth();
+  const { currentBusiness, currentRole, settings, refreshBusiness } = useAuth();
   const businessTimeZone = settings?.timezone || 'Asia/Kolkata';
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -106,6 +136,59 @@ export const InvoicesPage: React.FC = () => {
   const [editNotes, setEditNotes] = useState('');
   const [isUpdatingInv, setIsUpdatingInv] = useState(false);
 
+  // Tally Outbound Sales Voucher Availability & Persisted Status
+  const [salesExportEnabled, setSalesExportEnabled] = useState(false);
+  const [activeTallyConnection, setActiveTallyConnection] = useState<ActiveTallyConnectionRef | null>(null);
+  const [salesLedgerMapping, setSalesLedgerMapping] = useState<TallySalesLedgerMapping | null>(null);
+  const [outboundInvoiceOps, setOutboundInvoiceOps] = useState<Record<string, TallyOutboundOperationSummary>>({});
+  const [invoiceSourceMappings, setInvoiceSourceMappings] = useState<Record<string, TallyInvoiceSourceMappingSummary>>({});
+  const [customerSourceMappings, setCustomerSourceMappings] = useState<Record<string, TallyCustomerSourceMappingSummary>>({});
+  const [outboundStatusLoading, setOutboundStatusLoading] = useState(true);
+  const [outboundStatusError, setOutboundStatusError] = useState<string | null>(null);
+  const [enqueuingInvoiceId, setEnqueuingInvoiceId] = useState<string | null>(null);
+  const [outboundActionErrors, setOutboundActionErrors] = useState<Record<string, string>>({});
+  const fetchRequestIdRef = useRef(0);
+
+  useEffect(() => {
+    setSalesExportEnabled(false);
+    setActiveTallyConnection(null);
+    setSalesLedgerMapping(null);
+    setOutboundInvoiceOps({});
+    setInvoiceSourceMappings({});
+    setCustomerSourceMappings({});
+    setOutboundStatusLoading(Boolean(currentBusiness?.id));
+    setOutboundStatusError(null);
+    setOutboundActionErrors({});
+
+    if (!currentBusiness?.id) return;
+    let cancelled = false;
+    const checkSalesAvailability = async () => {
+      try {
+        const { data, error } = await supabase.rpc('get_tally_outbound_entitlement_status', {
+          p_business_id: currentBusiness.id,
+        });
+        if (cancelled) return;
+        if (error) {
+          console.error('Error checking Tally outbound Sales availability:', error);
+          setSalesExportEnabled(false);
+          return;
+        }
+        setSalesExportEnabled(
+          isSalesVoucherOutboundAvailable((data || null) as TallyOutboundEntitlementStatus | null),
+        );
+      } catch (err) {
+        if (!cancelled) {
+          console.error('Unexpected error checking Tally Sales availability:', err);
+          setSalesExportEnabled(false);
+        }
+      }
+    };
+    void checkSalesAvailability();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentBusiness?.id]);
+
   const editComputedTotals = useMemo(
     () =>
       calculateEditedInvoiceTotals({
@@ -118,42 +201,199 @@ export const InvoicesPage: React.FC = () => {
   );
 
   const fetchInvoices = useCallback(async () => {
-    if (!currentBusiness) return;
+    const requestId = ++fetchRequestIdRef.current;
+
+    if (!currentBusiness) {
+      setInvoices([]);
+      setCustomers([]);
+      setActiveTallyConnection(null);
+      setSalesLedgerMapping(null);
+      setOutboundInvoiceOps({});
+      setInvoiceSourceMappings({});
+      setCustomerSourceMappings({});
+      setOutboundStatusLoading(false);
+      setOutboundStatusError(null);
+      setLoading(false);
+      return;
+    }
+
+    const targetBusinessId = currentBusiness.id;
     setLoading(true);
+    setOutboundStatusLoading(true);
+    setOutboundStatusError(null);
 
     try {
-      const { data: invData, error: invErr } = await supabase
-        .from('invoices')
-        .select('*, customer:customers(*), items:invoice_items(*)')
-        .eq('business_id', currentBusiness.id)
-        .order('invoice_date', { ascending: false });
+      const [invRes, custRes, connRes, outOpRes, mapRes, salesMapRes] = await Promise.all([
+        supabase
+          .from('invoices')
+          .select('*, customer:customers(*), items:invoice_items(*)')
+          .eq('business_id', targetBusinessId)
+          .order('invoice_date', { ascending: false }),
+        supabase
+          .from('customers')
+          .select('*')
+          .eq('business_id', targetBusinessId)
+          .order('name'),
+        supabase
+          .from('integration_connections')
+          .select('id, provider, status, external_company_id')
+          .eq('business_id', targetBusinessId)
+          .in('provider', ['tally', 'tallyprime']),
+        supabase
+          .from('tally_outbound_operations')
+          .select('id, payment_id, customer_id, invoice_id, operation_type, connection_id, external_company_id, status, tally_voucher_number, tally_ledger_guid, tally_ledger_name, completed_at, verified_at, updated_at, created_at')
+          .eq('business_id', targetBusinessId)
+          .eq('operation_type', 'create_sales_voucher'),
+        supabase
+          .from('source_mappings')
+          .select('id, entity_type, internal_record_id, connection_id, external_company_id, external_id, external_reference')
+          .eq('business_id', targetBusinessId)
+          .in('entity_type', ['invoice', 'customer']),
+        supabase
+          .from('tally_sales_ledger_mappings')
+          .select('id, business_id, connection_id, external_company_id, tally_ledger_name, tally_ledger_guid, updated_by, created_at, updated_at')
+          .eq('business_id', targetBusinessId),
+      ]);
 
-      if (invErr) throw invErr;
+      if (requestId !== fetchRequestIdRef.current) return;
 
-      const { data: custData, error: custErr } = await supabase
-        .from('customers')
-        .select('*')
-        .eq('business_id', currentBusiness.id)
-        .order('name');
-
-      if (custErr) throw custErr;
+      if (invRes.error) throw invRes.error;
+      if (custRes.error) throw custRes.error;
 
       // Normalize canonical invoice status in business timezone
       const todayStr = getBusinessLocalDateStr(businessTimeZone);
-      const updatedInvoices = ((invData || []) as Invoice[]).map((inv) => ({
+      const updatedInvoices = ((invRes.data || []) as Invoice[]).map((inv) => ({
         ...inv,
         status: deriveCanonicalInvoiceStatus(inv, businessTimeZone, todayStr),
       }));
 
       setInvoices(updatedInvoices);
-      setCustomers((custData || []) as Customer[]);
+      setCustomers((custRes.data || []) as Customer[]);
+
+      if (connRes.error || outOpRes.error || mapRes.error || salesMapRes.error) {
+        console.error(
+          'Error fetching Tally invoice outbound status:',
+          connRes.error || outOpRes.error || mapRes.error || salesMapRes.error,
+        );
+        setActiveTallyConnection(null);
+        setSalesLedgerMapping(null);
+        setOutboundInvoiceOps({});
+        setInvoiceSourceMappings({});
+        setCustomerSourceMappings({});
+        setOutboundStatusError('Tally sync status unavailable');
+      } else {
+        const relevantConn = selectRelevantTallyConnection(
+          (connRes.data || []) as Array<{
+            id: string;
+            provider: string;
+            status: TallyConnectionStatus;
+            external_company_id: string | null;
+          }>,
+        );
+        const allMappings = (mapRes.data || []) as Array<
+          TallyInvoiceSourceMappingSummary & { entity_type?: string }
+        >;
+        setActiveTallyConnection(relevantConn);
+        setSalesLedgerMapping(
+          selectSalesLedgerMapping((salesMapRes.data || []) as TallySalesLedgerMapping[], relevantConn),
+        );
+        setOutboundInvoiceOps(
+          selectAuthoritativeOutboundInvoiceOperations(
+            (outOpRes.data || []) as TallyOutboundOperationSummary[],
+            relevantConn,
+          ),
+        );
+        setInvoiceSourceMappings(
+          selectInvoiceSourceMappings(
+            allMappings.filter((m) => m.entity_type === 'invoice'),
+            relevantConn,
+          ),
+        );
+        setCustomerSourceMappings(
+          selectCustomerSourceMappings(
+            allMappings.filter((m) => m.entity_type === 'customer'),
+            relevantConn,
+          ),
+        );
+        setOutboundStatusError(null);
+      }
     } catch (err) {
+      if (requestId !== fetchRequestIdRef.current) return;
       console.error('Error fetching invoices:', err);
       toast.error('Failed to load invoices');
+      setActiveTallyConnection(null);
+      setSalesLedgerMapping(null);
+      setOutboundInvoiceOps({});
+      setInvoiceSourceMappings({});
+      setCustomerSourceMappings({});
+      setOutboundStatusError('Tally sync status unavailable');
     } finally {
-      setLoading(false);
+      if (requestId === fetchRequestIdRef.current) {
+        setOutboundStatusLoading(false);
+        setLoading(false);
+      }
     }
-  }, [currentBusiness]);
+  }, [currentBusiness, businessTimeZone]);
+
+  const isInvoiceOutboundEligible = useCallback(
+    (inv: Invoice) =>
+      canShowPushInvoiceToTally({
+        invoice: inv,
+        currentBusinessId: currentBusiness?.id,
+        currentRole,
+        salesExportEnabled,
+        outboundStatusLoading,
+        outboundStatusError,
+        activeConnection: activeTallyConnection,
+        salesLedgerMapping,
+        customerMapping: customerSourceMappings[inv.customer_id],
+        operation: outboundInvoiceOps[inv.id],
+        mapping: invoiceSourceMappings[inv.id],
+      }),
+    [
+      currentBusiness?.id,
+      currentRole,
+      salesExportEnabled,
+      outboundStatusLoading,
+      outboundStatusError,
+      activeTallyConnection,
+      salesLedgerMapping,
+      customerSourceMappings,
+      outboundInvoiceOps,
+      invoiceSourceMappings,
+    ],
+  );
+
+  const handlePushInvoiceToTally = async (inv: Invoice) => {
+    if (!isInvoiceOutboundEligible(inv) || enqueuingInvoiceId) return;
+    setEnqueuingInvoiceId(inv.id);
+    setOutboundActionErrors((prev) => {
+      const next = { ...prev };
+      delete next[inv.id];
+      return next;
+    });
+
+    try {
+      const { data, error } = await supabase.rpc('enqueue_tally_outbound_invoice', {
+        p_invoice_id: inv.id,
+      });
+      if (error) throw error;
+
+      const result = (data || {}) as { status?: string; already_enqueued?: boolean };
+      if (result.already_enqueued) {
+        toast.info(`Invoice ${inv.invoice_number} is already queued for Tally (${result.status || 'pending'}).`);
+      } else {
+        toast.success(`Invoice ${inv.invoice_number} queued for Tally sync.`);
+      }
+      await fetchInvoices();
+    } catch (err: unknown) {
+      const msg = extractErrorMessage(err, 'Failed to queue invoice for Tally');
+      setOutboundActionErrors((prev) => ({ ...prev, [inv.id]: msg }));
+      toast.error(msg);
+    } finally {
+      setEnqueuingInvoiceId(null);
+    }
+  };
 
   useEffect(() => {
     fetchInvoices();
@@ -975,76 +1215,152 @@ export const InvoicesPage: React.FC = () => {
                         </td>
 
                         <td className="py-3 px-4 text-right">
-                          <div className="flex items-center justify-end gap-1">
-                            {remaining > 0 && inv.status !== 'cancelled' && (
-                              <>
+                          <div className="flex flex-col items-end gap-1">
+                            <div className="flex items-center justify-end gap-1">
+                              {isInvoiceOutboundEligible(inv) && (
                                 <Button
                                   size="sm"
-                                  onClick={() => handleOpenPay(inv)}
-                                  className="h-7 px-2 text-[11px] bg-emerald-600 hover:bg-emerald-700 text-white rounded-md"
-                                  title="Record Payment"
+                                  variant="outline"
+                                  onClick={() => handlePushInvoiceToTally(inv)}
+                                  disabled={enqueuingInvoiceId === inv.id}
+                                  className="h-7 px-2 text-[11px] font-medium text-indigo-700 border-indigo-200 hover:bg-indigo-50 rounded-lg disabled:opacity-50"
+                                  title="Push Invoice to Tally"
                                 >
-                                  <CreditCard className="w-3 h-3 mr-1" />
-                                  Pay
+                                  {enqueuingInvoiceId === inv.id ? (
+                                    <>
+                                      <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                                      Pushing...
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Send className="w-3 h-3 mr-1" />
+                                      Push to Tally
+                                    </>
+                                  )}
                                 </Button>
-
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  onClick={() => {
-                                    setReminderInitialIds(undefined);
-                                    setReminderTarget(inv);
-                                  }}
-                                  className="h-7 w-7 p-0 text-[#25D366] hover:bg-emerald-50 rounded-lg"
-                                  title="WhatsApp Reminder"
-                                >
-                                  <MessageSquare className="w-3.5 h-3.5 fill-current" />
-                                </Button>
-                              </>
-                            )}
-
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => generateInvoicePDF(inv)}
-                              className="h-7 w-7 p-0 text-slate-600 hover:bg-slate-100 rounded-lg"
-                              title="Download PDF"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                            </Button>
-
-                            <DropdownMenu>
-                              <DropdownMenuTrigger asChild>
-                                <Button variant="ghost" className="h-7 w-7 p-0 rounded-lg">
-                                  <MoreVertical className="w-3.5 h-3.5 text-slate-500" />
-                                </Button>
-                              </DropdownMenuTrigger>
-                              <DropdownMenuContent align="end" className="text-xs">
-                                <DropdownMenuItem onClick={() => setViewInvoice(inv)}>
-                                  <Eye className="w-3.5 h-3.5 mr-2" />
-                                  Preview Invoice Details
-                                </DropdownMenuItem>
-                                {inv.status !== 'cancelled' && (
-                                  <DropdownMenuItem onClick={() => handleOpenEditInvoice(inv)}>
-                                    <Edit className="w-3.5 h-3.5 mr-2" />
-                                    Edit Invoice Details
-                                  </DropdownMenuItem>
-                                )}
-                                <DropdownMenuItem onClick={() => generateInvoicePDF(inv)}>
-                                  <Download className="w-3.5 h-3.5 mr-2" />
-                                  Download PDF File
-                                </DropdownMenuItem>
-                                {Number(inv.paid_amount) === 0 && inv.status !== 'cancelled' && (
-                                  <DropdownMenuItem
-                                    onClick={() => handleCancelInvoice(inv)}
-                                    className="text-rose-600"
+                              )}
+                              {remaining > 0 && inv.status !== 'cancelled' && (
+                                <>
+                                  <Button
+                                    size="sm"
+                                    onClick={() => handleOpenPay(inv)}
+                                    className="h-7 px-2 text-[11px] bg-emerald-600 hover:bg-emerald-700 text-white rounded-md"
+                                    title="Record Payment"
                                   >
-                                    <Trash2 className="w-3.5 h-3.5 mr-2" />
-                                    Cancel Invoice
+                                    <CreditCard className="w-3 h-3 mr-1" />
+                                    Pay
+                                  </Button>
+
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    onClick={() => {
+                                      setReminderInitialIds(undefined);
+                                      setReminderTarget(inv);
+                                    }}
+                                    className="h-7 w-7 p-0 text-[#25D366] hover:bg-emerald-50 rounded-lg"
+                                    title="WhatsApp Reminder"
+                                  >
+                                    <MessageSquare className="w-3.5 h-3.5 fill-current" />
+                                  </Button>
+                                </>
+                              )}
+
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => generateInvoicePDF(inv)}
+                                className="h-7 w-7 p-0 text-slate-600 hover:bg-slate-100 rounded-lg"
+                                title="Download PDF"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </Button>
+
+                              <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                  <Button variant="ghost" className="h-7 w-7 p-0 rounded-lg">
+                                    <MoreVertical className="w-3.5 h-3.5 text-slate-500" />
+                                  </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="end" className="text-xs">
+                                  <DropdownMenuItem onClick={() => setViewInvoice(inv)}>
+                                    <Eye className="w-3.5 h-3.5 mr-2" />
+                                    Preview Invoice Details
                                   </DropdownMenuItem>
-                                )}
-                              </DropdownMenuContent>
-                            </DropdownMenu>
+                                  {inv.status !== 'cancelled' && (
+                                    <DropdownMenuItem onClick={() => handleOpenEditInvoice(inv)}>
+                                      <Edit className="w-3.5 h-3.5 mr-2" />
+                                      Edit Invoice Details
+                                    </DropdownMenuItem>
+                                  )}
+                                  <DropdownMenuItem onClick={() => generateInvoicePDF(inv)}>
+                                    <Download className="w-3.5 h-3.5 mr-2" />
+                                    Download PDF File
+                                  </DropdownMenuItem>
+                                  {Number(inv.paid_amount) === 0 && inv.status !== 'cancelled' && (
+                                    <DropdownMenuItem
+                                      onClick={() => handleCancelInvoice(inv)}
+                                      className="text-rose-600"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5 mr-2" />
+                                      Cancel Invoice
+                                    </DropdownMenuItem>
+                                  )}
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                            </div>
+                            {(() => {
+                              const pres = getOutboundInvoiceStatusPresentation(
+                                outboundInvoiceOps[inv.id],
+                                invoiceSourceMappings[inv.id],
+                                salesExportEnabled && !outboundStatusLoading && !outboundStatusError && Boolean(activeTallyConnection),
+                              );
+                              if (pres) {
+                                const toneClass =
+                                  pres.tone === 'success'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : pres.tone === 'info'
+                                      ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                      : pres.tone === 'warning'
+                                        ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                        : pres.tone === 'error'
+                                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                          : 'bg-slate-100 text-slate-700 border-slate-200';
+                                return (
+                                  <span
+                                    title={pres.tooltip}
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-medium ${toneClass}`}
+                                  >
+                                    {pres.tone === 'success' && <CheckCircle2 className="w-3 h-3 shrink-0" />}
+                                    {pres.tone === 'info' && <Loader2 className="w-3 h-3 shrink-0 animate-spin" />}
+                                    {pres.tone === 'warning' && <AlertTriangle className="w-3 h-3 shrink-0" />}
+                                    {pres.tone === 'error' && <XCircle className="w-3 h-3 shrink-0" />}
+                                    {pres.tone === 'neutral' && <Clock className="w-3 h-3 shrink-0" />}
+                                    <span>{pres.label}</span>
+                                  </span>
+                                );
+                              }
+                              if (salesExportEnabled && outboundStatusLoading) {
+                                return (
+                                  <span className="text-[10px] font-medium text-slate-400">
+                                    Checking Tally status...
+                                  </span>
+                                );
+                              }
+                              if (salesExportEnabled && outboundStatusError) {
+                                return (
+                                  <span className="text-[10px] font-medium text-amber-700">
+                                    {outboundStatusError}
+                                  </span>
+                                );
+                              }
+                              return null;
+                            })()}
+                            {outboundActionErrors[inv.id] && (
+                              <span className="text-[10px] font-medium text-rose-600">
+                                {outboundActionErrors[inv.id]}
+                              </span>
+                            )}
                           </div>
                         </td>
                       </tr>

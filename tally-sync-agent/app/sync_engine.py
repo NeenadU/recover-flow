@@ -169,16 +169,17 @@ class SyncEngine:
         records: List[Dict[str, Any]],
         checkpoint_val: Optional[str],
     ) -> Dict[str, int]:
-        totals = {"processed": 0, "created": 0, "updated": 0, "failed": 0}
+        totals = {"processed": 0, "created": 0, "updated": 0, "failed": 0, "deferred": 0}
         if not records:
             return totals
 
         batches = self._chunk(records)
         all_batches_ok = True
+        has_deferred = False
 
         for idx, batch in enumerate(batches):
             is_last = idx == len(batches) - 1
-            batch_ckpt = checkpoint_val if (is_last and all_batches_ok) else None
+            batch_ckpt = checkpoint_val if (is_last and all_batches_ok and not has_deferred) else None
             try:
                 resp = self.retry_manager.execute(
                     lambda b=batch, c=batch_ckpt: self.api_client.push_batch(
@@ -196,6 +197,10 @@ class SyncEngine:
                 totals["created"] += int(resp.get("created", 0))
                 totals["updated"] += int(resp.get("updated", 0))
                 totals["failed"] += int(resp.get("failed", 0))
+                batch_deferred = int(resp.get("deferred", 0))
+                totals["deferred"] += batch_deferred
+                if batch_deferred > 0:
+                    has_deferred = True
             except NonRetryableError:
                 raise
             except Exception as exc:
@@ -204,7 +209,7 @@ class SyncEngine:
                 self.logger.error(f"Persisting failed batch for retry ({entity_type}): {exc}")
                 self.checkpoints.enqueue_failed_batch(company_id, entity_type, batch, str(exc))
 
-        if all_batches_ok and checkpoint_val:
+        if all_batches_ok and not has_deferred and checkpoint_val:
             self.checkpoints.set_checkpoint(company_id, entity_type, checkpoint_val)
 
         return totals
@@ -392,6 +397,7 @@ class SyncEngine:
                     replay_stats["failed"] == 0
                     and replay_stats["failed_batches"] == 0
                     and sales_stats["failed"] == 0
+                    and sales_stats.get("deferred", 0) == 0
                     and receipt_stats["failed"] == 0
                 ):
                     try:

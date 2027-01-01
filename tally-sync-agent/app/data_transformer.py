@@ -268,6 +268,10 @@ class TallyDataTransformer:
             party_name,
         )
 
+        narration_text = str(raw.get("narration") or "TallyPrime Sales Voucher").strip()
+        corr_match = re.search(r"\[RF-INV-KEY:([^\]]+)\]", narration_text)
+        outbound_correlation_key = corr_match.group(1).strip() if corr_match and corr_match.group(1).strip() else None
+
         payload = {
             "external_id": str(raw.get("guid") or inv_num).strip(),
             "invoice_number": inv_num,
@@ -281,12 +285,14 @@ class TallyDataTransformer:
             "discount": 0.0,
             "tax_amount": tax_amount,
             "total_amount": total_amount,
-            "description": str(raw.get("narration") or "TallyPrime Sales Voucher").strip(),
+            "description": narration_text,
             "is_cancelled": is_cancelled,
         }
         payload["source_hash"] = compute_source_hash(payload)
         payload["external_version"] = external_version
         payload["tally_bill_ref"] = tally_bill_ref
+        if outbound_correlation_key:
+            payload["outbound_correlation_key"] = outbound_correlation_key
         return payload
 
     @staticmethod

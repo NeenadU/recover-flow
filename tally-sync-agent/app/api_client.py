@@ -245,19 +245,23 @@ class RecoverFlowApiClient:
         tally_voucher_number: Optional[str] = None,
         created_in_tally: bool = True,
         verified_in_tally: bool = True,
+        verification_evidence: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "action": "ack_operation",
+            "operation_id": operation_id,
+            "claim_token": claim_token,
+            "tally_voucher_guid": tally_voucher_guid,
+            "tally_voucher_master_id": tally_voucher_master_id,
+            "tally_voucher_number": tally_voucher_number,
+            "created_in_tally": bool(created_in_tally),
+            "verified_in_tally": bool(verified_in_tally),
+        }
+        if verification_evidence is not None:
+            payload["verification_evidence"] = verification_evidence
         return self._post(
             "tally-outbound",
-            {
-                "action": "ack_operation",
-                "operation_id": operation_id,
-                "claim_token": claim_token,
-                "tally_voucher_guid": tally_voucher_guid,
-                "tally_voucher_master_id": tally_voucher_master_id,
-                "tally_voucher_number": tally_voucher_number,
-                "created_in_tally": bool(created_in_tally),
-                "verified_in_tally": bool(verified_in_tally),
-            },
+            payload,
             additional_non_retryable_statuses=(400, 404, 422),
         )
 
