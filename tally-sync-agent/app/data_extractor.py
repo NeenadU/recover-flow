@@ -166,11 +166,13 @@ class TallyDataExtractor:
             xml_req,
             operation=f"targeted ledger extraction ({clean_name})",
         )
-        if root.find(".//COLLECTION") is None:
+        collections = root.findall(".//DATA/COLLECTION")
+        if len(collections) != 1:
             raise TallyProtocolError(
-                f"Malformed Tally ledger lookup response for '{clean_name}': missing COLLECTION element"
+                f"Malformed Tally ledger lookup response for '{clean_name}': "
+                f"expected 1 DATA/COLLECTION element, found {len(collections)}"
             )
-        rows = self.parse_ledgers_xml(root, filter_customer_group=filter_customer_group)
+        rows = self.parse_ledgers_xml(collections[0], filter_customer_group=filter_customer_group)
         if not filter_customer_group and any(not str(row.get("name") or "").strip() for row in rows):
             raise TallyProtocolError(
                 f"Malformed Tally ledger lookup response for '{clean_name}': missing ledger name"

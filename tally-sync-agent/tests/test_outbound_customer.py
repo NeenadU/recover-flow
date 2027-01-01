@@ -515,6 +515,84 @@ class TestOutboundCustomerLedger(unittest.TestCase):
         ext_inbound = TallyDataExtractor(_FakeJsonTally({"ledgers": [{"parent": "Sundry Debtors"}, {"name": "   ", "parent": "Sundry Debtors"}]}))
         self.assertEqual(ext_inbound.fetch_ledger_by_name("RF Outbound Customer 1", company_name="Test Co"), [])
 
+    def test_cmpinfo_metadata_ignored_and_collection_validation_enforced(self):
+        cmpinfo_block = "<DESC><CMPINFO><COMPANY>1</COMPANY><LEDGER>27</LEDGER><VOUCHER>9</VOUCHER></CMPINFO></DESC>"
+
+        # 1. CMPINFO metadata + empty DATA/COLLECTION -> zero matches
+        xml_empty = f"<ENVELOPE><HEADER><VERSION>1</VERSION><STATUS>1</STATUS></HEADER><BODY>{cmpinfo_block}<DATA><COLLECTION ISMSTDEPTYPE=\"Yes\" MSTDEPTYPE=\"8\">   </COLLECTION></DATA></BODY></ENVELOPE>"
+        ext_empty = TallyDataExtractor(_FakeTally(raw_single_ledger_xml=xml_empty))
+        self.assertEqual(
+            ext_empty.fetch_ledger_by_name("RF Outbound Cust Test 001", company_name="Test Co", filter_customer_group=False),
+            [],
+        )
+
+        # 2. CMPINFO metadata + valid customer ledger -> returns actual ledger only
+        xml_cust = (
+            f"<ENVELOPE><BODY>{cmpinfo_block}<DATA><COLLECTION>"
+            "<LEDGER NAME=\"RF Outbound Cust Test 001\"><PARENT>Sundry Debtors</PARENT><GUID>g-cust-1</GUID></LEDGER>"
+            "</COLLECTION></DATA></BODY></ENVELOPE>"
+        )
+        ext_cust = TallyDataExtractor(_FakeTally(raw_single_ledger_xml=xml_cust))
+        cust_rows = ext_cust.fetch_ledger_by_name("RF Outbound Cust Test 001", company_name="Test Co", filter_customer_group=False)
+        self.assertEqual(len(cust_rows), 1)
+        self.assertEqual(cust_rows[0]["guid"], "g-cust-1")
+
+        # 3 & 6. CMPINFO metadata + non-customer ledger -> inbound skips it, outbound blocks import
+        xml_non_cust = (
+            f"<ENVELOPE><BODY>{cmpinfo_block}<DATA><COLLECTION>"
+            "<LEDGER NAME=\"RF Outbound Customer 1\"><PARENT>Sundry Creditors</PARENT><GUID>g-cred-1</GUID></LEDGER>"
+            "</COLLECTION></DATA></BODY></ENVELOPE>"
+        )
+        tally_non_cust = _FakeTally(raw_single_ledger_xml=xml_non_cust)
+        ext_non_cust = TallyDataExtractor(tally_non_cust)
+        self.assertEqual(ext_non_cust.fetch_ledger_by_name("RF Outbound Customer 1", company_name="Test Co"), [])
+
+        snap = _sample_customer_snapshot()
+        api_col = _FakeApi(
+            ops=[{"operation_id": "op-cmp-col", "claim_token": "tok-cmp-col", "operation_type": "create_customer_ledger", "requires_tally_lookup": False}],
+            gate_payload=snap,
+        )
+        worker_col = OutboundReceiptWorker(AgentConfig(bound_company_id="comp-guid-1", bound_company_name="Test Co"), tally_non_cust, api_col)
+        res_col = worker_col.run_once(limit=1)
+        self.assertEqual(res_col["conflicts"], 1)
+        self.assertEqual(api_col.failed[0]["error_code"], "ledger_name_conflict")
+        self.assertEqual(len(tally_non_cust.imported_xmls), 0)
+
+        # 4. Nameless genuine ledger inside DATA/COLLECTION still raises TallyProtocolError and blocks import
+        xml_nameless = (
+            f"<ENVELOPE><BODY>{cmpinfo_block}<DATA><COLLECTION>"
+            "<LEDGER><PARENT>Sundry Creditors</PARENT></LEDGER>"
+            "</COLLECTION></DATA></BODY></ENVELOPE>"
+        )
+        tally_nameless = _FakeTally(raw_single_ledger_xml=xml_nameless)
+        with self.assertRaises(TallyProtocolError):
+            TallyDataExtractor(tally_nameless).fetch_ledger_by_name("RF Outbound Customer 1", company_name="Test Co", filter_customer_group=False)
+        api_nameless = _FakeApi(
+            ops=[{"operation_id": "op-cmp-nameless", "claim_token": "tok-cmp-nameless", "operation_type": "create_customer_ledger", "requires_tally_lookup": False}],
+            gate_payload=snap,
+        )
+        res_nameless = OutboundReceiptWorker(AgentConfig(bound_company_id="comp-guid-1", bound_company_name="Test Co"), tally_nameless, api_nameless).run_once(limit=1)
+        self.assertEqual(res_nameless["ambiguous"], 1)
+        self.assertEqual(api_nameless.failed[0]["error_code"], "tally_lookup_error")
+        self.assertEqual(len(tally_nameless.imported_xmls), 0)
+
+        # 5 & 7. Missing or ambiguous DATA/COLLECTION fails closed and never imports
+        for bad_xml in (
+            f"<ENVELOPE><BODY>{cmpinfo_block}<DATA></DATA></BODY></ENVELOPE>",
+            f"<ENVELOPE><BODY>{cmpinfo_block}<DATA><COLLECTION></COLLECTION><COLLECTION></COLLECTION></DATA></BODY></ENVELOPE>",
+        ):
+            tally_bad = _FakeTally(raw_single_ledger_xml=bad_xml)
+            with self.assertRaises(TallyProtocolError):
+                TallyDataExtractor(tally_bad).fetch_ledger_by_name("RF Outbound Customer 1", company_name="Test Co", filter_customer_group=False)
+            api_bad = _FakeApi(
+                ops=[{"operation_id": "op-cmp-bad", "claim_token": "tok-cmp-bad", "operation_type": "create_customer_ledger", "requires_tally_lookup": False}],
+                gate_payload=snap,
+            )
+            res_bad = OutboundReceiptWorker(AgentConfig(bound_company_id="comp-guid-1", bound_company_name="Test Co"), tally_bad, api_bad).run_once(limit=1)
+            self.assertEqual(res_bad["ambiguous"], 1)
+            self.assertEqual(api_bad.failed[0]["error_code"], "tally_lookup_error")
+            self.assertEqual(len(tally_bad.imported_xmls), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
