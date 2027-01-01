@@ -1,13 +1,12 @@
 # RecoverFlow --- Engineering Handoff
 
-> Last updated: 2026-12-31\
+> Last updated: 2027-01-01\
 > Branch: `recoverflow-security-fixes`\
-> Latest commit: `a1af58d` ---
-> `feat: implement outbound Tally receipt synchronization`\
-> Remote status: synced with `origin/recoverflow-security-fixes` (with local uncommitted changes)\
-> Staging migrations: `000`--`018` applied (verified via `npx supabase migration list --remote`)\
-> Local-only migrations (unapplied to Staging): `20261231000019_tally_outbound_customers.sql` (Migration 019)\
-> Staging Edge Functions: `tally-pair` (v3, `verify_jwt: false`), `tally-sync` (v5, `verify_jwt: false`), `tally-outbound` (v5, `verify_jwt: false`)\
+> Latest commit: `f989bcc` ---
+> `fix: exclude Tally company metadata from ledger lookup` (preceded by `533440f` and `404e9d8`)\
+> Remote status: `ahead 3` of `origin/recoverflow-security-fixes` (`404e9d8`, `533440f`, and `f989bcc` not pushed; 5 untracked scratch artifacts preserved)\
+> Staging (`oxmxzisoysquoabnvlwu`) migrations: `000`--`019` verified as applied\
+> Staging Edge Functions (verified `ACTIVE`, `verify_jwt: false`): `tally-pair` (v3, untouched), `tally-sync` (v6), `tally-outbound` (v6)\
 > Production (`xboxpmihpscndexsxytq`): untouched; do not deploy without explicit owner
 > authorization.
 
@@ -1371,3 +1370,237 @@ repository remains the source of truth.
 1. Review the final Git diff and working tree.
 2. Keep Migration 019 local until ready for deployment.
 3. Prepare a separate Staging deployment plan (`oxmxzisoysquoabnvlwu`) with explicit owner authorization.
+
+------------------------------------------------------------------------
+
+# 22. Local Commit `404e9d8` & Pre-Staging Milestone State (2027-01-01)
+
+> **Status note (2027-01-01):** Outbound customer synchronization and the preceding Tally outbound/reconciliation work have been committed locally in `404e9d8` (`recoverflow-security-fixes`, `ahead 1` of `origin/recoverflow-security-fixes`, **not pushed**). This section supersedes the pre-commit working-tree status in Section 21 where applicable, while preserving all historical records. Customer outbound synchronization remains **not** Staging-deployed and **not** live-verified.
+
+## A. Commit & Deployment State
+
+- **Local commit**: `404e9d8` — `feat: add outbound Tally customer sync and reconciliation` (`41 files changed, 10,115 insertions(+), 151 deletions(-)`), **not pushed**.
+- **Staging (`oxmxzisoysquoabnvlwu`)**:
+  - Migrations `000`–`018` were previously verified as applied to Staging.
+  - Migration 019 (`supabase/migrations/20261231000019_tally_outbound_customers.sql`) is committed locally in `404e9d8` and has **NOT** been applied to Staging.
+  - Latest local changes to `supabase/functions/tally-outbound/index.ts` and `supabase/functions/tally-sync/index.ts` have **NOT** been deployed as part of the outbound customer-sync milestone.
+  - Last-recorded Staging Edge Function versions (`tally-pair` v3, `tally-sync` v5, `tally-outbound` v5) are preserved as historical records, not newly verified deployment results.
+- **Production (`xboxpmihpscndexsxytq`)**: untouched.
+- **Untracked scratch artifacts (5, excluded from commit `404e9d8`, preserved locally)**:
+  - `handoff-full-diff.txt`
+  - `migration013-enqueue-selection.txt`
+  - `payments-diff-remaining.txt`
+  - `recoverflow-review.diff`
+  - `tally-sync-agent/reconcile_op_3581ff44_snapshot.json`
+
+## B. Outbound Customer Sync & Final Filter Correction
+
+- Committed in `404e9d8`:
+  - Migration 019 (`supabase/migrations/20261231000019_tally_outbound_customers.sql`) and SQL regression test (`supabase/tests/migration019_tally_outbound_customers.sql`).
+  - Generalized `tally_outbound_operations` and `tally_outbound_attempts` supporting both `create_customer_ledger` and `create_receipt_voucher`.
+  - Customer snapshot (`private.build_tally_outbound_customer_snapshot`) and enqueue RPC (`public.enqueue_tally_outbound_customer`), plus `source_mappings` persistence on acknowledgement.
+  - Edge Function acknowledgement (`tally-outbound/index.ts`) and inbound/outbound race protection (`tally-sync/index.ts`).
+  - Python customer-ledger XML generation, marker lookup, verification, and ambiguous-timeout recovery (`outbound_xml.py`, `tally_client.py`, `outbound_worker.py`).
+  - Customers UI **Push to Tally** action and persisted operation status (`src/pages/Customers.tsx`, `src/lib/tally/outboundCustomerStatus.ts`).
+- **Final customer status filter correction (included in `404e9d8`)**:
+  - In `src/lib/tally/outboundCustomerStatus.ts`, `selectAuthoritativeOutboundCustomerOperations()` now uses:
+    ```ts
+    if (row.operation_type !== 'create_customer_ledger') continue;
+    ```
+    excluding rows with missing or different operation types.
+
+## C. Validation Results (Commit `404e9d8`)
+
+- **Run after the final one-line filter correction**:
+  - `npx tsc --noEmit`: **PASS**
+  - `npm run build:staging`: **PASS** *(emitted non-fatal warnings: deprecated `esbuild` option, outdated Browserslist data, and a bundle larger than 500 kB)*
+  - `git diff --cached --check`: **PASS**
+- **Broader previous validation run *(not rerun after the final one-line filter correction)***:
+  - Disposable PostgreSQL 17 replay (`000`–`019`): **PASS**
+  - SQL regression suites `013`–`019`: **PASS** (including Migration 017 independent runs: **3/3 PASS**)
+  - Python `unittest` suite: **PASS**
+  - Deno checks: **PASS**
+  - Node tests: **63/63 PASS**
+
+## D. Next Milestone
+
+1. Prepare a separately reviewed Staging deployment plan for Migration 019 and the corresponding Edge Function updates (`tally-outbound`, `tally-sync`).
+2. Before any remote operation:
+   - Verify the current Staging project ref (`oxmxzisoysquoabnvlwu`).
+   - Check the current remote migration list.
+   - Check deployed Edge Function versions.
+   - Obtain explicit owner authorization.
+3. After deployment, perform a controlled outbound customer-ledger test using a **fresh test customer** (do not reuse or mutate existing receipt-test records) and verify:
+   - TallyPrime ledger creation.
+   - Backend operation status (`succeeded`).
+   - Customer `source_mappings` record.
+   - RecoverFlow UI status.
+
+------------------------------------------------------------------------
+
+# 23. Phase 1C/1D: Collision Safety Fix & Controlled Staging Deployment (2027-01-01)
+
+> **Status note (2027-01-01):** Commit `533440f` and controlled Staging deployment of Migration 019 + `tally-outbound` v6 + `tally-sync` v6 to `oxmxzisoysquoabnvlwu` are complete and verified. Production (`xboxpmihpscndexsxytq`) remains untouched. Live Tally customer export has **not** been executed yet.
+
+## A. Commit `533440f` & Python Validation
+
+- **Commit**: `533440f` — `fix: prevent outbound Tally customer ledger name collisions` (unpushed; branch `recoverflow-security-fixes` is `ahead 2` of `origin/recoverflow-security-fixes`).
+- **Modified Python files**:
+  - `tally-sync-agent/app/data_extractor.py`
+  - `tally-sync-agent/app/outbound_worker.py`
+  - `tally-sync-agent/tests/test_outbound_customer.py`
+- **Fresh test & build results**:
+  - `python -m unittest tests.test_outbound_customer -v`: **13/13 PASS**
+  - `python -m unittest discover -s tests -v`: **85/85 PASS**
+  - `npm run build:staging`: **PASS** (`dist/` built in 3.20s; non-fatal Vite/Browserslist/chunk-size warnings only)
+
+## B. Staging Preflight & Reconciliation Diagnostics (`oxmxzisoysquoabnvlwu`)
+
+- Scoped to isolated test business `a6d62442-0abc-4581-b34d-ceea943690eb`, connection `11a2a77d-34ec-4594-8a85-a92360ad533a`, company GUID `35ca8353-db28-48f6-9e3e-eba6315b5bfe` (`RecoverFlow Incrremental Test`):
+  - Connection status: `reconciliation_required` (`last_sync_at`: `2026-12-30 18:43:42.74343+00`).
+  - Open `reconciliation_issues`: **3** (`missing_bill_details` on Invoices 1, 2, and 3 because Tally vouchers omitted a bill due date; no financial integrity issues).
+  - Pending `sync_field_conflicts`: **0**.
+  - Running `sync_logs`: **0** (latest syncs: 4 `completed`, 1 `partial` targeted sync with `records_failed = 0`).
+  - Outbound queue before deployment: **2** `create_receipt_voucher` operations (`succeeded`), **0** unfinished operations.
+
+## C. Recovery Checkpoint & Deployment Verification
+
+- **Backup location (outside repository, restricted ACL)**: `C:\Users\ninad\.recover-flow-backups\staging-m019-20270101-153941`
+  - `schema_public_private.sql`: **407,973 bytes** (`public` and `private` schemas)
+  - `data_public_private.sql`: **69,567 bytes** (`--data-only`, `public` and `private` schemas)
+  - Verified exact table & row coverage against live Staging counts: `private.tally_outbound_staging_allowlist` (1/1), `public.integration_connections` (2/2), `public.source_mappings` (11/11), `public.tally_outbound_operations` (2/2), `public.tally_outbound_attempts` (9/9).
+- **Migration 019**: `20261231000019_tally_outbound_customers.sql` applied via `npx supabase db push --linked --yes`; `npx supabase migration list --linked` confirms **000–019** parity on `oxmxzisoysquoabnvlwu`.
+- **Edge Functions deployed (`--no-verify-jwt --project-ref oxmxzisoysquoabnvlwu`)**:
+  - `tally-outbound`: **ACTIVE**, version **6**, `verify_jwt: false`
+  - `tally-sync`: **ACTIVE**, version **6**, `verify_jwt: false`
+  - `tally-pair`: **ACTIVE**, version **3**, `verify_jwt: false` (untouched)
+- **Post-deployment Staging data verification**:
+  - `tally_outbound_operations`: 2 total (`create_receipt_voucher` `succeeded`: 2, `create_customer_ledger`: 0).
+  - `source_mappings`: 11 total.
+  - `private.tally_outbound_staging_allowlist`: 1 row (`a6d62442-0abc-4581-b34d-ceea943690eb`).
+
+## D. Remaining Risks & Next Steps
+
+- **Git state**: `recoverflow-security-fixes` is `ahead 2` (`404e9d8`, `533440f`), unpushed; `HANDOFF.md` has unstaged updates; 5 scratch artifacts remain untracked.
+- **Reconciliation status**: The 3 open `missing_bill_details` issues on the isolated connection remain intentionally untouched; if `Push to Tally` or UI gating requires `connected` status or issue acknowledgement, resolve/acknowledge them only under explicit authorization.
+- **Next step**: Execute a controlled live outbound customer-ledger test on Staging using a fresh test customer after separate owner authorization.
+
+------------------------------------------------------------------------
+
+# 24. Phase 1E Pre-Test Blocker: `<CMPINFO><LEDGER>` Metadata Matched by `parse_ledgers_xml()` (2027-01-01)
+
+> **Status note (2027-01-01):** Phase 1E live outbound customer test **stopped during pre-test checks** before starting `dev:staging`, creating any customer, enqueueing any operation, or importing to TallyPrime. No application source code was modified.
+
+- **Pre-test verification results**:
+  - Staging ref (`oxmxzisoysquoabnvlwu`), `HEAD` (`533440f`), active Tally company (`RecoverFlow Incrremental Test`, GUID `35ca8353-db28-48f6-9e3e-eba6315b5bfe`), outbound entitlement (`a6d62442-0abc-4581-b34d-ceea943690eb`), and `.env.staging` URL (`https://oxmxzisoysquoabnvlwu.supabase.co`) all verified.
+  - `RF Outbound Cust Test 001` does **not** exist in RecoverFlow (`0` rows) or TallyPrime (`<DATA><COLLECTION>` empty) or `tally_outbound_operations` (`0` customer ops, `0` unfinished ops, `2` succeeded receipts, `11` source mappings).
+- **Root cause of blocker**:
+  - `TallyDataExtractor.parse_ledgers_xml()` (`tally-sync-agent/app/data_extractor.py`) uses `root.findall(".//LEDGER")`.
+  - Live TallyPrime XML Collection responses include `<BODY><DESC><CMPINFO><LEDGER>27</LEDGER></CMPINFO>` alongside `<BODY><DATA><COLLECTION>...</COLLECTION></DATA>`.
+  - Previously (`filter_customer_group=True`), `<CMPINFO><LEDGER>` was silently skipped because `parent=""` is not in `Sundry Debtors`.
+  - With `filter_customer_group=False` (outbound collision check in `fetch_ledger_by_name()`), `<CMPINFO><LEDGER>27</LEDGER>` is parsed as a ledger entry with `name=""`, causing `fetch_ledger_by_name(..., filter_customer_group=False)` to raise `TallyProtocolError: Malformed Tally ledger lookup response for 'RF Outbound Cust Test 001': missing ledger name`.
+- **Required fix (awaiting authorization)**: Scope `parse_ledgers_xml()` (or `fetch_ledger_by_name()` XML parsing) to `<DATA>//LEDGER` / `<COLLECTION>/LEDGER` instead of `.//LEDGER` so `<CMPINFO>` summary counts are excluded while malformed `<LEDGER>` elements inside `<COLLECTION>` still fail closed.
+
+------------------------------------------------------------------------
+
+# 25. Phase 1E Live Outbound Customer Synchronization Verified (`PASS`, 2027-01-01)
+
+> **Status note (2027-01-01):** Live end-to-end outbound customer synchronization (`RecoverFlow Staging -> TallyPrime`) **PASSED** on `oxmxzisoysquoabnvlwu` using commit `f989bcc`. Production (`xboxpmihpscndexsxytq`) remains untouched.
+
+## A. Commit `f989bcc` Fix & Regression Verification
+
+- **Commit**: `f989bcc` — `fix: exclude Tally company metadata from ledger lookup` (unpushed; branch `recoverflow-security-fixes` is `ahead 3` of `origin/recoverflow-security-fixes`).
+- **Fix summary**: `TallyDataExtractor.fetch_ledger_by_name()` (`tally-sync-agent/app/data_extractor.py`) now validates `len(root.findall(".//DATA/COLLECTION")) == 1` and passes `collections[0]` to `parse_ledgers_xml()`, excluding `<CMPINFO><LEDGER>` metadata while keeping missing/ambiguous collection checks and nameless-entry validation intact.
+- **Fresh Python tests**: `tests.test_outbound_customer` (**14/14 PASS**), full suite `discover -s tests` (**86/86 PASS**).
+
+## B. Live Outbound Customer Test Evidence (`2027-01-01`)
+
+- **Environment**: Staging `oxmxzisoysquoabnvlwu`, business `ninadTrader` (`a6d62442-0abc-4581-b34d-ceea943690eb`), connection `11a2a77d-34ec-4594-8a85-a92360ad533a`, Tally company `RecoverFlow Incrremental Test` (`35ca8353-db28-48f6-9e3e-eba6315b5bfe`), agent `790dd165-3083-4c43-b57f-617082c200a2` (`config.staging.isolated.json`).
+- **Customer created (Customers UI)**:
+  - **Customer UUID**: `9f72fd78-e91d-426c-972a-e48691613e6d`
+  - **Name**: `RF Outbound Cust Test 001` (`phone`: `9876543299`, `email`: `rf-outbound-cust-001@example.com`, `source`: `manual`)
+- **Outbound operation**:
+  - **Operation UUID**: `6b20852d-b8b4-47cf-b9f3-583f39365171`
+  - **Operation type**: `create_customer_ledger`, **Status**: `succeeded`, **Attempt count**: `1`
+  - **Idempotency key**: `rf-cust-9f72fd78-e91d-426c-972a-e48691613e6d-11a2a77d-34ec-4594-8a85-a92360ad533a`
+  - **Timestamps**: `created_at`: `2027-01-01 10:33:46.290711+00`, `verified_at` / `completed_at`: `2027-01-01 10:34:27.029694+00`
+- **Agent execution (`push-outbound-once --limit 1`)**:
+  - `{"status": "ok", "claimed": 1, "succeeded": 1, "skipped": 0, "failed": 0, "conflicts": 0, "ambiguous": 0, "errors": []}`
+- **TallyPrime independent verification**:
+  - **Ledger Name**: `RF Outbound Cust Test 001`, **Parent**: `Sundry Debtors`
+  - **Ledger GUID**: `35ca8353-db28-48f6-9e3e-eba6315b5bfe-000000d1`
+  - **Phone**: `9876543299`, **Email**: `rf-outbound-cust-001@example.com`
+  - **Narration / Marker**: `[RF-CUST-KEY:rf-cust-9f72fd78-e91d-426c-972a-e48691613e6d-11a2a77d-34ec-4594-8a85-a92360ad533a]` (`matched_by_correlation_marker: true`)
+- **Customer `source_mappings` record**:
+  - **Mapping ID**: `2d8f9c80-e7ec-40ec-a65a-399372413e61` (`entity_type`: `customer`, `external_id`: `35ca8353-db28-48f6-9e3e-eba6315b5bfe-000000d1`, `external_reference`: `RF Outbound Cust Test 001`, `internal_record_id`: `9f72fd78-e91d-426c-972a-e48691613e6d`, `last_synced_at`: `2027-01-01 10:34:27.029694+00`)
+- **Outbound attempt history (`tally_outbound_attempts`)**:
+  1. `e66e1b4e-593c-409c-8f1c-c27a32dfdfaf` — `enqueued` (`attempt_number`: `0`)
+  2. `0cdf45dd-31a3-41b8-aaf8-0f44adcf2b40` — `claimed` (`attempt_number`: `1`)
+  3. `b2264f12-1360-4fc7-ad34-8b13f5b94b8d` — `verifying` (`attempt_number`: `1`, `requires_tally_lookup`: `true`)
+  4. `c3d1f7dc-14cd-4398-b705-fa16cb06f91e` — `succeeded` (`attempt_number`: `1`, `created_in_tally`: `true`, `verified_in_tally`: `true`)
+- **Existing records intact**: `2` existing `create_receipt_voucher` `succeeded` operations untouched.
+- **Customers UI verification (owner-confirmed after refresh on `http://localhost:8081/`)**:
+  - `RF Outbound Cust Test 001` visible, displays **`Synced to Tally`** with ledger name `RF Outbound Cust Test 001`, and **Push to Tally** action is no longer shown.
+- **Duplicate prevention evidence (non-destructive)**:
+  - `public.enqueue_tally_outbound_customer` returns `already_enqueued: true` on matching `idempotency_key` without inserting.
+  - `idx_tally_outbound_ops_customer_company_unique` enforces uniqueness per `(business_id, connection_id, external_company_id, operation_type, customer_id)`.
+  - `private.build_tally_outbound_customer_snapshot` raises `23505` if `source_mappings` already maps the customer.
+  - `canShowPushCustomerToTally()` returns `false` whenever `operation || mapping` is present.
+
+## C. Pending Inbound Round-Trip Plan
+
+- No standalone `sync-customer` CLI subcommand exists; the agent supports `sync-sales-voucher --voucher-guid <guid>` (targeted) and `sync-once` (full incremental).
+- Next controlled test (awaiting separate authorization): create one Sales Voucher in `RecoverFlow Incrremental Test` for `RF Outbound Cust Test 001` and run `python -m app.main --config config.staging.isolated.json sync-sales-voucher --voucher-guid <guid>` to verify inbound round-trip reuse of `9f72fd78-e91d-426c-972a-e48691613e6d` without creating a duplicate customer.
+
+------------------------------------------------------------------------
+
+# 26. Phase 1F Controlled Customer Round-Trip Verification (`PASS`, 2027-01-01)
+
+> **Status note (2027-01-01):** Controlled inbound round-trip verification (`TallyPrime Sales Voucher -> RecoverFlow Staging`) for previously exported customer `RF Outbound Cust Test 001` **PASSED** on `oxmxzisoysquoabnvlwu`. Production (`xboxpmihpscndexsxytq`) remains untouched.
+
+## A. Test Sales Voucher & Targeted Sync Execution
+
+- **TallyPrime Sales Voucher created** (`RecoverFlow Incrremental Test`, `35ca8353-db28-48f6-9e3e-eba6315b5bfe`):
+  - **Voucher GUID**: `35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000007` (`voucher_number`: `4`, `date`: `20261231`)
+  - **Customer**: `RF Outbound Cust Test 001` (`ISBILLWISEON`: `Yes`, `Sundry Debtors`), **Sales ledger**: `RF Incremental Test Sales`
+  - **Amount**: `₹100.00`, **Bill allocation**: `New Ref` → `RF-CUST-ROUNDTRIP-001`
+- **Targeted inbound sync command**:
+  - `python -m app.main --config config.staging.isolated.json sync-sales-voucher --voucher-guid "35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000007"`
+  - **CLI result**: `status = "completed"`, `sync_log_id = "7e1c45aa-5179-4255-b3b9-16f031787468"`, `ledgers = {processed: 1, created: 0, updated: 1, failed: 0}`, `sales_vouchers = {processed: 1, created: 1, updated: 0, failed: 0}`
+  - **`sync_logs` record**: `status = "partial"` (expected for targeted `sync-sales-voucher`), `records_processed = 2`, `records_created = 1`, `records_updated = 1`, `records_failed = 0`, `error_details = []`.
+
+## B. Persisted Backend & UI Verification
+
+- **Customer reuse confirmed**:
+  - `customers_count`: **6** before → **6** after (`matching_cust_count`: **1**, UUID `9f72fd78-e91d-426c-972a-e48691613e6d`).
+  - Existing customer `source_mappings` row `2d8f9c80-e7ec-40ec-a65a-399372413e61` remains linked to `9f72fd78-e91d-426c-972a-e48691613e6d` / `35ca8353-db28-48f6-9e3e-eba6315b5bfe-000000d1`.
+  - Existing customer outbound operation `6b20852d-b8b4-47cf-b9f3-583f39365171` remains `succeeded`.
+- **Imported invoice & mapping**:
+  - **Invoice UUID**: `46f551c7-8f64-4e2c-b8d8-709ad0048a6c` (`invoice_number`: `4`, `customer_id`: `9f72fd78-e91d-426c-972a-e48691613e6d`, `invoice_date`: `2026-12-31`, `total_amount`: `100.00`, `paid_amount`: `0.00`, `status`: `unpaid`, `source`: `tally`)
+  - **Invoice `source_mappings` ID**: `5ef3e819-9215-44b3-8cc6-df74547554b5` (`entity_type`: `invoice`, `external_id`: `35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000007`, `tally_bill_ref`: `RF-CUST-ROUNDTRIP-001`)
+- **Existing payment & receipt isolation**: `payments_count` = **5** before → **5** after; `2` existing `create_receipt_voucher` `succeeded` operations remain intact.
+- **Invoices UI verification (owner-confirmed on `http://localhost:8081/`)**: Invoice #4 displayed under `RF Outbound Cust Test 001` with `₹100` total, `₹0` paid, `₹100` outstanding, and `Unpaid` status.
+- **Note / limitation**: `due_date` on Invoice #4 is `null` because TallyPrime's `fetch_bills_outstanding_for_party` returned `credit_period: ""` / no due date for the newly created bill.
+
+## C. Next Milestone
+
+- Push verified local commits (`404e9d8`, `533440f`, `f989bcc`) and finalize `HANDOFF.md` commit when authorized by the owner.
+- Optional: test an outbound `create_receipt_voucher` payment against Invoice #4 (`RF-CUST-ROUNDTRIP-001`) if end-to-end customer + invoice + receipt round-trip coverage is desired.
+
+------------------------------------------------------------------------
+
+# 27. Post-Phase 1F Handoff Reconciliation & Null Due-Date Assessment (2027-01-01)
+
+> **Status note (2027-01-01):** Read-only reconciliation of Git, Staging deployment, and null `due_date` behavior completed after Phase 1F `PASS`. No code, database, or deployment changes were made.
+
+- **Git & deployment summary**:
+  - Branch `recoverflow-security-fixes`, `HEAD` = `f989bcc`, `ahead 3` (`404e9d8`, `533440f`, `f989bcc`), unpushed.
+  - Staging (`oxmxzisoysquoabnvlwu`): Migrations `000`–`019` applied; `tally-outbound` v6, `tally-sync` v6, `tally-pair` v3 (`ACTIVE`, `verify_jwt: false`).
+  - Phase 1E (outbound customer sync) and Phase 1F (inbound round-trip reuse) verified `PASS`.
+  - Existing `missing_bill_details` reconciliation issues on connection `11a2a77d-34ec-4594-8a85-a92360ad533a` remain untouched.
+  - Production (`xboxpmihpscndexsxytq`) remains untouched.
+  - External Staging frontend hosting deployment remains unverified (only local `npm run build:staging` and `npm run dev:staging` were run).
+- **Null invoice `due_date` assessment (no code change required)**:
+  - `TallyDataTransformer.transform_sales_voucher()` (`tally-sync-agent/app/data_transformer.py`) leaves `due_date = None`, `due_date_status = 'missing'`, and `due_date_source = 'missing'` when TallyPrime's `BILLDUE` and `BILLCREDITPERIOD` are both empty; it intentionally never falls back to `invoice_date` or customer `payment_terms_days`.
+  - `hasReliableDueDate()`, `isInvoiceOverdue()`, `deriveCanonicalInvoiceStatus()`, `getInvoiceOverdueDays()` (`src/lib/formatters.ts`), and `FollowUps.tsx` / `Dashboard.tsx` / `Invoices.tsx` / `Reports.tsx` exclude `due_date_status = 'missing'` from overdue aging and reminders.
+  - Confirmed as expected source-data behavior; no code change is needed.
