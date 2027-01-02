@@ -279,7 +279,7 @@ export interface TallyOutboundOperationSummary {
   payment_id: string | null;
   customer_id?: string | null;
   invoice_id?: string | null;
-  operation_type?: 'create_receipt_voucher' | 'create_customer_ledger' | 'create_sales_voucher';
+  operation_type?: 'create_receipt_voucher' | 'create_customer_ledger' | 'create_sales_voucher' | 'cancel_sales_voucher';
   connection_id: string;
   external_company_id: string;
   status: TallyOutboundOperationStatus;
@@ -327,6 +327,8 @@ export interface TallyOutboundEntitlementStatus {
   reason?: string;
   sales_voucher_export_enabled?: boolean;
   has_compatible_sales_agent?: boolean;
+  sales_voucher_cancel_enabled?: boolean;
+  has_compatible_sales_cancel_agent?: boolean;
 }
 
 export interface SyncAgent {

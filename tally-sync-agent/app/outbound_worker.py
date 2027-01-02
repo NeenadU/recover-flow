@@ -8,14 +8,19 @@ from .outbound_xml import (
     OutboundValidationError,
     build_customer_ledger_import_xml,
     build_receipt_voucher_import_xml,
+    build_sales_voucher_cancel_xml,
     build_sales_voucher_import_xml,
     validate_customer_snapshot,
     validate_invoice_snapshot,
     validate_receipt_snapshot,
+    validate_sales_cancel_snapshot,
+    verify_bill_wise_outstanding_for_cancel,
     verify_customer_ledger,
     verify_existing_receipt_for_reconciliation,
     verify_receipt_voucher,
     verify_sales_voucher,
+    verify_sales_voucher_post_cancel,
+    verify_sales_voucher_pre_cancel,
 )
 from .retry_manager import NonRetryableError
 from .tally_client import (
@@ -563,6 +568,280 @@ class OutboundReceiptWorker:
             return "ambiguous"
         return verify_outcome
 
+    def _ack_verified_sales_cancel(
+        self,
+        op_id: str,
+        claim_token: str,
+        voucher: Dict[str, Any],
+        snapshot: Dict[str, Any],
+        min_alter_id: Optional[int] = None,
+    ) -> str:
+        ok, reasons, evidence = verify_sales_voucher_post_cancel(
+            voucher,
+            snapshot,
+            expected_company_id=self.config.bound_company_id or None,
+            min_alter_id=min_alter_id,
+        )
+        if not ok:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "tally_verification_mismatch",
+                f"Tally Sales voucher cancellation verification failed: {', '.join(reasons)}",
+                permanent=True,
+                details={"verification_reasons": reasons},
+            )
+            return "conflict"
+
+        try:
+            self.api.ack_outbound_operation(
+                operation_id=op_id,
+                claim_token=claim_token,
+                tally_voucher_guid=str(voucher["guid"]),
+                tally_voucher_master_id=voucher.get("master_id"),
+                tally_voucher_number=voucher.get("voucher_number") or snapshot.get("tally_voucher_number"),
+                created_in_tally=False,
+                verified_in_tally=True,
+                verification_evidence=evidence,
+            )
+            return "succeeded"
+        except NonRetryableError as exc:
+            self._safe_fail(op_id, claim_token, "ack_rejected", str(exc), permanent=True)
+            return "failed"
+        except ApiClientError as exc:
+            self._safe_fail(op_id, claim_token, "ack_failed", str(exc), permanent=False)
+            return "failed"
+
+    def _process_sales_cancel_operation(
+        self,
+        op_id: str,
+        claim_token: str,
+        snapshot: Dict[str, Any],
+        company_name: str,
+        was_previously_attempted: bool = False,
+        verify_only: bool = False,
+    ) -> str:
+        """Process one cancel_sales_voucher operation safely with pre/post GUID read-back."""
+        try:
+            validated = validate_sales_cancel_snapshot(
+                snapshot,
+                expected_company_id=self.config.bound_company_id,
+            )
+        except OutboundValidationError as exc:
+            self._safe_fail(op_id, claim_token, "snapshot_validation_failed", str(exc), permanent=True)
+            return "failed"
+
+        voucher_guid = validated["tally_voucher_guid"]
+
+        # 1. Pre-cancellation read-back by exact GUID
+        try:
+            pre_matches = self.tally.find_sales_voucher_by_guid(voucher_guid, company_name=company_name)
+        except (TallyConnectionError, TimeoutError, OSError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "ambiguous_timeout",
+                f"Tally Sales voucher GUID lookup timed out or failed: {exc}",
+                permanent=False,
+            )
+            return "ambiguous"
+        except (TallyCompanyUnavailableError, TallyProtocolError) as exc:
+            self._safe_fail(op_id, claim_token, "tally_lookup_error", str(exc), permanent=False)
+            return "ambiguous"
+
+        if not pre_matches:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "voucher_not_found",
+                f"Sales voucher GUID {voucher_guid} not found in TallyPrime for cancellation.",
+                permanent=True,
+            )
+            return "failed"
+
+        if len(pre_matches) > 1:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "duplicate_voucher_conflict",
+                f"Multiple Tally Sales vouchers ({len(pre_matches)}) matched GUID {voucher_guid}.",
+                permanent=True,
+            )
+            return "conflict"
+
+        pre_voucher = pre_matches[0]
+        # Safe recovery ONLY for previously attempted cancellations; on a fresh unattempted op,
+        # an already-cancelled voucher in Tally is an external cancellation conflict.
+        if pre_voucher.get("is_cancelled_flag") and not pre_voucher.get("is_deleted_flag"):
+            if was_previously_attempted:
+                return self._ack_verified_sales_cancel(
+                    op_id=op_id,
+                    claim_token=claim_token,
+                    voucher=pre_voucher,
+                    snapshot=snapshot,
+                )
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "external_cancellation_conflict",
+                "Sales voucher was already cancelled externally in TallyPrime before RecoverFlow attempted cancellation.",
+                permanent=True,
+                details={"matched_voucher_guid": str(pre_voucher.get("guid") or "")},
+            )
+            return "conflict"
+
+        pre_ok, pre_reasons = verify_sales_voucher_pre_cancel(
+            pre_voucher,
+            snapshot,
+            expected_company_id=self.config.bound_company_id or None,
+        )
+        if not pre_ok:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "tally_verification_mismatch",
+                f"Pre-cancellation Sales voucher verification failed: {', '.join(pre_reasons)}",
+                permanent=True,
+                details={"verification_reasons": pre_reasons},
+            )
+            return "conflict"
+
+        pre_alter_raw = str(pre_voucher.get("alter_id") or "").strip()
+        pre_alter_id = int(pre_alter_raw) if pre_alter_raw.isdigit() else None
+        pre_master_id = str(pre_voucher.get("master_id") or "").strip()
+
+        # 1b. Verify actual Tally bill-wise outstanding equals original unpaid invoice amount
+        try:
+            bills = self.tally.find_bill_outstanding_for_cancel(
+                validated["tally_bill_ref"],
+                validated["party_ledger_name"],
+                company_name=company_name,
+            )
+        except (TallyConnectionError, TimeoutError, OSError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "ambiguous_timeout",
+                f"Tally bill-wise outstanding lookup timed out or failed: {exc}",
+                permanent=False,
+            )
+            return "ambiguous"
+        except (TallyCompanyUnavailableError, TallyProtocolError) as exc:
+            self._safe_fail(op_id, claim_token, "tally_lookup_error", str(exc), permanent=False)
+            return "ambiguous"
+
+        bill_ok, bill_reasons = verify_bill_wise_outstanding_for_cancel(
+            bills,
+            snapshot,
+            expected_company_id=self.config.bound_company_id or None,
+        )
+        if not bill_ok:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "bill_outstanding_mismatch",
+                f"Tally bill-wise outstanding check failed before cancellation: {', '.join(bill_reasons)}",
+                permanent=True,
+                details={"verification_reasons": bill_reasons},
+            )
+            return "conflict"
+
+        if verify_only:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "cancel_disabled_verify_only",
+                "Sales Voucher cancellation is disabled; skipping new Cancel write after verifying voucher is still active.",
+                permanent=False,
+            )
+            return "failed"
+
+        # 2. Send ACTION='Cancel' XML using verified MASTER ID selector
+        try:
+            cancel_xml = build_sales_voucher_cancel_xml(
+                snapshot,
+                master_id=pre_master_id,
+                company_name=company_name or None,
+                expected_company_id=self.config.bound_company_id,
+            )
+            cancel_res = self.tally.cancel_sales_voucher(cancel_xml)
+        except (TallyConnectionError, TimeoutError, OSError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "ambiguous_timeout",
+                f"Tally Sales voucher cancel connection dropped or timed out: {exc}",
+                permanent=False,
+            )
+            return "ambiguous"
+        except TallyCompanyUnavailableError as exc:
+            self._safe_fail(op_id, claim_token, "company_unavailable", str(exc), permanent=False)
+            return "failed"
+        except TallyProtocolError as exc:
+            self._safe_fail(op_id, claim_token, "tally_protocol_error", str(exc), permanent=False)
+            return "ambiguous"
+
+        if cancel_res.get("errors", 0) > 0 or cancel_res.get("exceptions", 0) > 0 or cancel_res.get("line_error"):
+            try:
+                probe_matches = self.tally.find_sales_voucher_by_guid(voucher_guid, company_name=company_name)
+            except (TallyConnectionError, TallyCompanyUnavailableError, TallyProtocolError, TimeoutError, OSError):
+                probe_matches = []
+            if len(probe_matches) == 1 and probe_matches[0].get("is_cancelled_flag") and not probe_matches[0].get("is_deleted_flag"):
+                return self._ack_verified_sales_cancel(
+                    op_id=op_id,
+                    claim_token=claim_token,
+                    voucher=probe_matches[0],
+                    snapshot=snapshot,
+                    min_alter_id=pre_alter_id,
+                )
+            msg = cancel_res.get("line_error") or f"Tally reported errors={cancel_res.get('errors')}"
+            self._safe_fail(op_id, claim_token, "tally_cancel_rejected", msg, permanent=True)
+            return "failed"
+
+        # 3. Post-cancellation read-back of the same voucher
+        try:
+            post_matches = self.tally.find_sales_voucher_by_guid(voucher_guid, company_name=company_name)
+        except (TallyConnectionError, TimeoutError, OSError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "ambiguous_timeout",
+                f"Post-cancellation Tally lookup timed out or failed: {exc}",
+                permanent=False,
+            )
+            return "ambiguous"
+        except (TallyCompanyUnavailableError, TallyProtocolError) as exc:
+            self._safe_fail(op_id, claim_token, "tally_lookup_error", str(exc), permanent=False)
+            return "ambiguous"
+
+        if not post_matches:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "voucher_not_found_after_cancel",
+                f"Tally accepted cancellation but GUID {voucher_guid} was not found during read-back.",
+                permanent=False,
+            )
+            return "ambiguous"
+
+        if len(post_matches) > 1:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "duplicate_voucher_conflict",
+                f"Multiple Tally Sales vouchers ({len(post_matches)}) matched GUID {voucher_guid} after cancel.",
+                permanent=True,
+            )
+            return "conflict"
+
+        return self._ack_verified_sales_cancel(
+            op_id=op_id,
+            claim_token=claim_token,
+            voucher=post_matches[0],
+            snapshot=snapshot,
+            min_alter_id=pre_alter_id,
+        )
+
     def _hydrate_company_binding(self, force_heartbeat: bool = False) -> Optional[str]:
         """Populate bound_company_id/name from authenticated heartbeat when missing or required."""
         if self.config.bound_company_id and not force_heartbeat:
@@ -743,6 +1022,7 @@ class OutboundReceiptWorker:
             op_id = str(op.get("operation_id") or "")
             claim_token = str(op.get("claim_token") or "")
             requires_lookup = bool(op.get("requires_tally_lookup"))
+            was_previously_attempted = requires_lookup
 
             # Mandatory pre-export gate (claimed -> verifying) before ANY Tally write.
             try:
@@ -789,6 +1069,25 @@ class OutboundReceiptWorker:
                     claim_token=claim_token,
                     snapshot=snapshot,
                     company_name=company_name,
+                )
+                if outcome == "succeeded":
+                    summary["succeeded"] += 1
+                elif outcome == "conflict":
+                    summary["conflicts"] += 1
+                elif outcome == "ambiguous":
+                    summary["ambiguous"] += 1
+                else:
+                    summary["failed"] += 1
+                continue
+
+            if op_type == "cancel_sales_voucher":
+                outcome = self._process_sales_cancel_operation(
+                    op_id=op_id,
+                    claim_token=claim_token,
+                    snapshot=snapshot,
+                    company_name=company_name,
+                    was_previously_attempted=was_previously_attempted,
+                    verify_only=bool(gate.get("verify_only")),
                 )
                 if outcome == "succeeded":
                     summary["succeeded"] += 1

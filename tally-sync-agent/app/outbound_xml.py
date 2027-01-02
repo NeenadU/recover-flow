@@ -311,8 +311,9 @@ def parse_receipt_lookup_xml(root: ET.Element, remote_id: str) -> List[Dict[str,
         vch_type = (vch.get("VCHTYPE") or vch.findtext("VOUCHERTYPENAME") or "").strip()
         date_raw = (vch.findtext("DATE") or "").strip()
         party = (vch.findtext("PARTYLEDGERNAME") or "").strip()
-        is_cancelled = (vch.findtext("ISCANCELLED") or "No").strip().lower() == "yes"
-        is_deleted = (vch.findtext("ISDELETED") or "No").strip().lower() == "yes"
+        alter_id_raw = (vch.findtext("ALTERID") or "").strip() or None
+        is_cancelled_flag = (vch.findtext("ISCANCELLED") or "No").strip().lower() == "yes"
+        is_deleted_flag = (vch.findtext("ISDELETED") or "No").strip().lower() == "yes"
 
         party_amount: Optional[Decimal] = None
         cash_bank_ledger: Optional[str] = None
@@ -365,7 +366,7 @@ def parse_receipt_lookup_xml(root: ET.Element, remote_id: str) -> List[Dict[str,
                 "cash_bank_ledger_name": cash_bank_ledger,
                 "amount": party_amount,
                 "bill_allocations": bill_allocs,
-                "is_cancelled": is_cancelled or is_deleted,
+                "is_cancelled": is_cancelled_flag or is_deleted_flag,
                 "narration": narration,
                 "matched_by_correlation_marker": marker in narration,
             })
@@ -416,6 +417,487 @@ def verify_receipt_voucher(
         reasons.append("bill_allocations_mismatch")
 
     return (len(reasons) == 0, reasons)
+
+
+def validate_sales_cancel_snapshot(
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate Migration 022 cancel_sales_voucher payload_snapshot before querying or cancelling in Tally."""
+    if not isinstance(snapshot, dict):
+        raise OutboundValidationError("Outbound sales cancellation payload_snapshot must be a JSON object.")
+
+    company_id = str(snapshot.get("external_company_id") or "").strip()
+    if not company_id:
+        raise OutboundValidationError("Missing external_company_id in sales cancellation payload_snapshot.")
+    if expected_company_id and company_id != expected_company_id.strip():
+        raise OutboundValidationError(
+            f"Company binding mismatch: snapshot={company_id!r}, agent={expected_company_id.strip()!r}"
+        )
+
+    idempotency_key = str(snapshot.get("idempotency_key") or "").strip()
+    if not idempotency_key:
+        raise OutboundValidationError("Missing idempotency_key in sales cancellation payload_snapshot.")
+
+    invoice_id = str(snapshot.get("invoice_id") or "").strip()
+    if not invoice_id:
+        raise OutboundValidationError("Missing invoice_id in sales cancellation payload_snapshot.")
+
+    invoice_number = str(snapshot.get("invoice_number") or "").strip()
+    if not invoice_number:
+        raise OutboundValidationError("Missing invoice_number in sales cancellation payload_snapshot.")
+
+    tally_date = format_tally_date(str(snapshot.get("invoice_date") or ""))
+    total_amount = parse_decimal_2dp(snapshot.get("total_amount"), "total_amount")
+    if total_amount <= Decimal("0.00"):
+        raise OutboundValidationError("total_amount must be > 0 for sales cancellation.")
+
+    tally_voucher_guid = str(snapshot.get("tally_voucher_guid") or "").strip()
+    if not tally_voucher_guid:
+        raise OutboundValidationError("Missing tally_voucher_guid in sales cancellation payload_snapshot.")
+
+    tally_voucher_number = str(snapshot.get("tally_voucher_number") or "").strip() or None
+
+    tally_bill_ref = str(snapshot.get("tally_bill_ref") or "").strip()
+    if not tally_bill_ref:
+        raise OutboundValidationError("Missing tally_bill_ref in sales cancellation payload_snapshot.")
+
+    party_ledger_name = str(snapshot.get("party_ledger_name") or "").strip()
+    if not party_ledger_name:
+        raise OutboundValidationError("Missing party_ledger_name in sales cancellation payload_snapshot.")
+
+    reason = str(snapshot.get("cancellation_reason") or "").strip()
+    if len(reason) < 3 or len(reason) > 500:
+        raise OutboundValidationError("cancellation_reason must be 3-500 characters.")
+
+    expected_version_raw = snapshot.get("external_version")
+    expected_version: Optional[int] = None
+    if expected_version_raw is not None and str(expected_version_raw).strip() != "":
+        try:
+            expected_version = int(str(expected_version_raw).strip())
+        except ValueError as exc:
+            raise OutboundValidationError(f"Invalid external_version in snapshot: {expected_version_raw!r}") from exc
+        if expected_version < 0:
+            raise OutboundValidationError("external_version cannot be negative.")
+
+    return {
+        "idempotency_key": idempotency_key,
+        "external_company_id": company_id,
+        "invoice_id": invoice_id,
+        "invoice_number": invoice_number,
+        "tally_date": tally_date,
+        "total_amount": total_amount,
+        "tally_voucher_guid": tally_voucher_guid,
+        "tally_voucher_number": tally_voucher_number,
+        "tally_bill_ref": tally_bill_ref,
+        "party_ledger_name": party_ledger_name,
+        "party_ledger_guid": str(snapshot.get("party_ledger_guid") or "").strip() or None,
+        "cancellation_reason": reason,
+        "expected_external_version": expected_version,
+    }
+
+
+def build_find_sales_voucher_by_guid_xml(
+    voucher_guid: str,
+    company_name: Optional[str] = None,
+) -> str:
+    """Build TDL Export Collection query to fetch a single Sales voucher by exact GUID."""
+    clean_guid = _tdl_string_escape(voucher_guid)
+    if not clean_guid:
+        raise OutboundValidationError("voucher_guid is required for Sales voucher GUID lookup.")
+    escaped_guid = escape_xml(clean_guid)
+
+    return f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>RecoverFlowSalesGuidLookup</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        {_company_var(company_name)}
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="RecoverFlowSalesGuidLookup">
+            <TYPE>Voucher</TYPE>
+            <FILTER>RecoverFlowSalesGuidFilter</FILTER>
+            <FETCH>{_SALES_LOOKUP_FETCH}</FETCH>
+          </COLLECTION>
+          <SYSTEM TYPE="Formulae" NAME="RecoverFlowSalesGuidFilter">$VoucherTypeName = "Sales" AND $Guid = "{escaped_guid}"</SYSTEM>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"""
+
+
+def parse_sales_voucher_by_guid_xml(root: ET.Element, voucher_guid: str) -> List[Dict[str, Any]]:
+    """Parse TDL GUID lookup XML for Sales vouchers matching exact GUID."""
+    target = voucher_guid.strip()
+    matches: List[Dict[str, Any]] = []
+
+    for vch in root.findall(".//DATA/COLLECTION/VOUCHER"):
+        guid = (vch.findtext("GUID") or "").strip()
+        if not guid or guid != target:
+            continue
+
+        master_id = (vch.findtext("MASTERID") or "").strip() or None
+        alter_id_raw = (vch.findtext("ALTERID") or "").strip() or None
+        vch_remote_id = (vch.get("REMOTEID") or vch.findtext("REMOTEID") or "").strip()
+        vch_num = (vch.findtext("VOUCHERNUMBER") or "").strip() or None
+        vch_type = (vch.get("VCHTYPE") or vch.findtext("VOUCHERTYPENAME") or "").strip()
+        date_raw = (vch.findtext("DATE") or "").strip()
+        party = (vch.findtext("PARTYLEDGERNAME") or "").strip()
+        narration = (vch.findtext("NARRATION") or "").strip()
+        is_cancelled_flag = (vch.findtext("ISCANCELLED") or "No").strip().lower() == "yes"
+        is_deleted_flag = (vch.findtext("ISDELETED") or "No").strip().lower() == "yes"
+
+        party_amount: Optional[Decimal] = None
+        bill_allocs: List[Dict[str, Any]] = []
+        for entry in vch.findall(".//ALLLEDGERENTRIES.LIST"):
+            ledger_name = (entry.findtext("LEDGERNAME") or "").strip()
+            amt_raw = (entry.findtext("AMOUNT") or "").strip()
+            if ledger_name and ledger_name.lower() == party.lower() and amt_raw:
+                try:
+                    party_amount = abs(parse_decimal_2dp(amt_raw, "party_amount"))
+                except OutboundValidationError:
+                    party_amount = None
+                for bill in entry.findall(".//BILLALLOCATIONS.LIST"):
+                    b_name = (bill.findtext("NAME") or "").strip()
+                    b_type = (bill.findtext("BILLTYPE") or "").strip()
+                    b_amt_raw = (bill.findtext("AMOUNT") or "").strip()
+                    if b_name and b_amt_raw:
+                        try:
+                            b_amt = abs(parse_decimal_2dp(b_amt_raw, "bill_amount"))
+                            bill_allocs.append({
+                                "tally_bill_ref": b_name,
+                                "bill_type": b_type,
+                                "amount": b_amt,
+                            })
+                        except OutboundValidationError:
+                            pass
+
+        matches.append({
+            "guid": guid,
+            "master_id": master_id,
+            "alter_id": alter_id_raw,
+            "voucher_number": vch_num,
+            "voucher_type": vch_type,
+            "remote_id": vch_remote_id,
+            "date": date_raw,
+            "party_ledger_name": party,
+            "amount": party_amount,
+            "bill_allocations": bill_allocs,
+            "is_cancelled": is_cancelled_flag or is_deleted_flag,
+            "is_cancelled_flag": is_cancelled_flag,
+            "is_deleted_flag": is_deleted_flag,
+            "narration": narration,
+        })
+
+    return matches
+
+
+def build_find_bill_outstanding_xml(
+    bill_ref: str,
+    party_name: str,
+    company_name: Optional[str] = None,
+) -> str:
+    """Build TDL Export Collection query for a single bill-wise outstanding record."""
+    clean_bill = _tdl_string_escape(bill_ref)
+    clean_party = _tdl_string_escape(party_name)
+    if not clean_bill or not clean_party:
+        raise OutboundValidationError("bill_ref and party_name are required for bill outstanding lookup.")
+
+    return f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>RecoverFlowCancelBillCheck</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        {_company_var(company_name)}
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="RecoverFlowCancelBillCheck">
+            <TYPE>Bill</TYPE>
+            <FILTER>RecoverFlowCancelBillFilter</FILTER>
+            <FETCH>NAME,PARENT,BILLDATE,BILLDUE,OPENINGBALANCE,CLOSINGBALANCE</FETCH>
+          </COLLECTION>
+          <SYSTEM TYPE="Formulae" NAME="RecoverFlowCancelBillFilter">$Name = "{escape_xml(clean_bill)}" AND $Parent = "{escape_xml(clean_party)}"</SYSTEM>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"""
+
+
+def parse_bill_outstanding_xml(
+    root: ET.Element,
+    bill_ref: str,
+    party_name: str,
+) -> List[Dict[str, Any]]:
+    """Parse TDL Bill Collection XML for exact bill_ref + party_name."""
+    target_bill = bill_ref.strip().lower()
+    target_party = party_name.strip().lower()
+    matches: List[Dict[str, Any]] = []
+
+    for elem in root.findall(".//DATA/COLLECTION/BILL"):
+        name = (elem.findtext("NAME") or "").strip()
+        parent = (elem.findtext("PARENT") or "").strip()
+        if not name or name.lower() != target_bill or parent.lower() != target_party:
+            continue
+
+        closing_raw = (elem.findtext("CLOSINGBALANCE") or "").strip()
+        opening_raw = (elem.findtext("OPENINGBALANCE") or "").strip()
+        closing_amt: Optional[Decimal] = None
+        opening_amt: Optional[Decimal] = None
+        if closing_raw:
+            try:
+                closing_amt = abs(parse_decimal_2dp(closing_raw, "closing_balance"))
+            except OutboundValidationError:
+                closing_amt = None
+        if opening_raw:
+            try:
+                opening_amt = abs(parse_decimal_2dp(opening_raw, "opening_balance"))
+            except OutboundValidationError:
+                opening_amt = None
+
+        matches.append({
+            "name": name,
+            "parent": parent,
+            "opening_balance": opening_amt,
+            "closing_balance": closing_amt,
+        })
+
+    return matches
+
+
+def verify_bill_wise_outstanding_for_cancel(
+    bills: List[Dict[str, Any]],
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+) -> Tuple[bool, List[str]]:
+    """Verify Tally bill-wise outstanding equals the original unpaid invoice amount."""
+    v = validate_sales_cancel_snapshot(snapshot, expected_company_id=expected_company_id)
+    if not bills:
+        return (False, ["bill_outstanding_not_found"])
+    if len(bills) > 1:
+        return (False, [f"ambiguous_bill_outstanding:{len(bills)}"])
+
+    bill = bills[0]
+    reasons: List[str] = []
+    closing_amt = bill.get("closing_balance")
+    opening_amt = bill.get("opening_balance")
+    if closing_amt is None:
+        reasons.append("missing_bill_closing_balance")
+    elif closing_amt != v["total_amount"]:
+        reasons.append(f"bill_closing_balance_mismatch:{closing_amt}!={v['total_amount']}")
+
+    if opening_amt is not None and opening_amt != v["total_amount"]:
+        reasons.append(f"bill_opening_balance_mismatch:{opening_amt}!={v['total_amount']}")
+
+    return (len(reasons) == 0, reasons)
+
+
+def build_sales_voucher_cancel_xml(
+    snapshot: Dict[str, Any],
+    master_id: Optional[str] = None,
+    company_name: Optional[str] = None,
+    expected_company_id: Optional[str] = None,
+) -> str:
+    """Build documented TallyPrime Import XML with ACTION='Cancel' and TAGNAME='MASTER ID'.
+
+    Never deletes or recreates the voucher.
+    """
+    v = validate_sales_cancel_snapshot(snapshot, expected_company_id=expected_company_id)
+    raw_master_id = str(master_id if master_id is not None else snapshot.get("tally_voucher_master_id") or "").strip()
+    if not raw_master_id or not raw_master_id.isdigit():
+        raise OutboundValidationError("Verified numeric MASTER ID is required for Sales Voucher cancellation XML.")
+
+    expected_snapshot_master = str(snapshot.get("tally_voucher_master_id") or "").strip()
+    if expected_snapshot_master and raw_master_id != expected_snapshot_master:
+        raise OutboundValidationError(
+            f"MASTER ID mismatch: voucher={raw_master_id!r}, snapshot={expected_snapshot_master!r}"
+        )
+
+    tally_dd_mmm_yyyy = datetime.strptime(v["tally_date"], "%Y%m%d").strftime("%d-%b-%Y")
+
+    return f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Import</TALLYREQUEST>
+    <TYPE>Data</TYPE>
+    <ID>Vouchers</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        {_company_var(company_name)}
+      </STATICVARIABLES>
+    </DESC>
+    <DATA>
+      <TALLYMESSAGE>
+        <VOUCHER DATE="{tally_dd_mmm_yyyy}" TAGNAME="MASTER ID" TAGVALUE="{escape_xml(raw_master_id)}" ACTION="Cancel" VCHTYPE="Sales">
+          <NARRATION>{escape_xml(v["cancellation_reason"])}</NARRATION>
+        </VOUCHER>
+      </TALLYMESSAGE>
+    </DATA>
+  </BODY>
+</ENVELOPE>"""
+
+
+def _parse_alter_id(raw_alter_id: Any) -> Optional[int]:
+    if raw_alter_id is None:
+        return None
+    text = str(raw_alter_id).strip()
+    if not text:
+        return None
+    if not text.isdigit():
+        return -1
+    return int(text)
+
+
+def verify_sales_voucher_pre_cancel(
+    voucher: Dict[str, Any],
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+) -> Tuple[bool, List[str]]:
+    """Verify an active Sales voucher in TallyPrime before sending ACTION='Cancel'."""
+    v = validate_sales_cancel_snapshot(snapshot, expected_company_id=expected_company_id)
+    reasons: List[str] = []
+
+    if voucher.get("is_deleted_flag"):
+        reasons.append("voucher_deleted_in_tally")
+    elif voucher.get("is_cancelled_flag") or voucher.get("is_cancelled"):
+        reasons.append("voucher_already_cancelled")
+
+    guid = str(voucher.get("guid") or "").strip()
+    if guid != v["tally_voucher_guid"]:
+        reasons.append(f"guid_mismatch:{guid!r}!={v['tally_voucher_guid']!r}")
+
+    master_id = str(voucher.get("master_id") or "").strip()
+    if not master_id or not master_id.isdigit():
+        reasons.append("missing_or_invalid_master_id")
+    else:
+        expected_master = str(snapshot.get("tally_voucher_master_id") or "").strip()
+        if expected_master and master_id != expected_master:
+            reasons.append(f"master_id_mismatch:{master_id!r}!={expected_master!r}")
+
+    if str(voucher.get("voucher_type") or "").strip().lower() != "sales":
+        reasons.append(f"voucher_type_mismatch:{voucher.get('voucher_type')!r}")
+
+    if str(voucher.get("date") or "").strip() != v["tally_date"]:
+        reasons.append(f"date_mismatch:{voucher.get('date')!r}!={v['tally_date']!r}")
+
+    if str(voucher.get("party_ledger_name") or "").strip().lower() != v["party_ledger_name"].lower():
+        reasons.append(f"party_ledger_mismatch:{voucher.get('party_ledger_name')!r}!={v['party_ledger_name']!r}")
+
+    vch_num = str(voucher.get("voucher_number") or "").strip()
+    if v["tally_voucher_number"] and vch_num != v["tally_voucher_number"]:
+        reasons.append(f"voucher_number_mismatch:{vch_num!r}!={v['tally_voucher_number']!r}")
+
+    alter_id = _parse_alter_id(voucher.get("alter_id"))
+    if alter_id is not None and alter_id < 0:
+        reasons.append(f"invalid_alter_id:{voucher.get('alter_id')!r}")
+    elif v["expected_external_version"] is not None:
+        if alter_id is None:
+            reasons.append("missing_alter_id_for_version_check")
+        elif alter_id != v["expected_external_version"]:
+            reasons.append(f"alter_id_mismatch:{alter_id}!={v['expected_external_version']}")
+
+    vch_amt = voucher.get("amount")
+    if vch_amt is None or vch_amt != v["total_amount"]:
+        reasons.append(f"amount_mismatch:{vch_amt!r}!={v['total_amount']!r}")
+
+    bill_allocs = voucher.get("bill_allocations") or []
+    expected_bills = Counter([(v["tally_bill_ref"].strip().lower(), f"{v['total_amount']:.2f}")])
+    actual_new_refs = Counter(
+        (str(a.get("tally_bill_ref") or "").strip().lower(), f"{a['amount']:.2f}")
+        for a in bill_allocs
+        if str(a.get("bill_type") or "").strip().lower() == "new ref"
+    )
+    other_allocs = [
+        a for a in bill_allocs if str(a.get("bill_type") or "").strip().lower() != "new ref"
+    ]
+    if other_allocs:
+        reasons.append("unexpected_non_new_ref_allocations")
+    if actual_new_refs != expected_bills:
+        reasons.append("bill_allocations_mismatch")
+
+    return (len(reasons) == 0, reasons)
+
+
+def verify_sales_voucher_post_cancel(
+    voucher: Dict[str, Any],
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+    min_alter_id: Optional[int] = None,
+) -> Tuple[bool, List[str], Dict[str, Any]]:
+    """Verify read-back Sales voucher is cancelled in TallyPrime and build Migration 022 ack evidence."""
+    v = validate_sales_cancel_snapshot(snapshot, expected_company_id=expected_company_id)
+    reasons: List[str] = []
+
+    if voucher.get("is_deleted_flag"):
+        reasons.append("voucher_deleted_instead_of_cancelled")
+    elif not voucher.get("is_cancelled_flag"):
+        reasons.append("voucher_not_cancelled")
+
+    guid = str(voucher.get("guid") or "").strip()
+    if guid != v["tally_voucher_guid"]:
+        reasons.append(f"guid_mismatch:{guid!r}!={v['tally_voucher_guid']!r}")
+
+    master_id = str(voucher.get("master_id") or "").strip()
+    if not master_id or not master_id.isdigit():
+        reasons.append("missing_or_invalid_master_id")
+    else:
+        expected_master = str(snapshot.get("tally_voucher_master_id") or "").strip()
+        if expected_master and master_id != expected_master:
+            reasons.append(f"master_id_mismatch:{master_id!r}!={expected_master!r}")
+
+    if str(voucher.get("voucher_type") or "").strip().lower() != "sales":
+        reasons.append(f"voucher_type_mismatch:{voucher.get('voucher_type')!r}")
+
+    if str(voucher.get("date") or "").strip() != v["tally_date"]:
+        reasons.append(f"date_mismatch:{voucher.get('date')!r}!={v['tally_date']!r}")
+
+    if str(voucher.get("party_ledger_name") or "").strip().lower() != v["party_ledger_name"].lower():
+        reasons.append(f"party_ledger_mismatch:{voucher.get('party_ledger_name')!r}!={v['party_ledger_name']!r}")
+
+    vch_num = str(voucher.get("voucher_number") or "").strip()
+    if v["tally_voucher_number"] and vch_num != v["tally_voucher_number"]:
+        reasons.append(f"voucher_number_mismatch:{vch_num!r}!={v['tally_voucher_number']!r}")
+
+    alter_id = _parse_alter_id(voucher.get("alter_id"))
+    if alter_id is not None and alter_id < 0:
+        reasons.append(f"invalid_alter_id:{voucher.get('alter_id')!r}")
+    elif alter_id is not None:
+        if min_alter_id is not None and alter_id < min_alter_id:
+            reasons.append(f"stale_alter_id:{alter_id}<{min_alter_id}")
+        if v["expected_external_version"] is not None and alter_id < v["expected_external_version"]:
+            reasons.append(f"stale_alter_id:{alter_id}<{v['expected_external_version']}")
+
+    evidence: Dict[str, Any] = {
+        "voucher_type": voucher.get("voucher_type"),
+        "is_cancelled": bool(voucher.get("is_cancelled_flag")) and not bool(voucher.get("is_deleted_flag")),
+        "date": voucher.get("date"),
+        "party_ledger_name": voucher.get("party_ledger_name"),
+        "tally_voucher_guid": guid,
+        "tally_voucher_number": vch_num or v["tally_voucher_number"],
+        "tally_bill_ref": v["tally_bill_ref"],
+    }
+    if alter_id is not None and alter_id >= 0:
+        evidence["alter_id"] = str(alter_id)
+
+    return (len(reasons) == 0, reasons, evidence)
 
 
 def verify_existing_receipt_for_reconciliation(
@@ -962,8 +1444,9 @@ def parse_sales_voucher_lookup_xml(root: ET.Element, remote_id: str) -> List[Dic
         vch_type = (vch.get("VCHTYPE") or vch.findtext("VOUCHERTYPENAME") or "").strip()
         date_raw = (vch.findtext("DATE") or "").strip()
         party = (vch.findtext("PARTYLEDGERNAME") or "").strip()
-        is_cancelled = (vch.findtext("ISCANCELLED") or "No").strip().lower() == "yes"
-        is_deleted = (vch.findtext("ISDELETED") or "No").strip().lower() == "yes"
+        alter_id_raw = (vch.findtext("ALTERID") or "").strip() or None
+        is_cancelled_flag = (vch.findtext("ISCANCELLED") or "No").strip().lower() == "yes"
+        is_deleted_flag = (vch.findtext("ISDELETED") or "No").strip().lower() == "yes"
 
         party_amount: Optional[Decimal] = None
         sales_ledgers: List[Tuple[str, Decimal]] = []
@@ -1006,6 +1489,7 @@ def parse_sales_voucher_lookup_xml(root: ET.Element, remote_id: str) -> List[Dic
             matches.append({
                 "guid": guid,
                 "master_id": master_id,
+                "alter_id": alter_id_raw,
                 "voucher_number": vch_num,
                 "voucher_type": vch_type,
                 "remote_id": vch_remote_id or target,
@@ -1015,7 +1499,9 @@ def parse_sales_voucher_lookup_xml(root: ET.Element, remote_id: str) -> List[Dic
                 "sales_ledger_count": len(sales_ledgers),
                 "amount": party_amount,
                 "bill_allocations": bill_allocs,
-                "is_cancelled": is_cancelled or is_deleted,
+                "is_cancelled": is_cancelled_flag or is_deleted_flag,
+                "is_cancelled_flag": is_cancelled_flag,
+                "is_deleted_flag": is_deleted_flag,
                 "narration": narration,
                 "matched_by_correlation_marker": marker in narration,
             })
@@ -1078,3 +1564,484 @@ def verify_sales_voucher(
         reasons.append("bill_allocations_mismatch")
 
     return (len(reasons) == 0, reasons)
+
+
+def validate_sales_cancel_snapshot(
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate Migration 022 cancel_sales_voucher payload_snapshot before querying or cancelling in Tally."""
+    if not isinstance(snapshot, dict):
+        raise OutboundValidationError("Outbound sales cancellation payload_snapshot must be a JSON object.")
+
+    company_id = str(snapshot.get("external_company_id") or "").strip()
+    if not company_id:
+        raise OutboundValidationError("Missing external_company_id in sales cancellation payload_snapshot.")
+    if expected_company_id and company_id != expected_company_id.strip():
+        raise OutboundValidationError(
+            f"Company binding mismatch: snapshot={company_id!r}, agent={expected_company_id.strip()!r}"
+        )
+
+    idempotency_key = str(snapshot.get("idempotency_key") or "").strip()
+    if not idempotency_key:
+        raise OutboundValidationError("Missing idempotency_key in sales cancellation payload_snapshot.")
+
+    invoice_id = str(snapshot.get("invoice_id") or "").strip()
+    if not invoice_id:
+        raise OutboundValidationError("Missing invoice_id in sales cancellation payload_snapshot.")
+
+    invoice_number = str(snapshot.get("invoice_number") or "").strip()
+    if not invoice_number:
+        raise OutboundValidationError("Missing invoice_number in sales cancellation payload_snapshot.")
+
+    tally_date = format_tally_date(str(snapshot.get("invoice_date") or ""))
+    total_amount = parse_decimal_2dp(snapshot.get("total_amount"), "total_amount")
+    if total_amount <= Decimal("0.00"):
+        raise OutboundValidationError("total_amount must be > 0 for sales cancellation.")
+
+    tally_voucher_guid = str(snapshot.get("tally_voucher_guid") or "").strip()
+    if not tally_voucher_guid:
+        raise OutboundValidationError("Missing tally_voucher_guid in sales cancellation payload_snapshot.")
+
+    tally_voucher_number = str(snapshot.get("tally_voucher_number") or "").strip() or None
+
+    tally_bill_ref = str(snapshot.get("tally_bill_ref") or "").strip()
+    if not tally_bill_ref:
+        raise OutboundValidationError("Missing tally_bill_ref in sales cancellation payload_snapshot.")
+
+    party_ledger_name = str(snapshot.get("party_ledger_name") or "").strip()
+    if not party_ledger_name:
+        raise OutboundValidationError("Missing party_ledger_name in sales cancellation payload_snapshot.")
+
+    reason = str(snapshot.get("cancellation_reason") or "").strip()
+    if len(reason) < 3 or len(reason) > 500:
+        raise OutboundValidationError("cancellation_reason must be 3-500 characters.")
+
+    expected_version_raw = snapshot.get("external_version")
+    expected_version: Optional[int] = None
+    if expected_version_raw is not None and str(expected_version_raw).strip() != "":
+        try:
+            expected_version = int(str(expected_version_raw).strip())
+        except ValueError as exc:
+            raise OutboundValidationError(f"Invalid external_version in snapshot: {expected_version_raw!r}") from exc
+        if expected_version < 0:
+            raise OutboundValidationError("external_version cannot be negative.")
+
+    return {
+        "idempotency_key": idempotency_key,
+        "external_company_id": company_id,
+        "invoice_id": invoice_id,
+        "invoice_number": invoice_number,
+        "tally_date": tally_date,
+        "total_amount": total_amount,
+        "tally_voucher_guid": tally_voucher_guid,
+        "tally_voucher_number": tally_voucher_number,
+        "tally_bill_ref": tally_bill_ref,
+        "party_ledger_name": party_ledger_name,
+        "party_ledger_guid": str(snapshot.get("party_ledger_guid") or "").strip() or None,
+        "cancellation_reason": reason,
+        "expected_external_version": expected_version,
+    }
+
+
+def build_find_sales_voucher_by_guid_xml(
+    voucher_guid: str,
+    company_name: Optional[str] = None,
+) -> str:
+    """Build TDL Export Collection query to fetch a single Sales voucher by exact GUID."""
+    clean_guid = _tdl_string_escape(voucher_guid)
+    if not clean_guid:
+        raise OutboundValidationError("voucher_guid is required for Sales voucher GUID lookup.")
+    escaped_guid = escape_xml(clean_guid)
+
+    return f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>RecoverFlowSalesGuidLookup</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        {_company_var(company_name)}
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="RecoverFlowSalesGuidLookup">
+            <TYPE>Voucher</TYPE>
+            <FILTER>RecoverFlowSalesGuidFilter</FILTER>
+            <FETCH>{_SALES_LOOKUP_FETCH}</FETCH>
+          </COLLECTION>
+          <SYSTEM TYPE="Formulae" NAME="RecoverFlowSalesGuidFilter">$VoucherTypeName = "Sales" AND $Guid = "{escaped_guid}"</SYSTEM>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"""
+
+
+def parse_sales_voucher_by_guid_xml(root: ET.Element, voucher_guid: str) -> List[Dict[str, Any]]:
+    """Parse TDL GUID lookup XML for Sales vouchers matching exact GUID."""
+    target = voucher_guid.strip()
+    matches: List[Dict[str, Any]] = []
+
+    for vch in root.findall(".//DATA/COLLECTION/VOUCHER"):
+        guid = (vch.findtext("GUID") or "").strip()
+        if not guid or guid != target:
+            continue
+
+        master_id = (vch.findtext("MASTERID") or "").strip() or None
+        alter_id_raw = (vch.findtext("ALTERID") or "").strip() or None
+        vch_remote_id = (vch.get("REMOTEID") or vch.findtext("REMOTEID") or "").strip()
+        vch_num = (vch.findtext("VOUCHERNUMBER") or "").strip() or None
+        vch_type = (vch.get("VCHTYPE") or vch.findtext("VOUCHERTYPENAME") or "").strip()
+        date_raw = (vch.findtext("DATE") or "").strip()
+        party = (vch.findtext("PARTYLEDGERNAME") or "").strip()
+        narration = (vch.findtext("NARRATION") or "").strip()
+        is_cancelled_flag = (vch.findtext("ISCANCELLED") or "No").strip().lower() == "yes"
+        is_deleted_flag = (vch.findtext("ISDELETED") or "No").strip().lower() == "yes"
+
+        party_amount: Optional[Decimal] = None
+        bill_allocs: List[Dict[str, Any]] = []
+        for entry in vch.findall(".//ALLLEDGERENTRIES.LIST"):
+            ledger_name = (entry.findtext("LEDGERNAME") or "").strip()
+            amt_raw = (entry.findtext("AMOUNT") or "").strip()
+            if ledger_name and ledger_name.lower() == party.lower() and amt_raw:
+                try:
+                    party_amount = abs(parse_decimal_2dp(amt_raw, "party_amount"))
+                except OutboundValidationError:
+                    party_amount = None
+                for bill in entry.findall(".//BILLALLOCATIONS.LIST"):
+                    b_name = (bill.findtext("NAME") or "").strip()
+                    b_type = (bill.findtext("BILLTYPE") or "").strip()
+                    b_amt_raw = (bill.findtext("AMOUNT") or "").strip()
+                    if b_name and b_amt_raw:
+                        try:
+                            b_amt = abs(parse_decimal_2dp(b_amt_raw, "bill_amount"))
+                            bill_allocs.append({
+                                "tally_bill_ref": b_name,
+                                "bill_type": b_type,
+                                "amount": b_amt,
+                            })
+                        except OutboundValidationError:
+                            pass
+
+        matches.append({
+            "guid": guid,
+            "master_id": master_id,
+            "alter_id": alter_id_raw,
+            "voucher_number": vch_num,
+            "voucher_type": vch_type,
+            "remote_id": vch_remote_id,
+            "date": date_raw,
+            "party_ledger_name": party,
+            "amount": party_amount,
+            "bill_allocations": bill_allocs,
+            "is_cancelled": is_cancelled_flag or is_deleted_flag,
+            "is_cancelled_flag": is_cancelled_flag,
+            "is_deleted_flag": is_deleted_flag,
+            "narration": narration,
+        })
+
+    return matches
+
+
+def build_find_bill_outstanding_xml(
+    bill_ref: str,
+    party_name: str,
+    company_name: Optional[str] = None,
+) -> str:
+    """Build TDL Export Collection query for a single bill-wise outstanding record."""
+    clean_bill = _tdl_string_escape(bill_ref)
+    clean_party = _tdl_string_escape(party_name)
+    if not clean_bill or not clean_party:
+        raise OutboundValidationError("bill_ref and party_name are required for bill outstanding lookup.")
+
+    return f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>RecoverFlowCancelBillCheck</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        {_company_var(company_name)}
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="RecoverFlowCancelBillCheck">
+            <TYPE>Bill</TYPE>
+            <FILTER>RecoverFlowCancelBillFilter</FILTER>
+            <FETCH>NAME,PARENT,BILLDATE,BILLDUE,OPENINGBALANCE,CLOSINGBALANCE</FETCH>
+          </COLLECTION>
+          <SYSTEM TYPE="Formulae" NAME="RecoverFlowCancelBillFilter">$Name = "{escape_xml(clean_bill)}" AND $Parent = "{escape_xml(clean_party)}"</SYSTEM>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"""
+
+
+def parse_bill_outstanding_xml(
+    root: ET.Element,
+    bill_ref: str,
+    party_name: str,
+) -> List[Dict[str, Any]]:
+    """Parse TDL Bill Collection XML for exact bill_ref + party_name."""
+    target_bill = bill_ref.strip().lower()
+    target_party = party_name.strip().lower()
+    matches: List[Dict[str, Any]] = []
+
+    for elem in root.findall(".//DATA/COLLECTION/BILL"):
+        name = (elem.findtext("NAME") or "").strip()
+        parent = (elem.findtext("PARENT") or "").strip()
+        if not name or name.lower() != target_bill or parent.lower() != target_party:
+            continue
+
+        closing_raw = (elem.findtext("CLOSINGBALANCE") or "").strip()
+        opening_raw = (elem.findtext("OPENINGBALANCE") or "").strip()
+        closing_amt: Optional[Decimal] = None
+        opening_amt: Optional[Decimal] = None
+        if closing_raw:
+            try:
+                closing_amt = abs(parse_decimal_2dp(closing_raw, "closing_balance"))
+            except OutboundValidationError:
+                closing_amt = None
+        if opening_raw:
+            try:
+                opening_amt = abs(parse_decimal_2dp(opening_raw, "opening_balance"))
+            except OutboundValidationError:
+                opening_amt = None
+
+        matches.append({
+            "name": name,
+            "parent": parent,
+            "opening_balance": opening_amt,
+            "closing_balance": closing_amt,
+        })
+
+    return matches
+
+
+def verify_bill_wise_outstanding_for_cancel(
+    bills: List[Dict[str, Any]],
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+) -> Tuple[bool, List[str]]:
+    """Verify Tally bill-wise outstanding equals the original unpaid invoice amount."""
+    v = validate_sales_cancel_snapshot(snapshot, expected_company_id=expected_company_id)
+    if not bills:
+        return (False, ["bill_outstanding_not_found"])
+    if len(bills) > 1:
+        return (False, [f"ambiguous_bill_outstanding:{len(bills)}"])
+
+    bill = bills[0]
+    reasons: List[str] = []
+    closing_amt = bill.get("closing_balance")
+    opening_amt = bill.get("opening_balance")
+    if closing_amt is None:
+        reasons.append("missing_bill_closing_balance")
+    elif closing_amt != v["total_amount"]:
+        reasons.append(f"bill_closing_balance_mismatch:{closing_amt}!={v['total_amount']}")
+
+    if opening_amt is not None and opening_amt != v["total_amount"]:
+        reasons.append(f"bill_opening_balance_mismatch:{opening_amt}!={v['total_amount']}")
+
+    return (len(reasons) == 0, reasons)
+
+
+def build_sales_voucher_cancel_xml(
+    snapshot: Dict[str, Any],
+    master_id: Optional[str] = None,
+    company_name: Optional[str] = None,
+    expected_company_id: Optional[str] = None,
+) -> str:
+    """Build documented TallyPrime Import XML with ACTION='Cancel' and TAGNAME='MASTER ID'.
+
+    Never deletes or recreates the voucher.
+    """
+    v = validate_sales_cancel_snapshot(snapshot, expected_company_id=expected_company_id)
+    raw_master_id = str(master_id if master_id is not None else snapshot.get("tally_voucher_master_id") or "").strip()
+    if not raw_master_id or not raw_master_id.isdigit():
+        raise OutboundValidationError("Verified numeric MASTER ID is required for Sales Voucher cancellation XML.")
+
+    expected_snapshot_master = str(snapshot.get("tally_voucher_master_id") or "").strip()
+    if expected_snapshot_master and raw_master_id != expected_snapshot_master:
+        raise OutboundValidationError(
+            f"MASTER ID mismatch: voucher={raw_master_id!r}, snapshot={expected_snapshot_master!r}"
+        )
+
+    tally_dd_mmm_yyyy = datetime.strptime(v["tally_date"], "%Y%m%d").strftime("%d-%b-%Y")
+
+    return f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Import</TALLYREQUEST>
+    <TYPE>Data</TYPE>
+    <ID>Vouchers</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        {_company_var(company_name)}
+      </STATICVARIABLES>
+    </DESC>
+    <DATA>
+      <TALLYMESSAGE>
+        <VOUCHER DATE="{tally_dd_mmm_yyyy}" TAGNAME="MASTER ID" TAGVALUE="{escape_xml(raw_master_id)}" ACTION="Cancel" VCHTYPE="Sales">
+          <NARRATION>{escape_xml(v["cancellation_reason"])}</NARRATION>
+        </VOUCHER>
+      </TALLYMESSAGE>
+    </DATA>
+  </BODY>
+</ENVELOPE>"""
+
+
+def _parse_alter_id(raw_alter_id: Any) -> Optional[int]:
+    if raw_alter_id is None:
+        return None
+    text = str(raw_alter_id).strip()
+    if not text:
+        return None
+    if not text.isdigit():
+        return -1
+    return int(text)
+
+
+def verify_sales_voucher_pre_cancel(
+    voucher: Dict[str, Any],
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+) -> Tuple[bool, List[str]]:
+    """Verify an active Sales voucher in TallyPrime before sending ACTION='Cancel'."""
+    v = validate_sales_cancel_snapshot(snapshot, expected_company_id=expected_company_id)
+    reasons: List[str] = []
+
+    if voucher.get("is_deleted_flag"):
+        reasons.append("voucher_deleted_in_tally")
+    elif voucher.get("is_cancelled_flag") or voucher.get("is_cancelled"):
+        reasons.append("voucher_already_cancelled")
+
+    guid = str(voucher.get("guid") or "").strip()
+    if guid != v["tally_voucher_guid"]:
+        reasons.append(f"guid_mismatch:{guid!r}!={v['tally_voucher_guid']!r}")
+
+    master_id = str(voucher.get("master_id") or "").strip()
+    if not master_id or not master_id.isdigit():
+        reasons.append("missing_or_invalid_master_id")
+    else:
+        expected_master = str(snapshot.get("tally_voucher_master_id") or "").strip()
+        if expected_master and master_id != expected_master:
+            reasons.append(f"master_id_mismatch:{master_id!r}!={expected_master!r}")
+
+    if str(voucher.get("voucher_type") or "").strip().lower() != "sales":
+        reasons.append(f"voucher_type_mismatch:{voucher.get('voucher_type')!r}")
+
+    if str(voucher.get("date") or "").strip() != v["tally_date"]:
+        reasons.append(f"date_mismatch:{voucher.get('date')!r}!={v['tally_date']!r}")
+
+    if str(voucher.get("party_ledger_name") or "").strip().lower() != v["party_ledger_name"].lower():
+        reasons.append(f"party_ledger_mismatch:{voucher.get('party_ledger_name')!r}!={v['party_ledger_name']!r}")
+
+    vch_num = str(voucher.get("voucher_number") or "").strip()
+    if v["tally_voucher_number"] and vch_num != v["tally_voucher_number"]:
+        reasons.append(f"voucher_number_mismatch:{vch_num!r}!={v['tally_voucher_number']!r}")
+
+    alter_id = _parse_alter_id(voucher.get("alter_id"))
+    if alter_id is not None and alter_id < 0:
+        reasons.append(f"invalid_alter_id:{voucher.get('alter_id')!r}")
+    elif v["expected_external_version"] is not None:
+        if alter_id is None:
+            reasons.append("missing_alter_id_for_version_check")
+        elif alter_id != v["expected_external_version"]:
+            reasons.append(f"alter_id_mismatch:{alter_id}!={v['expected_external_version']}")
+
+    vch_amt = voucher.get("amount")
+    if vch_amt is None or vch_amt != v["total_amount"]:
+        reasons.append(f"amount_mismatch:{vch_amt!r}!={v['total_amount']!r}")
+
+    bill_allocs = voucher.get("bill_allocations") or []
+    expected_bills = Counter([(v["tally_bill_ref"].strip().lower(), f"{v['total_amount']:.2f}")])
+    actual_new_refs = Counter(
+        (str(a.get("tally_bill_ref") or "").strip().lower(), f"{a['amount']:.2f}")
+        for a in bill_allocs
+        if str(a.get("bill_type") or "").strip().lower() == "new ref"
+    )
+    other_allocs = [
+        a for a in bill_allocs if str(a.get("bill_type") or "").strip().lower() != "new ref"
+    ]
+    if other_allocs:
+        reasons.append("unexpected_non_new_ref_allocations")
+    if actual_new_refs != expected_bills:
+        reasons.append("bill_allocations_mismatch")
+
+    return (len(reasons) == 0, reasons)
+
+
+def verify_sales_voucher_post_cancel(
+    voucher: Dict[str, Any],
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+    min_alter_id: Optional[int] = None,
+) -> Tuple[bool, List[str], Dict[str, Any]]:
+    """Verify read-back Sales voucher is cancelled in TallyPrime and build Migration 022 ack evidence."""
+    v = validate_sales_cancel_snapshot(snapshot, expected_company_id=expected_company_id)
+    reasons: List[str] = []
+
+    if voucher.get("is_deleted_flag"):
+        reasons.append("voucher_deleted_instead_of_cancelled")
+    elif not voucher.get("is_cancelled_flag"):
+        reasons.append("voucher_not_cancelled")
+
+    guid = str(voucher.get("guid") or "").strip()
+    if guid != v["tally_voucher_guid"]:
+        reasons.append(f"guid_mismatch:{guid!r}!={v['tally_voucher_guid']!r}")
+
+    master_id = str(voucher.get("master_id") or "").strip()
+    if not master_id or not master_id.isdigit():
+        reasons.append("missing_or_invalid_master_id")
+    else:
+        expected_master = str(snapshot.get("tally_voucher_master_id") or "").strip()
+        if expected_master and master_id != expected_master:
+            reasons.append(f"master_id_mismatch:{master_id!r}!={expected_master!r}")
+
+    if str(voucher.get("voucher_type") or "").strip().lower() != "sales":
+        reasons.append(f"voucher_type_mismatch:{voucher.get('voucher_type')!r}")
+
+    if str(voucher.get("date") or "").strip() != v["tally_date"]:
+        reasons.append(f"date_mismatch:{voucher.get('date')!r}!={v['tally_date']!r}")
+
+    if str(voucher.get("party_ledger_name") or "").strip().lower() != v["party_ledger_name"].lower():
+        reasons.append(f"party_ledger_mismatch:{voucher.get('party_ledger_name')!r}!={v['party_ledger_name']!r}")
+
+    vch_num = str(voucher.get("voucher_number") or "").strip()
+    if v["tally_voucher_number"] and vch_num != v["tally_voucher_number"]:
+        reasons.append(f"voucher_number_mismatch:{vch_num!r}!={v['tally_voucher_number']!r}")
+
+    alter_id = _parse_alter_id(voucher.get("alter_id"))
+    if alter_id is not None and alter_id < 0:
+        reasons.append(f"invalid_alter_id:{voucher.get('alter_id')!r}")
+    elif alter_id is not None:
+        if min_alter_id is not None and alter_id < min_alter_id:
+            reasons.append(f"stale_alter_id:{alter_id}<{min_alter_id}")
+        if v["expected_external_version"] is not None and alter_id < v["expected_external_version"]:
+            reasons.append(f"stale_alter_id:{alter_id}<{v['expected_external_version']}")
+
+    evidence: Dict[str, Any] = {
+        "voucher_type": voucher.get("voucher_type"),
+        "is_cancelled": bool(voucher.get("is_cancelled_flag")) and not bool(voucher.get("is_deleted_flag")),
+        "date": voucher.get("date"),
+        "party_ledger_name": voucher.get("party_ledger_name"),
+        "tally_voucher_guid": guid,
+        "tally_voucher_number": vch_num or v["tally_voucher_number"],
+        "tally_bill_ref": v["tally_bill_ref"],
+    }
+    if alter_id is not None and alter_id >= 0:
+        evidence["alter_id"] = str(alter_id)
+
+    return (len(reasons) == 0, reasons, evidence)

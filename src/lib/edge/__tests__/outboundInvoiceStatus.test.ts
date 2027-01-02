@@ -10,10 +10,14 @@ import type {
 } from '../../../types/database.ts';
 import type { ActiveTallyConnectionRef } from '../../tally/outboundPaymentStatus.ts';
 import {
+  canShowCancelInvoiceInTally,
   canShowPushInvoiceToTally,
   getOutboundInvoiceStatusPresentation,
+  isOutboundInvoiceOperationUnresolved,
+  isSalesVoucherCancelAvailable,
   isSalesVoucherOutboundAvailable,
   selectAuthoritativeOutboundInvoiceOperations,
+  selectAuthoritativeOutboundSalesCancelOperations,
   selectInvoiceSourceMappings,
   selectSalesLedgerMapping,
 } from '../../tally/outboundInvoiceStatus.ts';
@@ -297,7 +301,8 @@ test('getOutboundInvoiceStatusPresentation maps all lifecycle states and display
 test('Invoices.tsx and IntegrationsTab.tsx guard against stale requests and never expose private allowlists', () => {
   const invoicesSrc = readFileSync(resolve('src/pages/Invoices.tsx'), 'utf8');
   const integrationsSrc = readFileSync(resolve('src/components/settings/IntegrationsTab.tsx'), 'utf8');
-
+  assert.ok(invoicesSrc.includes('enqueue_tally_outbound_sales_cancellation'));
+  assert.ok(invoicesSrc.includes('Cancel in Tally'));
   assert.match(invoicesSrc, /fetchRequestIdRef\.current/);
   assert.match(invoicesSrc, /enqueue_tally_outbound_invoice/);
   assert.match(invoicesSrc, /isSalesVoucherOutboundAvailable/);
@@ -307,4 +312,155 @@ test('Invoices.tsx and IntegrationsTab.tsx guard against stale requests and neve
   assert.match(integrationsSrc, /upsert_tally_sales_ledger_mapping/);
   assert.match(integrationsSrc, /delete_tally_sales_ledger_mapping/);
   assert.doesNotMatch(integrationsSrc, /tally_outbound_staging_allowlist/);
+});
+
+test('isSalesVoucherCancelAvailable requires independent cancellation entitlement and compatible agent', () => {
+  assert.equal(isSalesVoucherCancelAvailable(null), false);
+  assert.equal(
+    isSalesVoucherCancelAvailable({
+      enabled: true,
+      sales_voucher_export_enabled: true,
+      has_compatible_sales_agent: true,
+      sales_voucher_cancel_enabled: false,
+      has_compatible_sales_cancel_agent: true,
+    }),
+    false,
+  );
+  assert.equal(
+    isSalesVoucherCancelAvailable({
+      enabled: true,
+      sales_voucher_export_enabled: false,
+      has_compatible_sales_agent: false,
+      sales_voucher_cancel_enabled: true,
+      has_compatible_sales_cancel_agent: false,
+    }),
+    false,
+  );
+  assert.equal(
+    isSalesVoucherCancelAvailable({
+      enabled: true,
+      sales_voucher_export_enabled: false,
+      has_compatible_sales_agent: false,
+      sales_voucher_cancel_enabled: true,
+      has_compatible_sales_cancel_agent: true,
+    }),
+    true,
+  );
+});
+
+test('canShowCancelInvoiceInTally enforces exported unpaid manual invoice rules and protects paid/standalone invoices', () => {
+  const exportedOp = makeInvoiceOp({ status: 'succeeded', tally_voucher_number: '42' });
+  const invMapping: TallyInvoiceSourceMappingSummary = {
+    id: 'inv-map-1',
+    internal_record_id: 'inv-1',
+    connection_id: readyConnection.id,
+    external_company_id: readyConnection.external_company_id!,
+    external_id: 'vch-guid-1',
+    external_reference: '42',
+  };
+  const base = {
+    invoice: eligibleInvoice,
+    currentBusinessId: 'biz-1',
+    currentRole: 'owner',
+    salesCancelEnabled: true,
+    outboundStatusLoading: false,
+    outboundStatusError: null,
+    activeConnection: readyConnection,
+    exportOperation: exportedOp,
+    cancelOperation: undefined,
+    mapping: invMapping,
+  };
+
+  assert.equal(canShowCancelInvoiceInTally(base), true);
+  assert.equal(canShowCancelInvoiceInTally({ ...base, salesCancelEnabled: false }), false);
+  assert.equal(canShowCancelInvoiceInTally({ ...base, currentRole: 'viewer' }), false);
+  assert.equal(
+    canShowCancelInvoiceInTally({ ...base, invoice: { ...eligibleInvoice, paid_amount: 100, status: 'partially_paid' } }),
+    false,
+  );
+  assert.equal(
+    canShowCancelInvoiceInTally({ ...base, invoice: { ...eligibleInvoice, paid_amount: 500, status: 'paid' } }),
+    false,
+  );
+  assert.equal(
+    canShowCancelInvoiceInTally({ ...base, invoice: { ...eligibleInvoice, source: 'tally' } }),
+    false,
+  );
+  assert.equal(
+    canShowCancelInvoiceInTally({ ...base, invoice: { ...eligibleInvoice, status: 'cancelled' } }),
+    false,
+  );
+  assert.equal(canShowCancelInvoiceInTally({ ...base, mapping: undefined }), false);
+  assert.equal(
+    canShowCancelInvoiceInTally({
+      ...base,
+      cancelOperation: makeInvoiceOp({ operation_type: 'cancel_sales_voucher', status: 'pending', tally_voucher_number: null }),
+    }),
+    false,
+  );
+  assert.equal(
+    canShowCancelInvoiceInTally({
+      ...base,
+      cancelOperation: makeInvoiceOp({ operation_type: 'cancel_sales_voucher', status: 'succeeded', tally_voucher_number: '42' }),
+    }),
+    false,
+  );
+});
+
+test('cancellation operation selection, unresolved blocking, and status presentation', () => {
+  const cancelOps = selectAuthoritativeOutboundSalesCancelOperations(
+    [
+      makeInvoiceOp({ id: 'exp-1', operation_type: 'create_sales_voucher', status: 'succeeded' }),
+      makeInvoiceOp({ id: 'can-1', operation_type: 'cancel_sales_voucher', status: 'verifying', tally_voucher_number: '42' }),
+    ],
+    readyConnection,
+  );
+  assert.equal(cancelOps['inv-1']?.id, 'can-1');
+  assert.equal(isOutboundInvoiceOperationUnresolved(cancelOps['inv-1']), true);
+  assert.equal(
+    isOutboundInvoiceOperationUnresolved(makeInvoiceOp({ operation_type: 'cancel_sales_voucher', status: 'dead_letter' })),
+    true,
+  );
+  assert.equal(
+    isOutboundInvoiceOperationUnresolved(makeInvoiceOp({ operation_type: 'cancel_sales_voucher', status: 'succeeded' })),
+    false,
+  );
+
+  const exportedOp = makeInvoiceOp({ status: 'succeeded', tally_voucher_number: '42' });
+  assert.equal(
+    getOutboundInvoiceStatusPresentation(
+      exportedOp,
+      undefined,
+      false,
+      makeInvoiceOp({ operation_type: 'cancel_sales_voucher', status: 'pending' }),
+    )?.label,
+    'Cancellation queued',
+  );
+  assert.equal(
+    getOutboundInvoiceStatusPresentation(
+      exportedOp,
+      undefined,
+      false,
+      makeInvoiceOp({ operation_type: 'cancel_sales_voucher', status: 'verifying' }),
+    )?.label,
+    'Cancelling in Tally',
+  );
+  assert.equal(
+    getOutboundInvoiceStatusPresentation(
+      exportedOp,
+      undefined,
+      false,
+      makeInvoiceOp({ operation_type: 'cancel_sales_voucher', status: 'dead_letter' }),
+    )?.label,
+    'Cancel needs review',
+  );
+  assert.equal(
+    getOutboundInvoiceStatusPresentation(
+      exportedOp,
+      undefined,
+      false,
+      makeInvoiceOp({ operation_type: 'cancel_sales_voucher', status: 'succeeded', tally_voucher_number: '42' }),
+    )?.label,
+    'Cancelled in Tally — #42',
+  );
 });

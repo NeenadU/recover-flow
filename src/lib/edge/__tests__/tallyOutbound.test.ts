@@ -361,3 +361,152 @@ test('claim_operations gates create_sales_voucher via TALLY_OUTBOUND_SALES_ENABL
   assert.equal(stateOn.rpcCalls[1].fn, 'ack_tally_outbound_operation');
   assert.deepEqual(stateOn.rpcCalls[1].args.p_verification_evidence, evidence);
 });
+
+test('claim_operations gates cancel_sales_voucher independently via TALLY_OUTBOUND_SALES_CANCEL_ENABLED', async () => {
+  const stateExportOnly: MockState = { authCalls: 0, rpcCalls: [], dbQueries: 0, adminClientKeys: [] };
+  const handlerExportOnly = loadTallyOutboundHandler(
+    {
+      SUPABASE_URL: 'https://oxmxzisoysquoabnvlwu.supabase.co',
+      TALLY_OUTBOUND_SERVICE_ROLE_JWT: VALID_STAGING_SERVICE_JWT,
+      TALLY_OUTBOUND_SALES_ENABLED: 'true',
+      TALLY_OUTBOUND_SALES_CANCEL_ENABLED: 'false',
+    },
+    () => stateExportOnly,
+  );
+  const res1 = await handlerExportOnly(makeRequest('claim_operations'));
+  assert.equal(res1.status, 200);
+  assert.deepEqual(stateExportOnly.rpcCalls[0].args.p_allowed_operation_types, [
+    'create_receipt_voucher',
+    'create_customer_ledger',
+    'create_sales_voucher',
+  ]);
+
+  const stateCancelOnly: MockState = { authCalls: 0, rpcCalls: [], dbQueries: 0, adminClientKeys: [] };
+  const handlerCancelOnly = loadTallyOutboundHandler(
+    {
+      SUPABASE_URL: 'https://oxmxzisoysquoabnvlwu.supabase.co',
+      TALLY_OUTBOUND_SERVICE_ROLE_JWT: VALID_STAGING_SERVICE_JWT,
+      TALLY_OUTBOUND_SALES_ENABLED: 'false',
+      TALLY_OUTBOUND_SALES_CANCEL_ENABLED: 'true',
+    },
+    () => stateCancelOnly,
+  );
+  const res2 = await handlerCancelOnly(makeRequest('claim_operations'));
+  assert.equal(res2.status, 200);
+  assert.deepEqual(stateCancelOnly.rpcCalls[0].args.p_allowed_operation_types, [
+    'create_receipt_voucher',
+    'create_customer_ledger',
+    'cancel_sales_voucher',
+  ]);
+});
+
+test('begin_export blocks fresh cancel_sales_voucher when TALLY_OUTBOUND_SALES_CANCEL_ENABLED is disabled, but preserves previously attempted recovery', async () => {
+  const runBeginExport = async (opRow: {
+    operation_type: string;
+    requires_tally_lookup: boolean;
+    export_started_at: string | null;
+  }) => {
+    const absPath = path.resolve(ROOT_DIR, 'supabase/functions/tally-outbound/index.ts');
+    const source = fs.readFileSync(absPath, 'utf8');
+    const transpiled = ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+      fileName: absPath,
+    }).outputText;
+
+    const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+    let capturedHandler: ((req: Request) => Promise<Response>) | null = null;
+    const mockAdmin = {
+      from(table: string) {
+        assert.equal(table, 'tally_outbound_operations');
+        return {
+          select() { return this; },
+          eq() { return this; },
+          maybeSingle() {
+            return Promise.resolve({ data: opRow, error: null });
+          },
+        };
+      },
+      rpc(fn: string, args: Record<string, unknown>) {
+        rpcCalls.push({ fn, args });
+        return Promise.resolve({
+          data: { allowed: true, status: 'verifying', operation_type: opRow.operation_type },
+          error: null,
+        });
+      },
+    };
+    const mockAuth = {
+      corsHeaders: {},
+      jsonResponse(body: unknown, status = 200) {
+        return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+      },
+      createAdminClientWithKey() { return mockAdmin; },
+      async authenticateAgent() {
+        return {
+          supabaseAdmin: mockAdmin,
+          agent: { id: 'agent-1', business_id: 'biz-1' },
+          connection: { id: 'conn-1', external_company_id: 'TALLY-CO-1' },
+        };
+      },
+      async parseJsonBody(req: Request) { return await req.json(); },
+      sanitizeErrorMessage(err: unknown, fallback: string) { return err instanceof Error ? err.message : fallback; },
+    };
+    const mod: { exports: Record<string, unknown> } = { exports: {} };
+    new vm.Script(
+      `(function(exports, require, module, __filename, __dirname, Deno) { ${transpiled}\n })`,
+      { filename: absPath },
+    ).runInThisContext()(
+      mod.exports,
+      (s: string) => {
+        if (s === '../_shared/agentAuth.ts') return mockAuth;
+        throw new Error(`Unexpected import: ${s}`);
+      },
+      mod,
+      absPath,
+      path.dirname(absPath),
+      {
+        env: {
+          get(k: string) {
+            return {
+              SUPABASE_URL: 'https://oxmxzisoysquoabnvlwu.supabase.co',
+              TALLY_OUTBOUND_SERVICE_ROLE_JWT: VALID_STAGING_SERVICE_JWT,
+              TALLY_OUTBOUND_SALES_CANCEL_ENABLED: 'false',
+            }[k];
+          },
+        },
+        serve(h: (req: Request) => Promise<Response>) { capturedHandler = h; },
+      },
+    );
+    assert.ok(capturedHandler);
+    const res = await capturedHandler(
+      new Request('https://example.invalid/functions/v1/tally-outbound', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'begin_export',
+          external_company_id: 'TALLY-CO-1',
+          operation_id: 'op-cancel-1',
+          claim_token: 'tok-1',
+        }),
+      }),
+    );
+    return { status: res.status, body: await res.json(), rpcCalls };
+  };
+
+  const freshRes = await runBeginExport({
+    operation_type: 'cancel_sales_voucher',
+    requires_tally_lookup: false,
+    export_started_at: null,
+  });
+  assert.equal(freshRes.status, 403);
+  assert.equal(freshRes.rpcCalls.length, 0);
+
+  const retryRes = await runBeginExport({
+    operation_type: 'cancel_sales_voucher',
+    requires_tally_lookup: true,
+    export_started_at: '2027-01-02T10:00:00Z',
+  });
+  assert.equal(retryRes.status, 200);
+  assert.equal(retryRes.rpcCalls.length, 1);
+  assert.equal(retryRes.rpcCalls[0].fn, 'begin_tally_outbound_export');
+  assert.equal((retryRes.body as Record<string, unknown>).verify_only, true);
+});

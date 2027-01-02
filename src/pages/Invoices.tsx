@@ -20,10 +20,14 @@ import {
   selectRelevantTallyConnection,
 } from '@/lib/tally/outboundPaymentStatus';
 import {
+  canShowCancelInvoiceInTally,
   canShowPushInvoiceToTally,
   getOutboundInvoiceStatusPresentation,
+  isOutboundInvoiceOperationUnresolved,
+  isSalesVoucherCancelAvailable,
   isSalesVoucherOutboundAvailable,
   selectAuthoritativeOutboundInvoiceOperations,
+  selectAuthoritativeOutboundSalesCancelOperations,
   selectInvoiceSourceMappings,
   selectSalesLedgerMapping,
 } from '@/lib/tally/outboundInvoiceStatus';
@@ -138,22 +142,29 @@ export const InvoicesPage: React.FC = () => {
 
   // Tally Outbound Sales Voucher Availability & Persisted Status
   const [salesExportEnabled, setSalesExportEnabled] = useState(false);
+  const [salesCancelEnabled, setSalesCancelEnabled] = useState(false);
   const [activeTallyConnection, setActiveTallyConnection] = useState<ActiveTallyConnectionRef | null>(null);
   const [salesLedgerMapping, setSalesLedgerMapping] = useState<TallySalesLedgerMapping | null>(null);
   const [outboundInvoiceOps, setOutboundInvoiceOps] = useState<Record<string, TallyOutboundOperationSummary>>({});
+  const [outboundCancelOps, setOutboundCancelOps] = useState<Record<string, TallyOutboundOperationSummary>>({});
   const [invoiceSourceMappings, setInvoiceSourceMappings] = useState<Record<string, TallyInvoiceSourceMappingSummary>>({});
   const [customerSourceMappings, setCustomerSourceMappings] = useState<Record<string, TallyCustomerSourceMappingSummary>>({});
   const [outboundStatusLoading, setOutboundStatusLoading] = useState(true);
   const [outboundStatusError, setOutboundStatusError] = useState<string | null>(null);
   const [enqueuingInvoiceId, setEnqueuingInvoiceId] = useState<string | null>(null);
+  const [cancelTallyTarget, setCancelTallyTarget] = useState<Invoice | null>(null);
+  const [cancelTallyReason, setCancelTallyReason] = useState('');
+  const [isCancellingInTally, setIsCancellingInTally] = useState(false);
   const [outboundActionErrors, setOutboundActionErrors] = useState<Record<string, string>>({});
   const fetchRequestIdRef = useRef(0);
 
   useEffect(() => {
     setSalesExportEnabled(false);
+    setSalesCancelEnabled(false);
     setActiveTallyConnection(null);
     setSalesLedgerMapping(null);
     setOutboundInvoiceOps({});
+    setOutboundCancelOps({});
     setInvoiceSourceMappings({});
     setCustomerSourceMappings({});
     setOutboundStatusLoading(Boolean(currentBusiness?.id));
@@ -171,15 +182,17 @@ export const InvoicesPage: React.FC = () => {
         if (error) {
           console.error('Error checking Tally outbound Sales availability:', error);
           setSalesExportEnabled(false);
+          setSalesCancelEnabled(false);
           return;
         }
-        setSalesExportEnabled(
-          isSalesVoucherOutboundAvailable((data || null) as TallyOutboundEntitlementStatus | null),
-        );
+        const entitlement = (data || null) as TallyOutboundEntitlementStatus | null;
+        setSalesExportEnabled(isSalesVoucherOutboundAvailable(entitlement));
+        setSalesCancelEnabled(isSalesVoucherCancelAvailable(entitlement));
       } catch (err) {
         if (!cancelled) {
           console.error('Unexpected error checking Tally Sales availability:', err);
           setSalesExportEnabled(false);
+          setSalesCancelEnabled(false);
         }
       }
     };
@@ -209,6 +222,7 @@ export const InvoicesPage: React.FC = () => {
       setActiveTallyConnection(null);
       setSalesLedgerMapping(null);
       setOutboundInvoiceOps({});
+      setOutboundCancelOps({});
       setInvoiceSourceMappings({});
       setCustomerSourceMappings({});
       setOutboundStatusLoading(false);
@@ -243,7 +257,7 @@ export const InvoicesPage: React.FC = () => {
           .from('tally_outbound_operations')
           .select('id, payment_id, customer_id, invoice_id, operation_type, connection_id, external_company_id, status, tally_voucher_number, tally_ledger_guid, tally_ledger_name, completed_at, verified_at, updated_at, created_at')
           .eq('business_id', targetBusinessId)
-          .eq('operation_type', 'create_sales_voucher'),
+          .in('operation_type', ['create_sales_voucher', 'cancel_sales_voucher']),
         supabase
           .from('source_mappings')
           .select('id, entity_type, internal_record_id, connection_id, external_company_id, external_id, external_reference')
@@ -303,6 +317,12 @@ export const InvoicesPage: React.FC = () => {
             relevantConn,
           ),
         );
+        setOutboundCancelOps(
+          selectAuthoritativeOutboundSalesCancelOperations(
+            (outOpRes.data || []) as TallyOutboundOperationSummary[],
+            relevantConn,
+          ),
+        );
         setInvoiceSourceMappings(
           selectInvoiceSourceMappings(
             allMappings.filter((m) => m.entity_type === 'invoice'),
@@ -324,6 +344,7 @@ export const InvoicesPage: React.FC = () => {
       setActiveTallyConnection(null);
       setSalesLedgerMapping(null);
       setOutboundInvoiceOps({});
+      setOutboundCancelOps({});
       setInvoiceSourceMappings({});
       setCustomerSourceMappings({});
       setOutboundStatusError('Tally sync status unavailable');
@@ -363,6 +384,78 @@ export const InvoicesPage: React.FC = () => {
       invoiceSourceMappings,
     ],
   );
+
+  const isInvoiceTallyCancelEligible = useCallback(
+    (inv: Invoice) =>
+      canShowCancelInvoiceInTally({
+        invoice: inv,
+        currentBusinessId: currentBusiness?.id,
+        currentRole,
+        salesCancelEnabled,
+        outboundStatusLoading,
+        outboundStatusError,
+        activeConnection: activeTallyConnection,
+        exportOperation: outboundInvoiceOps[inv.id],
+        cancelOperation: outboundCancelOps[inv.id],
+        mapping: invoiceSourceMappings[inv.id],
+      }),
+    [
+      currentBusiness?.id,
+      currentRole,
+      salesCancelEnabled,
+      outboundStatusLoading,
+      outboundStatusError,
+      activeTallyConnection,
+      outboundInvoiceOps,
+      outboundCancelOps,
+      invoiceSourceMappings,
+    ],
+  );
+
+  const isInvoiceUnresolvedOutbound = useCallback(
+    (invId: string) =>
+      isOutboundInvoiceOperationUnresolved(outboundInvoiceOps[invId]) ||
+      isOutboundInvoiceOperationUnresolved(outboundCancelOps[invId]),
+    [outboundInvoiceOps, outboundCancelOps],
+  );
+
+  const handleConfirmCancelInTally = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancelTallyTarget || isCancellingInTally) return;
+    const trimmedReason = cancelTallyReason.trim();
+    if (trimmedReason.length < 3 || trimmedReason.length > 500) {
+      toast.error('Please enter a cancellation reason between 3 and 500 characters.');
+      return;
+    }
+    setIsCancellingInTally(true);
+    setOutboundActionErrors((prev) => {
+      const next = { ...prev };
+      delete next[cancelTallyTarget.id];
+      return next;
+    });
+    try {
+      const { data, error } = await supabase.rpc('enqueue_tally_outbound_sales_cancellation', {
+        p_invoice_id: cancelTallyTarget.id,
+        p_reason: trimmedReason,
+      });
+      if (error) throw error;
+      const result = (data || {}) as { status?: string; already_enqueued?: boolean };
+      if (result.already_enqueued) {
+        toast.info(`Tally cancellation for ${cancelTallyTarget.invoice_number} is already queued (${result.status || 'pending'}).`);
+      } else {
+        toast.success(`Tally cancellation queued for ${cancelTallyTarget.invoice_number}.`);
+      }
+      setCancelTallyTarget(null);
+      setCancelTallyReason('');
+      await fetchInvoices();
+    } catch (err: unknown) {
+      const msg = extractErrorMessage(err, 'Failed to queue Tally cancellation');
+      setOutboundActionErrors((prev) => ({ ...prev, [cancelTallyTarget.id]: msg }));
+      toast.error(msg);
+    } finally {
+      setIsCancellingInTally(false);
+    }
+  };
 
   const handlePushInvoiceToTally = async (inv: Invoice) => {
     if (!isInvoiceOutboundEligible(inv) || enqueuingInvoiceId) return;
@@ -1239,7 +1332,7 @@ export const InvoicesPage: React.FC = () => {
                                   )}
                                 </Button>
                               )}
-                              {remaining > 0 && inv.status !== 'cancelled' && (
+                              {remaining > 0 && inv.status !== 'cancelled' && !isInvoiceUnresolvedOutbound(inv.id) && (
                                 <>
                                   <Button
                                     size="sm"
@@ -1266,6 +1359,22 @@ export const InvoicesPage: React.FC = () => {
                                 </>
                               )}
 
+                              {isInvoiceTallyCancelEligible(inv) && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => {
+                                    setCancelTallyTarget(inv);
+                                    setCancelTallyReason('');
+                                  }}
+                                  className="h-7 px-2 text-[11px] font-medium text-rose-700 border-rose-200 hover:bg-rose-50 rounded-lg"
+                                  title="Cancel Sales Voucher in Tally"
+                                >
+                                  <Trash2 className="w-3 h-3 mr-1" />
+                                  Cancel in Tally
+                                </Button>
+                              )}
+
                               <Button
                                 size="sm"
                                 variant="ghost"
@@ -1287,7 +1396,9 @@ export const InvoicesPage: React.FC = () => {
                                     <Eye className="w-3.5 h-3.5 mr-2" />
                                     Preview Invoice Details
                                   </DropdownMenuItem>
-                                  {inv.status !== 'cancelled' && (
+                                  {inv.status !== 'cancelled' &&
+                                    !isInvoiceUnresolvedOutbound(inv.id) &&
+                                    outboundInvoiceOps[inv.id]?.status !== 'succeeded' && (
                                     <DropdownMenuItem onClick={() => handleOpenEditInvoice(inv)}>
                                       <Edit className="w-3.5 h-3.5 mr-2" />
                                       Edit Invoice Details
@@ -1297,7 +1408,23 @@ export const InvoicesPage: React.FC = () => {
                                     <Download className="w-3.5 h-3.5 mr-2" />
                                     Download PDF File
                                   </DropdownMenuItem>
-                                  {Number(inv.paid_amount) === 0 && inv.status !== 'cancelled' && (
+                                  {isInvoiceTallyCancelEligible(inv) && (
+                                    <DropdownMenuItem
+                                      onClick={() => {
+                                        setCancelTallyTarget(inv);
+                                        setCancelTallyReason('');
+                                      }}
+                                      className="text-rose-600"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5 mr-2" />
+                                      Cancel in Tally
+                                    </DropdownMenuItem>
+                                  )}
+                                  {Number(inv.paid_amount) === 0 &&
+                                    inv.status !== 'cancelled' &&
+                                    !outboundInvoiceOps[inv.id] &&
+                                    !invoiceSourceMappings[inv.id] &&
+                                    !outboundCancelOps[inv.id] && (
                                     <DropdownMenuItem
                                       onClick={() => handleCancelInvoice(inv)}
                                       className="text-rose-600"
@@ -1314,6 +1441,7 @@ export const InvoicesPage: React.FC = () => {
                                 outboundInvoiceOps[inv.id],
                                 invoiceSourceMappings[inv.id],
                                 salesExportEnabled && !outboundStatusLoading && !outboundStatusError && Boolean(activeTallyConnection),
+                                outboundCancelOps[inv.id],
                               );
                               if (pres) {
                                 const toneClass =
@@ -1813,6 +1941,70 @@ export const InvoicesPage: React.FC = () => {
                     className="bg-blue-600 hover:bg-blue-700 text-white text-xs"
                   >
                     {isUpdatingInv ? 'Saving...' : 'Save Changes'}
+                  </Button>
+                </DialogFooter>
+              </form>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(cancelTallyTarget)}
+        onOpenChange={(open) => {
+          if (!open && !isCancellingInTally) {
+            setCancelTallyTarget(null);
+            setCancelTallyReason('');
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md rounded-2xl">
+          {cancelTallyTarget && (
+            <>
+              <DialogHeader>
+                <DialogTitle className="text-base font-bold text-slate-900">
+                  Cancel Sales Voucher in Tally
+                </DialogTitle>
+                <DialogDescription className="text-xs text-slate-500">
+                  Queue cancellation of Invoice {cancelTallyTarget.invoice_number} in TallyPrime. The invoice will remain open until TallyPrime confirms cancellation.
+                </DialogDescription>
+              </DialogHeader>
+              <form onSubmit={handleConfirmCancelInTally} className="space-y-4">
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-semibold text-slate-700">
+                    Cancellation Reason (3–500 characters)
+                  </Label>
+                  <Input
+                    value={cancelTallyReason}
+                    onChange={(e) => setCancelTallyReason(e.target.value)}
+                    placeholder="e.g. Customer cancelled order before dispatch"
+                    maxLength={500}
+                    required
+                    disabled={isCancellingInTally}
+                    className="text-xs h-9 rounded-lg"
+                  />
+                </div>
+                <DialogFooter className="pt-2 border-t border-slate-100">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={isCancellingInTally}
+                    onClick={() => {
+                      setCancelTallyTarget(null);
+                      setCancelTallyReason('');
+                    }}
+                    className="text-xs"
+                  >
+                    Keep Invoice
+                  </Button>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    disabled={isCancellingInTally || cancelTallyReason.trim().length < 3}
+                    className="bg-rose-600 hover:bg-rose-700 text-white text-xs"
+                  >
+                    {isCancellingInTally ? 'Queueing...' : 'Confirm Cancel in Tally'}
                   </Button>
                 </DialogFooter>
               </form>

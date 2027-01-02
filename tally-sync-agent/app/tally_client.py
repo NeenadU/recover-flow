@@ -343,6 +343,23 @@ class TallyClient:
 
         return parse_import_response_xml(root)
 
+    def find_bill_outstanding_for_cancel(
+        self,
+        bill_ref: str,
+        party_name: str,
+        company_name: str = "",
+    ) -> list[Dict[str, Any]]:
+        """Query TallyPrime for exact bill-wise outstanding before Sales Voucher cancellation."""
+        from .outbound_xml import build_find_bill_outstanding_xml, parse_bill_outstanding_xml
+
+        query_xml = build_find_bill_outstanding_xml(
+            bill_ref=bill_ref,
+            party_name=party_name,
+            company_name=company_name or None,
+        )
+        root = self.request_xml(query_xml, operation="bill outstanding lookup")
+        return parse_bill_outstanding_xml(root, bill_ref=bill_ref, party_name=party_name)
+
     def find_receipt_voucher_by_remote_id(
         self,
         remote_id: str,
@@ -372,6 +389,23 @@ class TallyClient:
             ) from exc
 
         return parse_import_response_xml(root)
+
+    def find_bill_outstanding_for_cancel(
+        self,
+        bill_ref: str,
+        party_name: str,
+        company_name: str = "",
+    ) -> list[Dict[str, Any]]:
+        """Query TallyPrime for exact bill-wise outstanding before Sales Voucher cancellation."""
+        from .outbound_xml import build_find_bill_outstanding_xml, parse_bill_outstanding_xml
+
+        query_xml = build_find_bill_outstanding_xml(
+            bill_ref=bill_ref,
+            party_name=party_name,
+            company_name=company_name or None,
+        )
+        root = self.request_xml(query_xml, operation="bill outstanding lookup")
+        return parse_bill_outstanding_xml(root, bill_ref=bill_ref, party_name=party_name)
 
     def find_customer_ledger_by_marker(
         self,
@@ -403,6 +437,23 @@ class TallyClient:
 
         return parse_import_response_xml(root)
 
+    def find_bill_outstanding_for_cancel(
+        self,
+        bill_ref: str,
+        party_name: str,
+        company_name: str = "",
+    ) -> list[Dict[str, Any]]:
+        """Query TallyPrime for exact bill-wise outstanding before Sales Voucher cancellation."""
+        from .outbound_xml import build_find_bill_outstanding_xml, parse_bill_outstanding_xml
+
+        query_xml = build_find_bill_outstanding_xml(
+            bill_ref=bill_ref,
+            party_name=party_name,
+            company_name=company_name or None,
+        )
+        root = self.request_xml(query_xml, operation="bill outstanding lookup")
+        return parse_bill_outstanding_xml(root, bill_ref=bill_ref, party_name=party_name)
+
     def find_sales_voucher_by_remote_id(
         self,
         remote_id: str,
@@ -417,3 +468,50 @@ class TallyClient:
         )
         root = self.request_xml(query_xml, operation="sales voucher lookup")
         return parse_sales_voucher_lookup_xml(root, remote_id=remote_id)
+
+    def find_sales_voucher_by_guid(
+        self,
+        voucher_guid: str,
+        company_name: str = "",
+    ) -> list[Dict[str, Any]]:
+        """Query TallyPrime for a single Sales voucher by exact GUID."""
+        from .outbound_xml import build_find_sales_voucher_by_guid_xml, parse_sales_voucher_by_guid_xml
+
+        query_xml = build_find_sales_voucher_by_guid_xml(
+            voucher_guid=voucher_guid,
+            company_name=company_name or None,
+        )
+        root = self.request_xml(query_xml, operation="sales voucher GUID lookup")
+        return parse_sales_voucher_by_guid_xml(root, voucher_guid=voucher_guid)
+
+    def cancel_sales_voucher(self, xml_payload: str) -> Dict[str, Any]:
+        """Submit an ACTION='Cancel' Sales Voucher Import Data XML envelope and parse Tally response."""
+        from .outbound_xml import parse_import_response_xml
+
+        raw = self.send_raw(xml_payload)
+        sanitized_raw = _sanitize_invalid_numeric_character_references(raw)
+        try:
+            root = ET.fromstring(sanitized_raw.strip())
+        except ET.ParseError as exc:
+            raise TallyProtocolError(
+                f"Invalid XML returned by TallyPrime during 'sales voucher cancel': {exc}"
+            ) from exc
+
+        return parse_import_response_xml(root)
+
+    def find_bill_outstanding_for_cancel(
+        self,
+        bill_ref: str,
+        party_name: str,
+        company_name: str = "",
+    ) -> list[Dict[str, Any]]:
+        """Query TallyPrime for exact bill-wise outstanding before Sales Voucher cancellation."""
+        from .outbound_xml import build_find_bill_outstanding_xml, parse_bill_outstanding_xml
+
+        query_xml = build_find_bill_outstanding_xml(
+            bill_ref=bill_ref,
+            party_name=party_name,
+            company_name=company_name or None,
+        )
+        root = self.request_xml(query_xml, operation="bill outstanding lookup")
+        return parse_bill_outstanding_xml(root, bill_ref=bill_ref, party_name=party_name)

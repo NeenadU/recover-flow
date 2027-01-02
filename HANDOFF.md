@@ -1810,3 +1810,277 @@ repository remains the source of truth.
 4. **Controlled Enablement (`ninadTrader` only)**: Configure default Sales ledger in Integrations Settings, enable `sales_voucher_export_enabled = true` on `private.tally_outbound_staging_allowlist`, set `TALLY_OUTBOUND_SALES_ENABLED=true`, and enable `create_sales_voucher` on the isolated `sync_agents` row.
 5. **Live Verification**: Export one eligible manual unpaid invoice, verify `create_sales_voucher` read-back + `ack_operation` + `source_mappings`, run inbound incremental sync to confirm `outbound_reused` `noop` without duplication, and verify a subsequent Receipt Voucher payment against the exported invoice.
 6. **Recovery**: To halt Sales export immediately without affecting receipts/customers, unset `TALLY_OUTBOUND_SALES_ENABLED` and set `sales_voucher_export_enabled = false`.
+
+------------------------------------------------------------------------
+
+# 34. Phase 2E.3: Controlled Staging Deployment (2027-01-01)
+
+> **Verdict:** **PASS** — Migration 020 and updated Edge Functions `tally-outbound` (v7) and `tally-sync` (v7) are deployed to Staging (`oxmxzisoysquoabnvlwu`) with all Sales Voucher export gates **disabled**. Production (`xboxpmihpscndexsxytq`) remains completely untouched.
+
+## A. Preflight & Exact Deployment Commands
+
+- **Git state**: Branch `recoverflow-security-fixes`, `HEAD` and `origin/recoverflow-security-fixes` = `a8006a8a9bd858a1aa07f2e7343f2562a6022dc2`, zero unexpected tracked changes, all 5 scratch artifacts preserved.
+- **Linked project**: `recover-flow-staging` (`oxmxzisoysquoabnvlwu`).
+- **Pre-deploy migration dry-run** (`npx supabase db push --linked --dry-run`): **PASS** (`exit=0`) — only `20270102000020_tally_outbound_invoices.sql` pending.
+- **Apply Migration 020** (`npx supabase db push --linked --yes`): **PASS** (`exit=0`).
+- **Migration parity check** (`npx supabase migration list --linked`): **PASS** (`exit=0`) — `000`–`020` matched between local and Staging.
+- **Post-push dry-run** (`npx supabase db push --linked --dry-run`): **PASS** (`exit=0`, `upToDate: true`).
+- **Deploy Edge Functions**:
+  - `npx supabase functions deploy tally-outbound --no-verify-jwt --project-ref oxmxzisoysquoabnvlwu --yes`: **PASS** (`exit=0`)
+  - `npx supabase functions deploy tally-sync --no-verify-jwt --project-ref oxmxzisoysquoabnvlwu --yes`: **PASS** (`exit=0`)
+
+## B. Edge Function Versions & Sales Export Gate States
+
+- **`tally-outbound`**: v6 → **v7** (`ACTIVE`, `verify_jwt: false`, application-level `authenticateAgent`).
+- **`tally-sync`**: v6 → **v7** (`ACTIVE`, `verify_jwt: false`, application-level `authenticateAgent`).
+- **`tally-pair`**: **v3** (unchanged, `ACTIVE`, `verify_jwt: false`).
+- **Sales export gates (verified disabled)**:
+  - `TALLY_OUTBOUND_SALES_ENABLED` secret on Staging: **unset** (`secrets list` confirmed absent).
+  - `private.tally_outbound_staging_allowlist.sales_voucher_export_enabled`: **`false` by default** (Migration 020).
+  - `public.sync_agents.allowed_outbound_types`: **`DEFAULT ARRAY['create_receipt_voucher', 'create_customer_ledger']`** (excludes `create_sales_voucher`).
+
+## C. Post-Deployment Compatibility & Remaining Limitations
+
+- **Isolated agent compatibility (`config.staging.isolated.json`)**:
+  - `send_heartbeat()` → `{"ok": true, "connection_status": "reconciliation_required", "external_company_id": "35ca8353-db28-48f6-9e3e-eba6315b5bfe", "external_company_name": "RecoverFlow Incrremental Test"}` (`exit=0`).
+  - `claim_outbound_operations(limit=1)` against `tally-outbound` v7 → `{"claimed_count": 0, "bound_company_id": "35ca8353-db28-48f6-9e3e-eba6315b5bfe"}` (`exit=0`).
+- **Remaining limitations / next steps**:
+  - Live Sales Voucher export remains disabled until explicit Phase 2E.4 enablement for `ninadTrader` (`sales_voucher_export_enabled = true`, `TALLY_OUTBOUND_SALES_ENABLED=true`, `create_sales_voucher` on isolated agent, and default Sales ledger mapping in Settings).
+  - No external frontend hosting deployment was performed; local Staging dev/build uses the updated UI.
+  - Production (`xboxpmihpscndexsxytq`) was not accessed or modified.
+
+------------------------------------------------------------------------
+
+# 35. Phase 2E.4 Pre-Enablement Verification (Read-Only, 2027-01-01)
+
+> **Verdict:** **READY** for isolated enablement on Staging (`oxmxzisoysquoabnvlwu` / `ninadTrader`). No defects or unintended queue side effects found.
+
+## A. Actual Staging Gate Values (`oxmxzisoysquoabnvlwu`)
+
+- `private.tally_outbound_staging_allowlist`: 1 row (`id = true`, `business_id = a6d62442-0abc-4581-b34d-ceea943690eb`, `environment = 'staging'`, `project_ref = 'oxmxzisoysquoabnvlwu'`, `sales_voucher_export_enabled = false`).
+- `public.sync_agents` (`790dd165-3083-4c43-b57f-617082c200a2`): `status = 'active'`, `agent_version = '1.0.0'`, `allowed_outbound_types = ["create_receipt_voucher", "create_customer_ledger"]`.
+- `TALLY_OUTBOUND_SALES_ENABLED` secret: **unset**.
+- `public.tally_sales_ledger_mappings` (`a6d62442-0abc-4581-b34d-ceea943690eb`): **0 rows** (no default Sales ledger configured yet).
+
+## B. Isolated Identity & Reconciliation Findings
+
+- **Business**: `ninadTrader` (`a6d62442-0abc-4581-b34d-ceea943690eb`).
+- **Connection**: `11a2a77d-34ec-4594-8a85-a92360ad533a` (`provider = 'tallyprime'`, `status = 'reconciliation_required'`, `external_company_id = '35ca8353-db28-48f6-9e3e-eba6315b5bfe'`, `external_company_name = 'RecoverFlow Incrremental Test'`).
+- **Open reconciliation issues (4)** / **Pending field conflicts (0)**: All 4 open issues on `11a2a77d-34ec-4594-8a85-a92360ad533a` are `issue_type = 'missing_bill_details'` (`entity_type = 'invoice'`, Vouchers 1–4 missing bill due date in Tally).
+- **Eligibility impact**: **Does not block** invoice export — both `enqueue_tally_outbound_invoice` (Migration 020) and `isTallyConnectionOutboundReady` (`outboundPaymentStatus.ts`) explicitly permit `status = 'reconciliation_required'`.
+
+## C. Outbound Queue, Local Frontend & Agent Readiness
+
+- `tally_outbound_operations`: Only historical `succeeded` operations exist (`1` receipt on `11d0760e-...`; `1` customer + `2` receipts on `a6d62442-...`). Zero unresolved operations and zero active leases (`unresolved_or_active_leases = []`).
+- **Local Staging frontend**: Vite Staging dev server running on `http://localhost:8081/`.
+- **Isolated agent (`tally-sync-agent/config.staging.isolated.json`)**: Configured for `https://oxmxzisoysquoabnvlwu.supabase.co/functions/v1` with `agent_state.staging.isolated.db` (`checkpoints: 3`, `pending_batches: 0`).
+- **Remaining intentional enablement steps**: Set `sales_voucher_export_enabled = true`, set `TALLY_OUTBOUND_SALES_ENABLED=true`, add `'create_sales_voucher'` to `sync_agents.allowed_outbound_types` for `790dd165-3083-4c43-b57f-617082c200a2`, and configure default Sales ledger mapping in Integrations Settings.
+
+------------------------------------------------------------------------
+
+# 36. Phase 2E.4: Isolated Sales Export Enablement (Staging Only, 2027-01-01)
+
+> **Verdict:** **PASS** — Isolated Sales Voucher export is enabled for `ninadTrader` (`a6d62442-0abc-4581-b34d-ceea943690eb`) on Staging (`oxmxzisoysquoabnvlwu`). Production (`xboxpmihpscndexsxytq`) remains untouched.
+
+## A. Precheck & Phase 1G Integrity
+
+- **Phase 1G operation (`bdbd7bc6-44c4-4711-80ca-383fafbb2c02`)**: `status = 'succeeded'`, `payment_id = 19d9e93e-a488-4fa1-ba52-de21069d0239`, `tally_voucher_guid = 35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000008`, `tally_voucher_number = '4'`, payment `source_mappings` row `4b1426e5-486a-4ec1-9c5d-ec3e757942a4` intact.
+- **Receipt count clarification**: 3 total succeeded `create_receipt_voucher` operations globally across Staging (`1` on `11d0760e-eda2-40c0-9fad-4e88a856672d`, `2` on `a6d62442-0abc-4581-b34d-ceea943690eb`), plus `1` succeeded `create_customer_ledger` on `a6d62442-0abc-4581-b34d-ceea943690eb`. Zero unresolved operations or active leases.
+- **Tally ledger verification**: Read-only TallyPrime lookup in `RecoverFlow Incrremental Test` (`35ca8353-db28-48f6-9e3e-eba6315b5bfe`) confirmed `RF Incremental Test Sales` (`guid = 35ca8353-db28-48f6-9e3e-eba6315b5bfe-000000cf`, `parent = 'Sales Accounts'`).
+
+## B. Applied Configuration Changes (Before → After)
+
+1. **Default Sales Ledger Mapping (`upsert_tally_sales_ledger_mapping`)**:
+   - Before: 0 rows for `ninadTrader`.
+   - After: `id = d79080b7-cf74-46ee-ba24-899098420381`, `connection_id = 11a2a77d-34ec-4594-8a85-a92360ad533a`, `external_company_id = 35ca8353-db28-48f6-9e3e-eba6315b5bfe`, `tally_ledger_name = 'RF Incremental Test Sales'`, `tally_ledger_guid = '35ca8353-db28-48f6-9e3e-eba6315b5bfe-000000cf'`.
+2. **Isolated Agent Capability (`public.sync_agents` `790dd165-3083-4c43-b57f-617082c200a2`)**:
+   - Before: `["create_receipt_voucher", "create_customer_ledger"]`
+   - After (1 row updated): `["create_receipt_voucher", "create_customer_ledger", "create_sales_voucher"]`
+3. **Staging Allowlist (`private.tally_outbound_staging_allowlist` `id = true`, `business_id = a6d62442-...`)**:
+   - Before: `sales_voucher_export_enabled = false`
+   - After (1 row updated): `sales_voucher_export_enabled = true`
+4. **Global Edge Flag (`npx supabase secrets set TALLY_OUTBOUND_SALES_ENABLED=true --project-ref oxmxzisoysquoabnvlwu --yes`)**:
+   - Before: unset
+   - After: `TALLY_OUTBOUND_SALES_ENABLED` set (`secrets list` shows `updated_at = 2027-01-01T13:46:57.159Z`; runtime `Deno.env.get` value will be exercised during Phase 2E.5 live export).
+
+## C. Verification & Isolation
+
+- Other businesses and agents remain excluded (`other_agents = []`, `other_allowlist = []`).
+- Queue remains unchanged (`unresolved = []`, identical succeeded counts).
+- Runtime limitation: `supabase secrets list` returns a hashed value rather than plaintext, and `--read-only` SQL inspection does not execute `authenticated`-granted `get_tally_outbound_entitlement_status`; authenticated UI/runtime verification happens in Phase 2E.5.
+
+------------------------------------------------------------------------
+
+# 37. Phase 2E.5: Live Outbound Sales Voucher Export & Inbound Round-Trip Verification (2027-01-02)
+
+> **Verdict:** **PASS** — RecoverFlow invoice `INV-1008` was exported to TallyPrime as Sales Voucher `#5` and reused cleanly during targeted inbound synchronization without duplication, invoice-number overwrite, or accounting drift.
+
+## A. Migration 021 & Commit `47ce4c1`
+
+- **Commit**: `47ce4c1` (`fix: synchronize invoice item tax rate on explicit zero-tax edits`) on `recoverflow-security-fixes`.
+- **Migration 021**: `supabase/migrations/20270103000021_fix_update_invoice_details_zero_tax_items.sql` + regression test `supabase/tests/migration021_update_invoice_details_zero_tax.sql` applied to Staging (`oxmxzisoysquoabnvlwu`); clears `invoice_items.tax_rate` to `0` only on explicit `p_tax_amount = 0` edits of single-line `manual` invoices, enabling `INV-1008` (`4fb8a65f-e863-46e0-b476-92e04900183f`) to be corrected via the normal Edit Invoice UI.
+
+## B. Live Outbound Export Verification (`INV-1008` → Tally Sales Voucher `#5`)
+
+- **Outbound operation**: `id = 928808d9-8a6b-4b0b-9d51-998547bf9638`, `operation_type = 'create_sales_voucher'`, `status = 'succeeded'`, `idempotency_key = 'rf-inv-4fb8a65f-e863-46e0-b476-92e04900183f-11a2a77d-34ec-4594-8a85-a92360ad533a'`, `tally_voucher_guid = '35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000009'`, `tally_voucher_master_id = '9'`, `tally_voucher_number = '5'`, `tally_bill_ref = 'RF-INV-4fb8a65f-e863-46e0-b476-92e04900183f'`, `verified_at = completed_at = 2027-01-02T09:10:35.652104+00:00`.
+- **Attempts lifecycle**: `enqueued` (`0`) → `claimed` (`1`) → `verifying` (`1`) → `succeeded` (`1`, `created_in_tally = true`, `verified_in_tally = true`).
+- **Source mapping**: `id = 96146cf2-5513-4ef5-a058-68f0b627b58d` (`entity_type = 'invoice'`, `external_id = '35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000009'`, `external_reference = '5'`, `tally_bill_ref = 'RF-INV-4fb8a65f-e863-46e0-b476-92e04900183f'`).
+- **TallyPrime verification**: Unique Sales Voucher `#5` (`guid = 35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000009`, `alter_id = '9'`, `date = 20270101`, `party_name = 'RF Outbound Cust Test 001'`, `amount = -100.00`, `New Ref = 'RF-INV-4fb8a65f-e863-46e0-b476-92e04900183f'`, correlation marker `[RF-INV-KEY:rf-inv-4fb8a65f-e863-46e0-b476-92e04900183f-11a2a77d-34ec-4594-8a85-a92360ad533a]`).
+
+## C. Targeted Inbound Round-Trip Verification
+
+- **Command**: `python -m app.main --config config.staging.isolated.json sync-sales-voucher --voucher-guid 35ca8353-db28-48f6-9e3e-eba6315b5bfe-00000009` (`exit=0`, `sync_log_id = 689c8d50-7d85-417f-8944-0fea05cf37bd`, `sales_vouchers: {processed: 1, created: 0, updated: 0, failed: 0}`).
+- **Before → After counts (`ninadTrader`)**: `total_invoices: 12 → 12`, `total_invoice_mappings: 5 → 5` (zero duplicates).
+- **Invoice & mapping after sync**: `INV-1008` preserved (`invoice_number = 'INV-1008'`, `source = 'manual'`, `subtotal = 100`, `discount = 0`, `tax_amount = 0`, `total_amount = 100`, `paid_amount = 0`, `status = 'unpaid'`, `updated_at` unchanged); `source_mappings` row `96146cf2-...` backfilled `external_version = 9` and `source_hash = 4a524b9e3cb242374793a26690b21eb004de2f1d190a7350a811a9545871dc27`; `0` reconciliation issues and `0` field conflicts on `INV-1008`.
+
+------------------------------------------------------------------------
+
+# 38. Phase 2E.6: Final Receipt Settlement & Phase 2 Completion Verification (2027-01-02)
+
+> **Final Phase 2 Verdict:** **PASS** — Full end-to-end Phase 2 cycle verified on Staging (`oxmxzisoysquoabnvlwu`): `INV-1008` exported to Tally Sales Voucher `#5`, round-trip synced without duplication, partially settled via ₹25 UPI payment exported to Tally Receipt Voucher `#5` (`Agst Ref` against `RF-INV-4fb8a65f-e863-46e0-b476-92e04900183f`), with exact ₹75 + ₹75 = ₹150 customer outstanding parity across RecoverFlow and TallyPrime.
+
+## A. Phase 2E.6 Payment & Receipt Verification
+
+- **UPI Ledger Mapping (`tally_ledger_mappings`)**: `id = 00227ce1-c250-4daa-9009-384853cd3fde`, `payment_method = 'UPI'`, `tally_ledger_name = 'RF Incremental Test Bank'`, `external_company_id = '35ca8353-db28-48f6-9e3e-eba6315b5bfe'`, `updated_at = 2027-01-02T09:35:27.712517+00:00`.
+- **Payment (`b9b75411-7e46-4168-9414-feb91eafe5b7`)**: `amount = 25`, `unallocated_amount = 0`, `payment_date = '2027-01-02'`, `payment_method = 'UPI'`, `transaction_reference = 'UPI/803443756649'`, `source = 'manual'`, `is_cancelled = false`.
+- **Allocation (`36cbc2e9-e274-48c7-b185-fa872ece2f89`)**: `invoice_id = 4fb8a65f-e863-46e0-b476-92e04900183f` (`INV-1008`), `allocated_amount = 25`, `source = 'manual'`.
+- **Outbound Operation (`d28f8bc1-e3e6-42c2-960a-836f7e6d20b4`)**: `operation_type = 'create_receipt_voucher'`, `status = 'succeeded'`, `tally_voucher_guid = '35ca8353-db28-48f6-9e3e-eba6315b5bfe-0000000a'`, `tally_voucher_master_id = '10'`, `tally_voucher_number = '5'`, `verified_at = completed_at = 2027-01-02T09:36:39.014399+00:00`.
+- **Attempt History**: `enqueued` (`0`) → `claimed` (`1`) → `verifying` (`1`) → `succeeded` (`1`, `created_in_tally = true`, `verified_in_tally = true`).
+- **Source Mapping (`4a06a794-6faf-44bb-9ce7-e4c6b6a413f2`)**: `entity_type = 'payment'`, `external_id = '35ca8353-db28-48f6-9e3e-eba6315b5bfe-0000000a'`, `external_reference = '5'`.
+- **TallyPrime Receipt Voucher `#5`**: Unique (`count = 1`), `guid = '35ca8353-db28-48f6-9e3e-eba6315b5bfe-0000000a'`, `alter_id = '10'`, `date = '20270102'`, `amount = '25.00'`, `Agst Ref = 'RF-INV-4fb8a65f-e863-46e0-b476-92e04900183f'` (`25.00`).
+
+## B. Customer Balances & Parity (`RF Outbound Cust Test 001`)
+
+- **Previous Bill (`#4`, `46f551c7-8f64-4e2c-b8d8-709ad0048a6c`)**: `total = 100`, `paid = 25`, `outstanding = 75`, `status = 'partially_paid'`.
+- **`INV-1008` (`4fb8a65f-e863-46e0-b476-92e04900183f`)**: `total = 100`, `paid = 25`, `outstanding = 75`, `status = 'partially_paid'`.
+- **Total Customer Outstanding**: **₹150** in RecoverFlow, matching TallyPrime `RF Outbound Cust Test 001` `closing_balance = -150.00` (₹150 Dr).
+- **Queue & Migrations**: `unresolved_ops = []`; Staging migrations `000`–`021` (including `20270103000021`) all applied and in parity.
+
+## C. Final Git State
+
+- Branch: `recoverflow-security-fixes`, `HEAD` = `47ce4c1` (`fix: synchronize invoice item tax rate on explicit zero-tax edits`), in sync with `origin/recoverflow-security-fixes`.
+- Uncommitted changes: `M HANDOFF.md` + 5 preserved scratch artifacts (`handoff-full-diff.txt`, `migration013-enqueue-selection.txt`, `payments-diff-remaining.txt`, `recoverflow-review.diff`, `tally-sync-agent/reconcile_op_3581ff44_snapshot.json`). Production (`xboxpmihpscndexsxytq`) untouched.
+
+------------------------------------------------------------------------
+
+# 39. Phase 3A: Outbound Sales Voucher Cancellation Database Foundation (Local Only, 2027-01-02)
+
+> **Status note (2027-01-02):** Implemented and verified **locally only** on disposable `postgres:17`. Migration 022 remains unapplied to Staging, cancellation gates remain **disabled by default**, and no live Tally cancellation XML or Edge/UI changes are included yet.
+
+## A. Changed & Created Files
+
+- `supabase/migrations/20270104000022_tally_outbound_sales_cancellation.sql` *(new)*:
+  - Extends `tally_outbound_operations` and `sync_agents.allowed_outbound_types` to support `'cancel_sales_voucher'` (keeping `DEFAULT ARRAY['create_receipt_voucher', 'create_customer_ledger']`).
+  - Adds `private.tally_outbound_staging_allowlist.sales_voucher_cancel_enabled BOOLEAN NOT NULL DEFAULT false` and `private.is_tally_outbound_sales_cancel_entitled(p_business_id)` (independent of `sales_voucher_export_enabled`), plus `sales_voucher_cancel_enabled` and `has_compatible_sales_cancel_agent` in `get_tally_outbound_entitlement_status(p_business_id)`.
+  - Adds `private.build_tally_outbound_sales_cancel_snapshot()` and `public.enqueue_tally_outbound_sales_cancellation(p_invoice_id, p_reason)` requiring a manual, unpaid, unallocated, non-cancelled, unconflicted invoice with a verified succeeded `create_sales_voucher` operation and unique `source_mappings` entry (`external_id` + `tally_bill_ref`), explicit 3–500 char reason, and `rf-inv-cancel-<inv>-<conn>` idempotency. Leaves `invoices.status` unchanged on enqueue.
+  - Extends `claim_tally_outbound_operations`, `begin_tally_outbound_export`, and `ack_tally_outbound_operation` (requiring verified cancellation evidence `is_cancelled = true`, `voucher_type = 'sales'`, matching GUID, date, party ledger, `tally_voucher_number`, `tally_bill_ref`, and non-stale `alter_id`/`external_version` when provided, persisting `external_version` to `source_mappings`; atomically setting `invoices.status = 'cancelled'` while preserving `invoice_number`, `source = 'manual'`, financial amounts, and `source_mappings`).
+  - Extends `enforce_outbound_invoice_concurrency_guard()` and `enforce_outbound_invoice_item_concurrency_guard()` to block payments, allocations, edits, and line-item mutations (`40001`) across all unresolved `cancel_sales_voucher` states (`pending`, `claimed`, `verifying`, `retryable_failed`, `dead_letter`).
+  - Updates `public.sync_upsert_tally_invoice()` (22-arg signature preserved) so expected cancellations while `cancel_sales_voucher` is unresolved return `deferred_outbound_pending`, post-cancellation inbound syncs return `noop` (`outbound_cancelled_reused: true`) when `p_is_cancelled = true` or `edited_conflict` (`outbound_cancelled_invoice_cannot_be_reopened`) when `p_is_cancelled = false` without resurrecting the invoice, and unexpected external cancellations without a `cancel_sales_voucher` operation continue returning `edited_conflict` (`outbound_invoice_cancelled_in_tally`).
+- `supabase/tests/migration022_tally_outbound_sales_cancellation.sql` *(new)*: Verifies disabled-gate isolation, RBAC/tenant checks, rejection of paid/partially-paid/csv/unmapped/conflicted invoices, duplicate enqueue idempotency, payment/edit/dead-letter concurrency blocking (`40001`), incompatible-agent blocking, unsafe 10-arg/`is_cancelled=false`/mismatched voucher number/stale `alter_id` ack rejection, atomic verified cancellation preserving invoice/mapping, inbound `deferred_outbound_pending` during verifying cancellation, post-cancellation `noop` & non-resurrection, and unexpected external cancellation conflict.
+
+## B. Local PG17 Validation Results
+
+- Disposable `postgres:17` replay (`000`–`022`): **PASS** (`MIGRATIONS_000_022_EXIT=0`)
+- All 10 SQL regression suites (`013`–`022`, including `016`, `017`, `018`): **PASS** (`exit=0` each: `013`, `014`, `015`, `016`, `017`, `018`, `019`, `020`, `021`, `022`)
+- `git diff --check`: **PASS** (`exit=0`)
+
+## C. Limitations & Next Step
+
+- **Limitation**: `invoices.tally_cancelled` remains `false` for outbound-exported `manual` invoices because `enforce_invoice_financial_integrity()` restricts `tally_cancelled = true` to `source = 'tally'`; Tally cancellation is tracked authoritatively on `tally_outbound_operations` (`cancel_sales_voucher`, `succeeded`).
+- **Next step**: **Phase 3B** — Python agent TallyPrime Sales Voucher cancellation XML builder, read-back verification (`is_cancelled == True`), and `outbound_worker.py` dispatch, followed by `tally-outbound` Edge gating (`TALLY_OUTBOUND_SALES_CANCEL_ENABLED`) and Invoices UI cancellation flow.
+
+------------------------------------------------------------------------
+
+# 40. Phase 3B: Local Sales Voucher Cancellation Worker (Local Only, 2027-01-02)
+
+> **Status note (2027-01-02):** Implemented and verified **locally only** with mocked TallyPrime and API responses. Cancellation gates remain **disabled** in all live environments, and no deployment, commit, push, or live Tally cancellation was performed.
+
+## A. Changed & Created Files
+
+- `tally-sync-agent/app/outbound_xml.py`:
+  - Added `validate_sales_cancel_snapshot()`, `build_find_sales_voucher_by_guid_xml()`, `parse_sales_voucher_by_guid_xml()`, `build_sales_voucher_cancel_xml()` (documented TallyPrime `Import Data` `<VOUCHER VCHTYPE="Sales" ACTION="Cancel">` targeting exact `GUID`, `DATE`, `VOUCHERTYPENAME`, `VOUCHERNUMBER`, and `NARRATION` — never `Delete` or `Create`), `verify_sales_voucher_pre_cancel()`, and `verify_sales_voucher_post_cancel()` (building Migration 022 `verification_evidence` including `voucher_type`, `is_cancelled`, `date`, `party_ledger_name`, `tally_voucher_guid`, `tally_voucher_number`, `tally_bill_ref`, and `alter_id` when present).
+  - Updated `parse_sales_voucher_lookup_xml()` / `parse_receipt_lookup_xml()` to track `is_cancelled_flag`, `is_deleted_flag`, and `alter_id` distinctly.
+- `tally-sync-agent/app/tally_client.py`:
+  - Added `find_sales_voucher_by_guid()` and `cancel_sales_voucher()`.
+- `tally-sync-agent/app/outbound_worker.py`:
+  - Added `cancel_sales_voucher` dispatch in `OutboundReceiptWorker.run_once()` -> `_process_sales_cancel_operation()` and `_ack_verified_sales_cancel()`:
+    - Performs pre-cancellation GUID read-back; rejects missing, duplicate, deleted, altered (`amount`, `alter_id`), allocated (`Agst Ref` / non-`New Ref`), or identity-mismatched vouchers without sending `Cancel`.
+    - Safely recovers already-cancelled (`ISCANCELLED=Yes`, `ISDELETED=No`) vouchers by verifying post-cancel evidence and acknowledging (`created_in_tally=False`) without re-sending `Cancel`.
+    - Performs post-cancellation GUID read-back and Migration 022 `ack_outbound_operation` with `verification_evidence`; reports timeouts/protocol errors as `ambiguous_timeout` (non-permanent) and ack rejections/errors as `ack_rejected`/`ack_failed`.
+- `tally-sync-agent/tests/test_outbound_sales_cancel.py` *(new)*:
+  - Mocked unit tests covering `ACTION="Cancel"` XML, GUID/ALTERID parsing, snapshot validation, successful end-to-end cancellation + `verification_evidence`, identity mismatches, altered/allocated/deleted/stale-version rejections, already-cancelled recovery, pre/cancel/post timeouts, and permanent/transient ack failures.
+
+## B. Local Validation Results
+
+- Complete Python agent test suite (`python -m unittest discover -s tests -v` in `tally-sync-agent`): **PASS** (`Ran 102 tests`, `OK`, `exit=0`).
+
+## C. Limitations & Next Step
+
+- **Limitations**:
+  - `tally-outbound` Edge Function (`supabase/functions/tally-outbound/index.ts`) and `Invoices.tsx` UI cancellation gating/controls are not yet implemented; `allowed_outbound_types` in `tally-outbound` still requires update when enabling `cancel_sales_voucher` in Staging.
+  - All Phase 3B tests are mocked locally; live TallyPrime `ACTION="Cancel"` XML behavior has not yet been exercised against TallyPrime.
+- **Next step**: Implement `tally-outbound` Edge Function cancellation gating (`TALLY_OUTBOUND_SALES_CANCEL_ENABLED`) and `Invoices.tsx` cancellation action, followed by controlled Staging deployment and isolated live verification.
+
+------------------------------------------------------------------------
+
+# 41. Phase 3C: Sales Voucher Cancellation Safeguards, Edge Gating & Frontend Integration (Local Only, 2027-01-02)
+
+> **Status note (2027-01-02):** Implemented and verified **locally only**. `TALLY_OUTBOUND_SALES_CANCEL_ENABLED` defaults to disabled, Migration 022 remains unapplied to Staging, and no deployment, commit, push, remote operation, or live Tally cancellation was performed.
+
+## A. Changed Files
+
+1. **Final Agent Safeguards**:
+   - `tally-sync-agent/app/outbound_xml.py`: Updated `build_sales_voucher_cancel_xml()` to use TallySolutions documented `Import` / `Data` / `Vouchers` envelope with `<VOUCHER DATE="DD-Mon-YYYY" TAGNAME="MASTER ID" TAGVALUE="<master_id>" ACTION="Cancel" VCHTYPE="Sales">` (validated against verified `master_id`, `guid`, `date`, and `company`). Added `build_find_bill_outstanding_xml()`, `parse_bill_outstanding_xml()`, and `verify_bill_wise_outstanding_for_cancel()` to verify Tally bill-wise outstanding equals the original unpaid invoice amount before cancellation.
+   - `tally-sync-agent/app/tally_client.py`: Added `find_bill_outstanding_for_cancel()`.
+   - `tally-sync-agent/app/outbound_worker.py`: `_process_sales_cancel_operation()` now requires verified numeric `master_id` and exact bill-wise outstanding parity (`bill_outstanding_mismatch` on missing, ambiguous, or partially settled bills) before sending `ACTION="Cancel"`.
+   - `tally-sync-agent/tests/test_outbound_sales_cancel.py`: Added mocked tests for `TAGNAME="MASTER ID"` XML, missing/mismatched `master_id`, and missing/partial/ambiguous/timed-out bill-wise outstanding checks.
+2. **Edge Function Gating**:
+   - `supabase/functions/tally-outbound/index.ts`: Added independent `TALLY_OUTBOUND_SALES_CANCEL_ENABLED === 'true'` gating in `claim_operations` so `TALLY_OUTBOUND_SALES_ENABLED` does not enable `cancel_sales_voucher`. Preserved `begin_export`, `ack_operation`, `fail_operation`, and `reconcile_dead_letter` for safe verification/reconciliation of previously attempted cancellations.
+   - `src/lib/edge/__tests__/tallyOutbound.test.ts`: Added unit tests verifying independent `TALLY_OUTBOUND_SALES_CANCEL_ENABLED` gating.
+3. **Frontend Integration**:
+   - `src/types/database.ts`: Added `'cancel_sales_voucher'` to `TallyOutboundOperationSummary.operation_type` and `sales_voucher_cancel_enabled` / `has_compatible_sales_cancel_agent` to `TallyOutboundEntitlementStatus`.
+   - `src/lib/tally/outboundInvoiceStatus.ts`: Added `isSalesVoucherCancelAvailable()`, `isOutboundInvoiceOperationUnresolved()`, `selectAuthoritativeOutboundSalesCancelOperations()`, `canShowCancelInvoiceInTally()`, and cancellation status presentations (`Cancellation queued`, `Cancelling in Tally`, `Cancel retry required`, `Cancel needs review`, `Cancelled in Tally`).
+   - `src/pages/Invoices.tsx`: Added **Cancel in Tally** action and confirmation dialog (requiring 3–500 char reason) calling `enqueue_tally_outbound_sales_cancellation`, without marking the invoice cancelled locally prior to verified Tally acknowledgement; blocked `Pay` and `Edit Invoice Details` while export/cancellation operations are unresolved; preserved standalone `Cancel Invoice` for non-exported invoices and protected paid/partially-paid exported invoices.
+   - `src/lib/edge/__tests__/outboundInvoiceStatus.test.ts`: Added unit tests for `isSalesVoucherCancelAvailable`, `canShowCancelInvoiceInTally`, `selectAuthoritativeOutboundSalesCancelOperations`, `isOutboundInvoiceOperationUnresolved`, and cancellation status badges.
+
+## B. Local Validation Results
+
+- **Python agent test suite** (`python -m unittest discover -s tests -v` in `tally-sync-agent`): **PASS** (`Ran 103 tests`, `OK`, `exit=0`).
+- **Edge & frontend unit tests** (`node --experimental-strip-types --test src/lib/edge/__tests__/outboundInvoiceStatus.test.ts src/lib/edge/__tests__/tallyOutbound.test.ts`): **PASS** (`27/27`, `exit=0`).
+- **TypeScript check** (`npx tsc --noEmit`): **PASS** (`exit=0`).
+- **Deno check** (`deno check supabase/functions/tally-outbound/index.ts`): **PASS** (`exit=0`).
+- **Staging build** (`npm run build:staging`): **PASS** (`exit=0`).
+- **`git diff --check`**: **PASS** (`exit=0`).
+
+## C. Remaining Limitations
+
+- All Phase 3B/3C tests use mocked TallyPrime XML and API responses; live TallyPrime `TAGNAME="MASTER ID"` `ACTION="Cancel"` and `TYPE=Bill` outstanding queries have not yet been executed against a running TallyPrime instance.
+- Migration 022, updated `tally-outbound`, and updated frontend remain local-only and undeployed.
+
+------------------------------------------------------------------------
+
+# 42. Phase 3D: Final Local Release Readiness (2027-01-02)
+
+> **Release Readiness Verdict:** **READY** (local implementation & verification complete; cancellation gates remain disabled, and no commit, push, deployment, or live Tally execution has been performed).
+
+## A. Phase 3D Hardening Fixes
+
+1. **`begin_export` Gate Enforcement (`supabase/functions/tally-outbound/index.ts`)**:
+   - When `TALLY_OUTBOUND_SALES_CANCEL_ENABLED !== 'true'`, `begin_export` now inspects `tally_outbound_operations` and rejects fresh, unattempted `cancel_sales_voucher` operations (`requires_tally_lookup = false` and `export_started_at IS NULL`) with HTTP `403` before invoking `begin_tally_outbound_export`. Previously attempted cancellations (`requires_tally_lookup = true` or `export_started_at IS NOT NULL`) remain permitted so verification, acknowledgement, and reconciliation can complete safely.
+2. **External Cancellation Protection (`tally-sync-agent/app/outbound_worker.py`)**:
+   - `_process_sales_cancel_operation()` now receives `was_previously_attempted=bool(op.get("requires_tally_lookup"))` captured prior to `begin_outbound_export`. On a fresh, unattempted operation (`was_previously_attempted = False`), an already-cancelled voucher in TallyPrime fails closed permanently as `external_cancellation_conflict` instead of being acknowledged as a RecoverFlow cancellation.
+
+## B. Final Validation Results
+
+- **PostgreSQL 17 replay (`000`–`022`, 23 migrations) & SQL suites (`013`–`022`)**: **PASS** (`exit=0` for migrations and all 10 suites `013`–`022`).
+- **Node Edge & outbound frontend tests** (`outboundInvoiceStatus.test.ts`, `outboundPaymentStatus.test.ts`, `outboundCustomerStatus.test.ts`, `tallyOutbound.test.ts`, `tallySyncP0.test.ts`): **PASS** (`75/75`, `exit=0`).
+- **Complete Python agent test suite** (`python -m unittest discover -s tests -v`): **PASS** (`104/104`, `exit=0`).
+- **Deno check** (`deno check supabase/functions/tally-outbound/index.ts`): **PASS** (`exit=0`).
+- **TypeScript check** (`npx tsc --noEmit`): **PASS** (`exit=0`).
+- **Staging build** (`npm run build:staging`): **PASS** (`exit=0`).
+- **`git diff --check`**: **PASS** (`exit=0`).
+
+## C. Preserved Scratch Artifacts & Proposed Commit
+
+- All five untracked scratch artifacts remain preserved untouched (`handoff-full-diff.txt`, `migration013-enqueue-selection.txt`, `payments-diff-remaining.txt`, `recoverflow-review.diff`, `tally-sync-agent/reconcile_op_3581ff44_snapshot.json`).
+- **Proposed commit message**: `feat: add outbound Tally Sales Voucher cancellation workflow`

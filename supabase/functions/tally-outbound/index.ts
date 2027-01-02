@@ -165,9 +165,13 @@ Deno.serve(async (req: Request) => {
       const limit = parseOptionalInt(body.limit, 5, 1, 25);
       const leaseSeconds = parseOptionalInt(body.lease_seconds, 120, 30, 600);
       const salesEnabled = Deno.env.get('TALLY_OUTBOUND_SALES_ENABLED') === 'true';
-      const allowedOperationTypes = salesEnabled
-        ? ['create_receipt_voucher', 'create_customer_ledger', 'create_sales_voucher']
-        : ['create_receipt_voucher', 'create_customer_ledger'];
+      const salesCancelEnabled = Deno.env.get('TALLY_OUTBOUND_SALES_CANCEL_ENABLED') === 'true';
+      const allowedOperationTypes = [
+        'create_receipt_voucher',
+        'create_customer_ledger',
+        ...(salesEnabled ? ['create_sales_voucher'] : []),
+        ...(salesCancelEnabled ? ['cancel_sales_voucher'] : []),
+      ];
       const { data, error } = await supabaseAdmin.rpc('claim_tally_outbound_operations', {
         p_business_id: agent.business_id,
         p_connection_id: connection.id,
@@ -186,6 +190,25 @@ Deno.serve(async (req: Request) => {
       if (!isNonEmptyString(operationId) || !isNonEmptyString(claimToken)) {
         return jsonResponse({ error: 'operation_id and claim_token are required.' }, 400);
       }
+      const salesCancelEnabled = Deno.env.get('TALLY_OUTBOUND_SALES_CANCEL_ENABLED') === 'true';
+      if (!salesCancelEnabled) {
+        const { data: opRow, error: opErr } = await supabaseAdmin
+          .from('tally_outbound_operations')
+          .select('operation_type, requires_tally_lookup, export_started_at')
+          .eq('id', operationId.trim())
+          .eq('business_id', agent.business_id)
+          .eq('connection_id', connection.id)
+          .maybeSingle();
+        if (opErr) return mapRpcErrorResponse(opErr);
+        if (
+          opRow &&
+          opRow.operation_type === 'cancel_sales_voucher' &&
+          !opRow.requires_tally_lookup &&
+          !opRow.export_started_at
+        ) {
+          return jsonResponse({ error: 'Sales Voucher cancellation is disabled.' }, 403);
+        }
+      }
       const leaseSeconds = parseOptionalInt(body.lease_seconds, 120, 30, 600);
       const { data, error } = await supabaseAdmin.rpc('begin_tally_outbound_export', {
         p_business_id: agent.business_id,
@@ -196,7 +219,11 @@ Deno.serve(async (req: Request) => {
         p_lease_seconds: leaseSeconds,
       });
       if (error) return mapRpcErrorResponse(error);
-      return jsonResponse(data ?? {});
+      const responsePayload = data && typeof data === 'object' ? { ...data } as Record<string, unknown> : {};
+      if (!salesCancelEnabled && responsePayload.operation_type === 'cancel_sales_voucher') {
+        responsePayload.verify_only = true;
+      }
+      return jsonResponse(responsePayload);
     }
 
     if (action === 'ack_operation') {
