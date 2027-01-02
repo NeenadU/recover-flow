@@ -111,12 +111,12 @@ BEGIN
 
   INSERT INTO public.tally_outbound_operations (
     business_id, connection_id, external_company_id, invoice_id, operation_type, status,
-    idempotency_key, payload_snapshot, tally_voucher_guid, tally_voucher_number
+    idempotency_key, payload_snapshot, tally_voucher_guid, tally_voucher_master_id, tally_voucher_number
   ) VALUES
-    (v_biz, v_conn, v_company, v_inv_ok, 'create_sales_voucher', 'succeeded', 'm022-exp-ok', '{}'::jsonb, v_vch_guid_ok, '5'),
-    (v_biz, v_conn, v_company, v_inv_paid, 'create_sales_voucher', 'succeeded', 'm022-exp-paid', '{}'::jsonb, v_vch_guid_paid, '6'),
-    (v_biz, v_conn, v_company, v_inv_partial, 'create_sales_voucher', 'succeeded', 'm022-exp-part', '{}'::jsonb, v_vch_guid_part, '7'),
-    (v_biz, v_conn, v_company, v_inv_conflict, 'create_sales_voucher', 'succeeded', 'm022-exp-conf', '{}'::jsonb, v_vch_guid_conf, '8');
+    (v_biz, v_conn, v_company, v_inv_ok, 'create_sales_voucher', 'succeeded', 'm022-exp-ok', '{}'::jsonb, v_vch_guid_ok, '9', '5'),
+    (v_biz, v_conn, v_company, v_inv_paid, 'create_sales_voucher', 'succeeded', 'm022-exp-paid', '{}'::jsonb, v_vch_guid_paid, '10', '6'),
+    (v_biz, v_conn, v_company, v_inv_partial, 'create_sales_voucher', 'succeeded', 'm022-exp-part', '{}'::jsonb, v_vch_guid_part, '11', '7'),
+    (v_biz, v_conn, v_company, v_inv_conflict, 'create_sales_voucher', 'succeeded', 'm022-exp-conf', '{}'::jsonb, v_vch_guid_conf, '12', '8');
 
   INSERT INTO public.source_mappings (
     business_id, connection_id, entity_type, external_company_id, external_id, external_reference, tally_bill_ref, internal_record_id
@@ -340,8 +340,10 @@ BEGIN
   v_ev_valid := jsonb_build_object(
     'voucher_type', 'Sales',
     'is_cancelled', true,
+    'bill_outstanding_verified_cleared', true,
     'date', '20270101',
     'party_ledger_name', 'M022 Cust',
+    'tally_voucher_master_id', '9',
     'tally_voucher_number', '5',
     'alter_id', '15'
   );

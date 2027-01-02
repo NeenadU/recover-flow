@@ -2084,3 +2084,60 @@ repository remains the source of truth.
 
 - All five untracked scratch artifacts remain preserved untouched (`handoff-full-diff.txt`, `migration013-enqueue-selection.txt`, `payments-diff-remaining.txt`, `recoverflow-review.diff`, `tally-sync-agent/reconcile_op_3581ff44_snapshot.json`).
 - **Proposed commit message**: `feat: add outbound Tally Sales Voucher cancellation workflow`
+
+------------------------------------------------------------------------
+
+# 43. Phase 3E.1: Controlled Staging Deployment of Migration 022 & `tally-outbound` v9 (2027-01-02)
+
+> **Status note (2027-01-02):** Deployed to **Staging (`oxmxzisoysquoabnvlwu`) only** from commit `f305430` (`recoverflow-security-fixes`). Sales Voucher cancellation remains **disabled at every gate**, Production (`xboxpmihpscndexsxytq`) remains untouched, and no live Tally writes were executed.
+
+## A. Deployed State (`oxmxzisoysquoabnvlwu`)
+
+- **Migration 022 (`20270104000022_tally_outbound_sales_cancellation.sql`)**:
+  - Dry run (`npx supabase db push --remote --dry-run`): confirmed `20270104000022_tally_outbound_sales_cancellation.sql` as the sole pending migration.
+  - Applied (`npx supabase db push --remote --yes`): **PASS (`exit=0`)**.
+  - Post-deploy `migration list`: `000`–`022` (`20261214000000`–`20270104000022`) all in parity between local and remote.
+- **Edge Function `tally-outbound`**:
+  - Deployed (`npx supabase functions deploy tally-outbound --project-ref oxmxzisoysquoabnvlwu --no-verify-jwt --yes`): **PASS (`exit=0`)**.
+  - Active version: **v9**, `status = ACTIVE`, `verify_jwt = false`, `ezbr_sha256 = 34622d4ea69241cb37b0b33789e7445e5de82d9b29a75622a22e7bb09c53abd9`.
+  - Unchanged functions preserved: `tally-sync` v8 (`ACTIVE`, `verify_jwt = false`), `tally-pair` v4 (`ACTIVE`, `verify_jwt = false`).
+
+## B. Post-Deployment Gate Verification
+
+- **Edge Secret (`secrets list`)**: `TALLY_OUTBOUND_SALES_CANCEL_ENABLED` is **unset**; `TALLY_OUTBOUND_SALES_ENABLED` and `TALLY_OUTBOUND_SERVICE_ROLE_JWT` remain intact.
+- **Staging Allowlist (`private.tally_outbound_staging_allowlist`)**: Single row for `ninadTrader` (`a6d62442-0abc-4581-b34d-ceea943690eb`, `project_ref = oxmxzisoysquoabnvlwu`, `environment = staging`) has `sales_voucher_cancel_enabled = false`, `sales_voucher_export_enabled = true`.
+- **Agent Capability (`public.sync_agents`, `790dd165-3083-4c43-b57f-617082c200a2`)**: `allowed_outbound_types = ['create_receipt_voucher', 'create_customer_ledger', 'create_sales_voucher']` (`cancel_sales_voucher` excluded).
+- **Local agent & frontend**: Python agent at `f305430` and local Staging frontend (`npm run dev:staging`) remain ready for controlled Phase 3E.2 isolated enablement when authorized.
+
+------------------------------------------------------------------------
+
+# 44. Phase 3E.3: Cancelled-Voucher Verification & Safe Dead-Letter Recovery (2027-01-02)
+
+> **Status note (2027-01-02):** Staging cancellation gates were disabled (`TALLY_OUTBOUND_SALES_CANCEL_ENABLED=false`, `sales_voucher_cancel_enabled=false`, `cancel_sales_voucher` removed from isolated agent `allowed_outbound_types`), while Sales, customer, and receipt exports remain preserved. Migration 023 and the updated `tally-outbound` / Python agent changes are implemented and verified **locally only** (not deployed or executed yet).
+
+## A. Root Cause Resolved
+
+- Live TallyPrime (`INV-1009`, Sales Voucher `#6`, `guid = 35ca8353-db28-48f6-9e3e-eba6315b5bfe-0000000b`, `master_id = 11`, `alter_id = 12`) cancelled the voucher cleanly via `ACTION="Cancel"`, clearing `PARTYLEDGERNAME` (`""`), `AMOUNT` (`null`), and bill allocations (`[]`), which caused `verify_sales_voucher_post_cancel()` to fail `c4bcb711-4e0c-4891-9460-c300514eb477` into `dead_letter` (`tally_verification_mismatch`).
+
+## B. Local Implementation
+
+- **Python Agent**:
+  - `tally-sync-agent/app/outbound_xml.py`: Updated `verify_sales_voucher_post_cancel()` to accept Tally's cancelled-voucher representation (`party_ledger_name = ""`, `amount = None` or `0.00`, `bill_allocations = []`) while rejecting mismatched non-empty party names, non-zero amounts, non-empty bill allocations, or identity/version mismatches, and never fabricating missing Tally fields in `verification_evidence`. Added `verify_bill_cleared_after_cancel()` requiring verified zero remaining bill outstanding.
+  - `tally-sync-agent/app/outbound_worker.py` & `api_client.py`: Updated `_ack_verified_sales_cancel()` to verify post-cancel bill clearing before ack; added verification-only `reconcile_dead_letter_sales_cancel()` (never sends `ACTION="Cancel"`).
+  - `tally-sync-agent/tests/test_outbound_sales_cancel.py`: Updated/added mocked tests using the actual Tally cancelled-voucher representation, identity mismatch, failed/uncleared bill lookup, and dead-letter recovery.
+- **Forward-Only Migration 023 (`supabase/migrations/20270104000023_tally_outbound_cancel_verification_and_recovery.sql`)**:
+  - Deployed Migration 022 left untouched.
+  - Updates `ack_tally_outbound_operation()` (`cancel_sales_voucher` branch) to allow empty/omitted `party_ledger_name`, require numeric `tally_voucher_master_id`, require `bill_outstanding_verified_cleared = true`, and reject mismatched non-empty party details.
+  - Adds `public.reconcile_tally_outbound_sales_cancel_dead_letter()` (`service_role` only, strict lock order `L1 -> L2 -> L5 -> L7 -> L9 -> L11`) to atomically recover `dead_letter` (`requires_tally_lookup = true`) `cancel_sales_voucher` operations without modifying original `payload_snapshot`, `invoice_number`, `source`, or `source_mappings`.
+  - Regression test: `supabase/tests/migration023_tally_outbound_cancel_verification_and_recovery.sql`.
+- **Edge Function (`supabase/functions/tally-outbound/index.ts`)**:
+  - Added `action = 'reconcile_sales_cancel_dead_letter'` routing to `reconcile_tally_outbound_sales_cancel_dead_letter`.
+
+## C. Validation Results
+
+- **PostgreSQL 17 replay (`000`–`023`, 24 migrations) & SQL suites (`013`–`023`)**: **PASS** (`exit=0` for migrations and all 11 suites `013`–`023`).
+- **Complete Python agent test suite** (`python -m unittest discover -s tests -v`): **PASS** (`107/107`, `exit=0`).
+- **Node Edge & outbound frontend tests** (`outboundInvoiceStatus.test.ts`, `outboundPaymentStatus.test.ts`, `outboundCustomerStatus.test.ts`, `tallyOutbound.test.ts`, `tallySyncP0.test.ts`): **PASS** (`76/76`, `exit=0`).
+- **Deno check** (`deno check supabase/functions/tally-outbound/index.ts`): **PASS** (`exit=0`).
+- **TypeScript check** (`npx tsc --noEmit`): **PASS** (`exit=0`).
+- **`git diff --check`**: **PASS** (`exit=0`).

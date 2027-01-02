@@ -14,6 +14,7 @@ from .outbound_xml import (
     validate_invoice_snapshot,
     validate_receipt_snapshot,
     validate_sales_cancel_snapshot,
+    verify_bill_cleared_after_cancel,
     verify_bill_wise_outstanding_for_cancel,
     verify_customer_ledger,
     verify_existing_receipt_for_reconciliation,
@@ -576,11 +577,55 @@ class OutboundReceiptWorker:
         snapshot: Dict[str, Any],
         min_alter_id: Optional[int] = None,
     ) -> str:
+        company_name = self.config.bound_company_name or ""
+        try:
+            validated = validate_sales_cancel_snapshot(
+                snapshot,
+                expected_company_id=self.config.bound_company_id or None,
+            )
+            bills = self.tally.find_bill_outstanding_for_cancel(
+                validated["tally_bill_ref"],
+                validated["party_ledger_name"],
+                company_name=company_name,
+            )
+        except (TallyConnectionError, TimeoutError, OSError) as exc:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "ambiguous_timeout",
+                f"Post-cancel bill outstanding lookup timed out or failed: {exc}",
+                permanent=False,
+            )
+            return "ambiguous"
+        except (TallyCompanyUnavailableError, TallyProtocolError) as exc:
+            self._safe_fail(op_id, claim_token, "tally_lookup_error", str(exc), permanent=False)
+            return "ambiguous"
+        except OutboundValidationError as exc:
+            self._safe_fail(op_id, claim_token, "snapshot_validation_failed", str(exc), permanent=True)
+            return "failed"
+
+        bill_cleared_ok, bill_cleared_reasons = verify_bill_cleared_after_cancel(
+            bills,
+            snapshot,
+            expected_company_id=self.config.bound_company_id or None,
+        )
+        if not bill_cleared_ok:
+            self._safe_fail(
+                op_id,
+                claim_token,
+                "bill_outstanding_not_cleared",
+                f"Original bill still has remaining or ambiguous outstanding after cancellation: {', '.join(bill_cleared_reasons)}",
+                permanent=True,
+                details={"verification_reasons": bill_cleared_reasons},
+            )
+            return "conflict"
+
         ok, reasons, evidence = verify_sales_voucher_post_cancel(
             voucher,
             snapshot,
             expected_company_id=self.config.bound_company_id or None,
             min_alter_id=min_alter_id,
+            bill_outstanding_verified_cleared=True,
         )
         if not ok:
             self._safe_fail(
@@ -599,7 +644,7 @@ class OutboundReceiptWorker:
                 claim_token=claim_token,
                 tally_voucher_guid=str(voucher["guid"]),
                 tally_voucher_master_id=voucher.get("master_id"),
-                tally_voucher_number=voucher.get("voucher_number") or snapshot.get("tally_voucher_number"),
+                tally_voucher_number=voucher.get("voucher_number"),
                 created_in_tally=False,
                 verified_in_tally=True,
                 verification_evidence=evidence,
@@ -1274,6 +1319,100 @@ class OutboundReceiptWorker:
             tally_voucher_guid=expected_voucher_guid,
             tally_voucher_master_id=expected_master_id,
             tally_voucher_number=expected_voucher_number,
+            verification_evidence=evidence,
+            reconciliation_reason=reconciliation_reason,
+            external_company_id=self.config.bound_company_id,
+        )
+        return {
+            "status": "reconciled",
+            "reconciled": True,
+            "verification_evidence": evidence,
+            "backend_response": resp,
+        }
+
+    def reconcile_dead_letter_sales_cancel(
+        self,
+        operation_id: str,
+        snapshot: Dict[str, Any],
+        reconciliation_reason: str = "post_cancel_tally_verification_recovery",
+    ) -> Dict[str, Any]:
+        """Verification-only recovery for a dead-letter cancel_sales_voucher operation.
+
+        NEVER calls cancel_sales_voucher() and NEVER sends ACTION='Cancel'.
+        """
+        hb_error = self._hydrate_company_binding(force_heartbeat=True)
+        if hb_error:
+            return {"status": hb_error, "reconciled": False, "reasons": [hb_error]}
+
+        company, err_status, err_msg = self._verify_active_company()
+        if err_status or company is None:
+            return {
+                "status": err_status or "tally_unavailable",
+                "reconciled": False,
+                "reasons": [err_msg or "Active Tally company unavailable"],
+            }
+
+        try:
+            validated = validate_sales_cancel_snapshot(
+                snapshot,
+                expected_company_id=self.config.bound_company_id,
+            )
+        except OutboundValidationError as exc:
+            return {"status": "snapshot_invalid", "reconciled": False, "reasons": [str(exc)]}
+
+        try:
+            vch_matches = self.tally.find_sales_voucher_by_guid(
+                validated["tally_voucher_guid"],
+                company_name=company.name,
+            )
+            bills = self.tally.find_bill_outstanding_for_cancel(
+                validated["tally_bill_ref"],
+                validated["party_ledger_name"],
+                company_name=company.name,
+            )
+        except (TallyConnectionError, TallyCompanyUnavailableError, TallyProtocolError, TimeoutError, OSError) as exc:
+            return {"status": "lookup_failed", "reconciled": False, "reasons": [str(exc)]}
+
+        if len(vch_matches) != 1:
+            return {
+                "status": "verification_failed",
+                "reconciled": False,
+                "reasons": [f"expected_single_voucher_got_{len(vch_matches)}"],
+            }
+
+        bill_ok, bill_reasons = verify_bill_cleared_after_cancel(
+            bills,
+            snapshot,
+            expected_company_id=self.config.bound_company_id,
+        )
+        if not bill_ok:
+            return {
+                "status": "verification_failed",
+                "reconciled": False,
+                "reasons": bill_reasons,
+            }
+
+        voucher = vch_matches[0]
+        ok, reasons, evidence = verify_sales_voucher_post_cancel(
+            voucher,
+            snapshot,
+            expected_company_id=self.config.bound_company_id,
+            bill_outstanding_verified_cleared=True,
+        )
+        if not ok:
+            return {
+                "status": "verification_failed",
+                "reconciled": False,
+                "reasons": reasons,
+                "verification_evidence": evidence,
+            }
+
+        resp = self.api.reconcile_dead_letter_sales_cancel(
+            operation_id=operation_id,
+            invoice_id=validated["invoice_id"],
+            tally_voucher_guid=str(voucher["guid"]),
+            tally_voucher_master_id=str(voucher["master_id"]),
+            tally_voucher_number=str(voucher.get("voucher_number") or validated["tally_voucher_number"] or ""),
             verification_evidence=evidence,
             reconciliation_reason=reconciliation_reason,
             external_company_id=self.config.bound_company_id,

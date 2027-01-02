@@ -646,6 +646,8 @@ def parse_bill_outstanding_xml(
     party_name: str,
 ) -> List[Dict[str, Any]]:
     """Parse TDL Bill Collection XML for exact bill_ref + party_name."""
+    if root.find(".//DATA/COLLECTION") is None:
+        raise OutboundValidationError("Malformed Tally bill outstanding response: missing DATA/COLLECTION.")
     target_bill = bill_ref.strip().lower()
     target_party = party_name.strip().lower()
     matches: List[Dict[str, Any]] = []
@@ -836,13 +838,32 @@ def verify_sales_voucher_pre_cancel(
     return (len(reasons) == 0, reasons)
 
 
+def verify_bill_cleared_after_cancel(
+    bills: List[Dict[str, Any]],
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+) -> Tuple[bool, List[str]]:
+    """Verify original Tally bill has zero remaining outstanding after Sales Voucher cancellation."""
+    validate_sales_cancel_snapshot(snapshot, expected_company_id=expected_company_id)
+    if not bills:
+        return (True, [])
+    if len(bills) > 1:
+        return (False, [f"ambiguous_bill_outstanding:{len(bills)}"])
+
+    closing_amt = bills[0].get("closing_balance")
+    if closing_amt is not None and closing_amt != Decimal("0.00"):
+        return (False, [f"bill_still_has_outstanding:{closing_amt}"])
+    return (True, [])
+
+
 def verify_sales_voucher_post_cancel(
     voucher: Dict[str, Any],
     snapshot: Dict[str, Any],
     expected_company_id: Optional[str] = None,
     min_alter_id: Optional[int] = None,
+    bill_outstanding_verified_cleared: bool = False,
 ) -> Tuple[bool, List[str], Dict[str, Any]]:
-    """Verify read-back Sales voucher is cancelled in TallyPrime and build Migration 022 ack evidence."""
+    """Verify read-back Sales voucher is cancelled in TallyPrime and build actual ack evidence."""
     v = validate_sales_cancel_snapshot(snapshot, expected_company_id=expected_company_id)
     reasons: List[str] = []
 
@@ -869,8 +890,16 @@ def verify_sales_voucher_post_cancel(
     if str(voucher.get("date") or "").strip() != v["tally_date"]:
         reasons.append(f"date_mismatch:{voucher.get('date')!r}!={v['tally_date']!r}")
 
-    if str(voucher.get("party_ledger_name") or "").strip().lower() != v["party_ledger_name"].lower():
-        reasons.append(f"party_ledger_mismatch:{voucher.get('party_ledger_name')!r}!={v['party_ledger_name']!r}")
+    # TallyPrime clears PARTYLEDGERNAME on cancelled vouchers; allow empty but reject mismatched non-empty party.
+    actual_party = str(voucher.get("party_ledger_name") or "").strip()
+    if actual_party and actual_party.lower() != v["party_ledger_name"].lower():
+        reasons.append(f"party_ledger_mismatch:{actual_party!r}!={v['party_ledger_name']!r}")
+
+    vch_amt = voucher.get("amount")
+    if vch_amt is not None and vch_amt != Decimal("0.00"):
+        reasons.append(f"non_zero_cancelled_amount:{vch_amt!r}")
+    if voucher.get("bill_allocations"):
+        reasons.append("non_empty_cancelled_bill_allocations")
 
     vch_num = str(voucher.get("voucher_number") or "").strip()
     if v["tally_voucher_number"] and vch_num != v["tally_voucher_number"]:
@@ -885,14 +914,18 @@ def verify_sales_voucher_post_cancel(
         if v["expected_external_version"] is not None and alter_id < v["expected_external_version"]:
             reasons.append(f"stale_alter_id:{alter_id}<{v['expected_external_version']}")
 
+    if not bill_outstanding_verified_cleared:
+        reasons.append("bill_outstanding_not_verified_cleared")
+
     evidence: Dict[str, Any] = {
         "voucher_type": voucher.get("voucher_type"),
         "is_cancelled": bool(voucher.get("is_cancelled_flag")) and not bool(voucher.get("is_deleted_flag")),
         "date": voucher.get("date"),
-        "party_ledger_name": voucher.get("party_ledger_name"),
+        "party_ledger_name": actual_party,
         "tally_voucher_guid": guid,
-        "tally_voucher_number": vch_num or v["tally_voucher_number"],
-        "tally_bill_ref": v["tally_bill_ref"],
+        "tally_voucher_master_id": master_id or None,
+        "tally_voucher_number": vch_num or None,
+        "bill_outstanding_verified_cleared": bool(bill_outstanding_verified_cleared),
     }
     if alter_id is not None and alter_id >= 0:
         evidence["alter_id"] = str(alter_id)
@@ -1793,6 +1826,8 @@ def parse_bill_outstanding_xml(
     party_name: str,
 ) -> List[Dict[str, Any]]:
     """Parse TDL Bill Collection XML for exact bill_ref + party_name."""
+    if root.find(".//DATA/COLLECTION") is None:
+        raise OutboundValidationError("Malformed Tally bill outstanding response: missing DATA/COLLECTION.")
     target_bill = bill_ref.strip().lower()
     target_party = party_name.strip().lower()
     matches: List[Dict[str, Any]] = []
@@ -1983,13 +2018,32 @@ def verify_sales_voucher_pre_cancel(
     return (len(reasons) == 0, reasons)
 
 
+def verify_bill_cleared_after_cancel(
+    bills: List[Dict[str, Any]],
+    snapshot: Dict[str, Any],
+    expected_company_id: Optional[str] = None,
+) -> Tuple[bool, List[str]]:
+    """Verify original Tally bill has zero remaining outstanding after Sales Voucher cancellation."""
+    validate_sales_cancel_snapshot(snapshot, expected_company_id=expected_company_id)
+    if not bills:
+        return (True, [])
+    if len(bills) > 1:
+        return (False, [f"ambiguous_bill_outstanding:{len(bills)}"])
+
+    closing_amt = bills[0].get("closing_balance")
+    if closing_amt is not None and closing_amt != Decimal("0.00"):
+        return (False, [f"bill_still_has_outstanding:{closing_amt}"])
+    return (True, [])
+
+
 def verify_sales_voucher_post_cancel(
     voucher: Dict[str, Any],
     snapshot: Dict[str, Any],
     expected_company_id: Optional[str] = None,
     min_alter_id: Optional[int] = None,
+    bill_outstanding_verified_cleared: bool = False,
 ) -> Tuple[bool, List[str], Dict[str, Any]]:
-    """Verify read-back Sales voucher is cancelled in TallyPrime and build Migration 022 ack evidence."""
+    """Verify read-back Sales voucher is cancelled in TallyPrime and build actual ack evidence."""
     v = validate_sales_cancel_snapshot(snapshot, expected_company_id=expected_company_id)
     reasons: List[str] = []
 
@@ -2016,8 +2070,16 @@ def verify_sales_voucher_post_cancel(
     if str(voucher.get("date") or "").strip() != v["tally_date"]:
         reasons.append(f"date_mismatch:{voucher.get('date')!r}!={v['tally_date']!r}")
 
-    if str(voucher.get("party_ledger_name") or "").strip().lower() != v["party_ledger_name"].lower():
-        reasons.append(f"party_ledger_mismatch:{voucher.get('party_ledger_name')!r}!={v['party_ledger_name']!r}")
+    # TallyPrime clears PARTYLEDGERNAME on cancelled vouchers; allow empty but reject mismatched non-empty party.
+    actual_party = str(voucher.get("party_ledger_name") or "").strip()
+    if actual_party and actual_party.lower() != v["party_ledger_name"].lower():
+        reasons.append(f"party_ledger_mismatch:{actual_party!r}!={v['party_ledger_name']!r}")
+
+    vch_amt = voucher.get("amount")
+    if vch_amt is not None and vch_amt != Decimal("0.00"):
+        reasons.append(f"non_zero_cancelled_amount:{vch_amt!r}")
+    if voucher.get("bill_allocations"):
+        reasons.append("non_empty_cancelled_bill_allocations")
 
     vch_num = str(voucher.get("voucher_number") or "").strip()
     if v["tally_voucher_number"] and vch_num != v["tally_voucher_number"]:
@@ -2032,14 +2094,18 @@ def verify_sales_voucher_post_cancel(
         if v["expected_external_version"] is not None and alter_id < v["expected_external_version"]:
             reasons.append(f"stale_alter_id:{alter_id}<{v['expected_external_version']}")
 
+    if not bill_outstanding_verified_cleared:
+        reasons.append("bill_outstanding_not_verified_cleared")
+
     evidence: Dict[str, Any] = {
         "voucher_type": voucher.get("voucher_type"),
         "is_cancelled": bool(voucher.get("is_cancelled_flag")) and not bool(voucher.get("is_deleted_flag")),
         "date": voucher.get("date"),
-        "party_ledger_name": voucher.get("party_ledger_name"),
+        "party_ledger_name": actual_party,
         "tally_voucher_guid": guid,
-        "tally_voucher_number": vch_num or v["tally_voucher_number"],
-        "tally_bill_ref": v["tally_bill_ref"],
+        "tally_voucher_master_id": master_id or None,
+        "tally_voucher_number": vch_num or None,
+        "bill_outstanding_verified_cleared": bool(bill_outstanding_verified_cleared),
     }
     if alter_id is not None and alter_id >= 0:
         evidence["alter_id"] = str(alter_id)

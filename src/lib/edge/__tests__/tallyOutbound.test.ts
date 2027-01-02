@@ -510,3 +510,61 @@ test('begin_export blocks fresh cancel_sales_voucher when TALLY_OUTBOUND_SALES_C
   assert.equal(retryRes.rpcCalls[0].fn, 'begin_tally_outbound_export');
   assert.equal((retryRes.body as Record<string, unknown>).verify_only, true);
 });
+
+test('reconcile_sales_cancel_dead_letter validates inputs and routes to reconcile_tally_outbound_sales_cancel_dead_letter', async () => {
+  const state: MockState = { authCalls: 0, rpcCalls: [], dbQueries: 0, adminClientKeys: [] };
+  const handler = loadTallyOutboundHandler(
+    {
+      SUPABASE_URL: 'https://oxmxzisoysquoabnvlwu.supabase.co',
+      TALLY_OUTBOUND_SERVICE_ROLE_JWT: VALID_STAGING_SERVICE_JWT,
+      TALLY_OUTBOUND_SALES_CANCEL_ENABLED: 'false',
+    },
+    () => state,
+  );
+
+  const badRes = await handler(
+    new Request('https://example.invalid/functions/v1/tally-outbound', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'reconcile_sales_cancel_dead_letter',
+        external_company_id: 'TALLY-CO-1',
+        operation_id: 'op-cancel-dl',
+      }),
+    }),
+  );
+  assert.equal(badRes.status, 400);
+  assert.equal(state.rpcCalls.length, 0);
+
+  const evidence = {
+    voucher_type: 'Sales',
+    is_cancelled: true,
+    bill_outstanding_verified_cleared: true,
+    date: '20270102',
+    party_ledger_name: '',
+    tally_voucher_guid: 'guid-6',
+    tally_voucher_master_id: '11',
+    tally_voucher_number: '6',
+    alter_id: '12',
+  };
+  const okRes = await handler(
+    new Request('https://example.invalid/functions/v1/tally-outbound', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'reconcile_sales_cancel_dead_letter',
+        external_company_id: 'TALLY-CO-1',
+        operation_id: 'c4bcb711-4e0c-4891-9460-c300514eb477',
+        invoice_id: '2d9dd4b1-d80b-4f3c-aa26-9d33101af91b',
+        tally_voucher_guid: 'guid-6',
+        tally_voucher_master_id: '11',
+        tally_voucher_number: '6',
+        verification_evidence: evidence,
+      }),
+    }),
+  );
+  assert.equal(okRes.status, 200);
+  assert.equal(state.rpcCalls.length, 1);
+  assert.equal(state.rpcCalls[0].fn, 'reconcile_tally_outbound_sales_cancel_dead_letter');
+  assert.deepEqual(state.rpcCalls[0].args.p_verification_evidence, evidence);
+});

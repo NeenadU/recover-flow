@@ -78,6 +78,7 @@ class _FakeApi:
         self.verify_only = verify_only
         self.acked = []
         self.failed = []
+        self.reconciled = []
 
     def send_heartbeat(self):
         return {"external_company_id": "comp-guid-1", "external_company_name": "Test Co"}
@@ -139,13 +140,37 @@ class _FakeApi:
         })
         return {"status": "dead_letter" if permanent else "retryable_failed"}
 
+    def reconcile_dead_letter_sales_cancel(
+        self,
+        operation_id,
+        invoice_id,
+        tally_voucher_guid,
+        tally_voucher_master_id,
+        tally_voucher_number,
+        verification_evidence,
+        reconciliation_reason="post_cancel_tally_verification_recovery",
+        external_company_id=None,
+    ):
+        self.reconciled.append({
+            "operation_id": operation_id,
+            "invoice_id": invoice_id,
+            "tally_voucher_guid": tally_voucher_guid,
+            "tally_voucher_master_id": tally_voucher_master_id,
+            "tally_voucher_number": tally_voucher_number,
+            "verification_evidence": verification_evidence,
+            "reconciliation_reason": reconciliation_reason,
+            "external_company_id": external_company_id,
+        })
+        return {"status": "succeeded", "reconciled": True}
+
 
 class _FakeTally:
     protocol = "xml"
 
-    def __init__(self, lookup_results=None, bill_results=None, cancel_result=None, cancel_error=None):
+    def __init__(self, lookup_results=None, bill_results=None, bill_sequence=None, cancel_result=None, cancel_error=None):
         self.lookup_results = list(lookup_results or [])
         self.bill_results = bill_results
+        self.bill_sequence = list(bill_sequence) if bill_sequence is not None else None
         self.cancel_result = cancel_result or {"created": 0, "altered": 1, "errors": 0, "exceptions": 0}
         self.cancel_error = cancel_error
         self.cancel_xmls = []
@@ -176,6 +201,11 @@ class _FakeTally:
 
     def find_bill_outstanding_for_cancel(self, bill_ref, party_name, company_name=""):
         self.bill_lookups.append((bill_ref, party_name, company_name))
+        if self.bill_sequence is not None:
+            nxt = self.bill_sequence.pop(0) if self.bill_sequence else []
+            if isinstance(nxt, Exception):
+                raise nxt
+            return list(nxt)
         if self.bill_results is None:
             return [{
                 "name": bill_ref,
@@ -258,12 +288,26 @@ class TestSalesVoucherCancellationXmlAndWorker(unittest.TestCase):
     def test_successful_cancellation_worker_flow_and_evidence(self):
         snap = _sample_cancel_snapshot()
         pre_vch = _sample_voucher(alter_id="9", is_cancelled=False, is_cancelled_flag=False)
-        post_vch = _sample_voucher(alter_id="15", is_cancelled=True, is_cancelled_flag=True)
+        # Actual TallyPrime cancelled-voucher representation: empty party_ledger_name, None amount, empty bills
+        post_vch = _sample_voucher(
+            alter_id="15",
+            party_ledger_name="",
+            amount=None,
+            bill_allocations=[],
+            is_cancelled=True,
+            is_cancelled_flag=True,
+        )
         api = _FakeApi(
             ops=[{"operation_id": "op-1", "claim_token": "tok-1", "operation_type": "cancel_sales_voucher"}],
             gate_payload=snap,
         )
-        tally = _FakeTally(lookup_results=[[pre_vch], [post_vch]])
+        tally = _FakeTally(
+            lookup_results=[[pre_vch], [post_vch]],
+            bill_sequence=[
+                [{"name": snap["tally_bill_ref"], "parent": snap["party_ledger_name"], "closing_balance": Decimal("500.00")}],
+                [],
+            ],
+        )
         worker = OutboundReceiptWorker(_make_config(), tally, api)
 
         summary = worker.run_once()
@@ -272,21 +316,25 @@ class TestSalesVoucherCancellationXmlAndWorker(unittest.TestCase):
         self.assertEqual(summary["failed"], 0)
         self.assertEqual(len(tally.cancel_xmls), 1)
         self.assertEqual(len(tally.lookup_guids), 2)
+        self.assertEqual(len(tally.bill_lookups), 2)
         self.assertEqual(len(api.acked), 1)
 
         ack = api.acked[0]
         self.assertFalse(ack["created_in_tally"])
         self.assertTrue(ack["verified_in_tally"])
         self.assertEqual(ack["tally_voucher_guid"], "comp-guid-1-00000009")
+        self.assertEqual(ack["tally_voucher_master_id"], "9")
         self.assertEqual(ack["tally_voucher_number"], "5")
         ev = ack["verification_evidence"]
         self.assertEqual(ev["voucher_type"], "Sales")
         self.assertTrue(ev["is_cancelled"])
         self.assertEqual(ev["date"], "20270101")
-        self.assertEqual(ev["party_ledger_name"], "Acme Traders & Co")
+        self.assertEqual(ev["party_ledger_name"], "")
         self.assertEqual(ev["tally_voucher_guid"], "comp-guid-1-00000009")
+        self.assertEqual(ev["tally_voucher_master_id"], "9")
         self.assertEqual(ev["tally_voucher_number"], "5")
-        self.assertEqual(ev["tally_bill_ref"], "RF-INV-11111111-2222-3333-4444-555555555555")
+        self.assertTrue(ev["bill_outstanding_verified_cleared"])
+        self.assertNotIn("tally_bill_ref", ev)
         self.assertEqual(ev["alter_id"], "15")
 
     def test_rejects_identity_mismatches_and_never_sends_cancel(self):
@@ -350,7 +398,8 @@ class TestSalesVoucherCancellationXmlAndWorker(unittest.TestCase):
         snap = _sample_cancel_snapshot()
         already_cancelled = _sample_voucher(
             alter_id="15",
-            amount=Decimal("0.00"),
+            party_ledger_name="",
+            amount=None,
             bill_allocations=[],
             is_cancelled=True,
             is_cancelled_flag=True,
@@ -365,7 +414,7 @@ class TestSalesVoucherCancellationXmlAndWorker(unittest.TestCase):
             }],
             gate_payload=snap,
         )
-        tally = _FakeTally(lookup_results=[[already_cancelled]])
+        tally = _FakeTally(lookup_results=[[already_cancelled]], bill_sequence=[[]])
         worker = OutboundReceiptWorker(_make_config(), tally, api)
 
         summary = worker.run_once()
@@ -428,7 +477,8 @@ class TestSalesVoucherCancellationXmlAndWorker(unittest.TestCase):
         # Case 2: Previously attempted, verify_only=True, voucher already cancelled -> ack permitted
         already_cancelled = _sample_voucher(
             alter_id="15",
-            amount=Decimal("0.00"),
+            party_ledger_name="",
+            amount=None,
             bill_allocations=[],
             is_cancelled=True,
             is_cancelled_flag=True,
@@ -444,12 +494,83 @@ class TestSalesVoucherCancellationXmlAndWorker(unittest.TestCase):
             gate_payload=snap,
             verify_only=True,
         )
-        tally_done = _FakeTally(lookup_results=[[already_cancelled]])
+        tally_done = _FakeTally(lookup_results=[[already_cancelled]], bill_sequence=[[]])
         s_done = OutboundReceiptWorker(_make_config(), tally_done, api_done).run_once()
         self.assertEqual(s_done["succeeded"], 1)
         self.assertEqual(len(tally_done.cancel_xmls), 0)
         self.assertEqual(len(api_done.acked), 1)
         self.assertTrue(api_done.acked[0]["verification_evidence"]["is_cancelled"])
+
+    def test_post_cancel_rejects_mismatched_non_empty_party_and_failed_or_uncleared_bill_lookup(self):
+        snap = _sample_cancel_snapshot()
+        # 1. Mismatched non-empty party_ledger_name on cancelled voucher rejected
+        ok_bad_party, reasons_party, _ = verify_sales_voucher_post_cancel(
+            _sample_voucher(
+                alter_id="15",
+                party_ledger_name="Different Customer",
+                amount=None,
+                bill_allocations=[],
+                is_cancelled=True,
+                is_cancelled_flag=True,
+            ),
+            snap,
+            expected_company_id="comp-guid-1",
+            bill_outstanding_verified_cleared=True,
+        )
+        self.assertFalse(ok_bad_party)
+        self.assertTrue(any("party_ledger_mismatch" in r for r in reasons_party))
+
+        # 2. Failed post-cancel bill lookup -> ambiguous_timeout
+        api_bfail = _FakeApi(
+            ops=[{"operation_id": "op-bf", "claim_token": "tok-bf", "operation_type": "cancel_sales_voucher", "requires_tally_lookup": True}],
+            gate_payload=snap,
+        )
+        tally_bfail = _FakeTally(
+            lookup_results=[[_sample_voucher(alter_id="15", party_ledger_name="", amount=None, bill_allocations=[], is_cancelled=True, is_cancelled_flag=True)]],
+            bill_sequence=[TallyConnectionError("bill timeout")],
+        )
+        s_bf = OutboundReceiptWorker(_make_config(), tally_bfail, api_bfail).run_once()
+        self.assertEqual(s_bf["ambiguous"], 1)
+        self.assertEqual(api_bfail.failed[0]["error_code"], "ambiguous_timeout")
+
+        # 3. Uncleared post-cancel bill -> conflict (bill_outstanding_not_cleared)
+        api_brem = _FakeApi(
+            ops=[{"operation_id": "op-br", "claim_token": "tok-br", "operation_type": "cancel_sales_voucher", "requires_tally_lookup": True}],
+            gate_payload=snap,
+        )
+        tally_brem = _FakeTally(
+            lookup_results=[[_sample_voucher(alter_id="15", party_ledger_name="", amount=None, bill_allocations=[], is_cancelled=True, is_cancelled_flag=True)]],
+            bill_sequence=[[{"name": snap["tally_bill_ref"], "parent": snap["party_ledger_name"], "closing_balance": Decimal("100.00")}]],
+        )
+        s_br = OutboundReceiptWorker(_make_config(), tally_brem, api_brem).run_once()
+        self.assertEqual(s_br["conflicts"], 1)
+        self.assertEqual(api_brem.failed[0]["error_code"], "bill_outstanding_not_cleared")
+
+    def test_dead_letter_sales_cancel_recovery_verifies_without_sending_cancel(self):
+        snap = _sample_cancel_snapshot()
+        cancelled_vch = _sample_voucher(
+            alter_id="12",
+            party_ledger_name="",
+            amount=None,
+            bill_allocations=[],
+            is_cancelled=True,
+            is_cancelled_flag=True,
+        )
+        api = _FakeApi()
+        tally = _FakeTally(lookup_results=[[cancelled_vch]], bill_sequence=[[]])
+        worker = OutboundReceiptWorker(_make_config(), tally, api)
+
+        res = worker.reconcile_dead_letter_sales_cancel("c4bcb711-4e0c-4891-9460-c300514eb477", snap)
+        self.assertTrue(res["reconciled"])
+        self.assertEqual(res["status"], "reconciled")
+        self.assertEqual(len(tally.cancel_xmls), 0)
+        self.assertEqual(len(api.reconciled), 1)
+        self.assertEqual(api.reconciled[0]["operation_id"], "c4bcb711-4e0c-4891-9460-c300514eb477")
+        self.assertEqual(api.reconciled[0]["tally_voucher_master_id"], "9")
+        self.assertTrue(api.reconciled[0]["verification_evidence"]["bill_outstanding_verified_cleared"])
+
+        with self.assertRaises(OutboundValidationError):
+            parse_bill_outstanding_xml(ET.fromstring("<ENVELOPE><BODY></BODY></ENVELOPE>"), snap["tally_bill_ref"], snap["party_ledger_name"])
 
     def test_timeouts_report_ambiguous_non_permanently(self):
         snap = _sample_cancel_snapshot()
@@ -499,7 +620,17 @@ class TestSalesVoucherCancellationXmlAndWorker(unittest.TestCase):
             gate_payload=snap,
             ack_error=NonRetryableError("evidence mismatch"),
         )
-        s_perm = OutboundReceiptWorker(_make_config(), _FakeTally(lookup_results=[[pre_vch], [post_vch]]), api_perm).run_once()
+        s_perm = OutboundReceiptWorker(
+            _make_config(),
+            _FakeTally(
+                lookup_results=[[pre_vch], [_sample_voucher(alter_id="15", party_ledger_name="", amount=None, bill_allocations=[], is_cancelled=True, is_cancelled_flag=True)]],
+                bill_sequence=[
+                    [{"name": snap["tally_bill_ref"], "parent": snap["party_ledger_name"], "closing_balance": Decimal("500.00")}],
+                    [],
+                ],
+            ),
+            api_perm,
+        ).run_once()
         self.assertEqual(s_perm["failed"], 1)
         self.assertEqual(api_perm.failed[0]["error_code"], "ack_rejected")
         self.assertTrue(api_perm.failed[0]["permanent"])
@@ -509,7 +640,17 @@ class TestSalesVoucherCancellationXmlAndWorker(unittest.TestCase):
             gate_payload=snap,
             ack_error=ApiClientError("503 unavailable"),
         )
-        s_tmp = OutboundReceiptWorker(_make_config(), _FakeTally(lookup_results=[[pre_vch], [post_vch]]), api_tmp).run_once()
+        s_tmp = OutboundReceiptWorker(
+            _make_config(),
+            _FakeTally(
+                lookup_results=[[pre_vch], [_sample_voucher(alter_id="15", party_ledger_name="", amount=None, bill_allocations=[], is_cancelled=True, is_cancelled_flag=True)]],
+                bill_sequence=[
+                    [{"name": snap["tally_bill_ref"], "parent": snap["party_ledger_name"], "closing_balance": Decimal("500.00")}],
+                    [],
+                ],
+            ),
+            api_tmp,
+        ).run_once()
         self.assertEqual(s_tmp["failed"], 1)
         self.assertEqual(api_tmp.failed[0]["error_code"], "ack_failed")
         self.assertFalse(api_tmp.failed[0]["permanent"])

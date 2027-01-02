@@ -143,7 +143,10 @@ Deno.serve(async (req: Request) => {
     // Real entitlement is enforced fail-closed inside Migration 013/017 SQL RPCs.
     if (
       isOutboundKillSwitchOff() &&
-      (action === 'claim_operations' || action === 'begin_export' || action === 'reconcile_dead_letter')
+      (action === 'claim_operations' ||
+        action === 'begin_export' ||
+        action === 'reconcile_dead_letter' ||
+        action === 'reconcile_sales_cancel_dead_letter')
     ) {
       return jsonResponse({ error: 'Outbound Tally synchronization is disabled.' }, 403);
     }
@@ -356,6 +359,52 @@ Deno.serve(async (req: Request) => {
         p_agent_id: agent.id,
         p_operation_id: operationId.trim(),
         p_payment_id: paymentId.trim(),
+        p_tally_voucher_guid: voucherGuid.trim(),
+        p_tally_voucher_master_id: masterId.trim(),
+        p_tally_voucher_number: voucherNumber.trim(),
+        p_verification_evidence: evidence,
+        p_reconciliation_reason: reason,
+        p_actor_id: isNonEmptyString(body.actor_id) ? body.actor_id.trim() : null,
+      });
+      if (error) return mapRpcErrorResponse(error);
+      return jsonResponse(data ?? {});
+    }
+
+    if (action === 'reconcile_sales_cancel_dead_letter') {
+      const operationId = body.operation_id;
+      const invoiceId = body.invoice_id;
+      const voucherGuid = body.tally_voucher_guid;
+      const masterId = body.tally_voucher_master_id;
+      const voucherNumber = body.tally_voucher_number;
+      const evidence = body.verification_evidence;
+      if (
+        !isNonEmptyString(operationId) ||
+        !isNonEmptyString(invoiceId) ||
+        !isNonEmptyString(voucherGuid) ||
+        !isNonEmptyString(masterId) ||
+        !isNonEmptyString(voucherNumber)
+      ) {
+        return jsonResponse(
+          {
+            error:
+              'operation_id, invoice_id, tally_voucher_guid, tally_voucher_master_id, and tally_voucher_number are required.',
+          },
+          400,
+        );
+      }
+      if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) {
+        return jsonResponse({ error: 'verification_evidence object is required.' }, 400);
+      }
+      const reason = isNonEmptyString(body.reconciliation_reason)
+        ? body.reconciliation_reason.trim()
+        : 'post_cancel_tally_verification_recovery';
+
+      const { data, error } = await supabaseAdmin.rpc('reconcile_tally_outbound_sales_cancel_dead_letter', {
+        p_business_id: agent.business_id,
+        p_connection_id: connection.id,
+        p_agent_id: agent.id,
+        p_operation_id: operationId.trim(),
+        p_invoice_id: invoiceId.trim(),
         p_tally_voucher_guid: voucherGuid.trim(),
         p_tally_voucher_master_id: masterId.trim(),
         p_tally_voucher_number: voucherNumber.trim(),

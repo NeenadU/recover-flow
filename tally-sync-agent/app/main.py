@@ -77,6 +77,17 @@ def main(argv=None) -> int:
         default="historical_bill_ref_correction",
         help="Reconciliation reason",
     )
+    rec_cancel_cmd = sub.add_parser(
+        "reconcile-dead-letter-sales-cancel",
+        help="Verify an already-cancelled Tally Sales voucher and recover a dead-letter cancellation operation",
+    )
+    rec_cancel_cmd.add_argument("--operation-id", required=True, help="Dead-letter cancel_sales_voucher operation UUID")
+    rec_cancel_cmd.add_argument("--snapshot-file", required=True, help="JSON file with expected cancellation payload_snapshot")
+    rec_cancel_cmd.add_argument(
+        "--reason",
+        default="post_cancel_tally_verification_recovery",
+        help="Reconciliation reason",
+    )
     sub.add_parser("daemon", help="Run continuous heartbeat & scheduled synchronization")
     sub.add_parser("status", help="Check Tally and RecoverFlow backend health")
     sub.add_parser("disconnect", help="Remove local device credentials")
@@ -90,6 +101,7 @@ def main(argv=None) -> int:
             "sync-sales-voucher",
             "push-outbound-once",
             "reconcile-dead-letter",
+            "reconcile-dead-letter-sales-cancel",
             "daemon",
         )
         cfg = AgentConfig.load(args.config, require_file=require_backend)
@@ -191,6 +203,17 @@ def main(argv=None) -> int:
             expected_voucher_guid=args.voucher_guid,
             expected_master_id=args.master_id,
             expected_voucher_number=args.voucher_number,
+            reconciliation_reason=args.reason,
+        )
+        print(json.dumps(result, indent=2))
+        return 0 if result.get("reconciled") else 1
+
+    if args.command == "reconcile-dead-letter-sales-cancel":
+        with open(args.snapshot_file, "r", encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+        result = outbound_worker.reconcile_dead_letter_sales_cancel(
+            operation_id=args.operation_id,
+            snapshot=snapshot,
             reconciliation_reason=args.reason,
         )
         print(json.dumps(result, indent=2))
